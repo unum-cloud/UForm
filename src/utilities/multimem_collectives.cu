@@ -12,6 +12,7 @@
 
 #include "uform/utilities/multimem_collectives.cuh"
 
+namespace sz = ashvardanian::stringzilla;
 namespace util = unum::uform::utilities;
 
 /** The fatbin of <tt>multimem_switch.cu</tt> the build embeds, empty when it lists no
@@ -57,7 +58,7 @@ static __global__ void multimem_barrier_peer_kernel_(util::multimem_member_t mem
         asm volatile("red.release.sys.global.add.u32 [%0], %1;" : : "l"(flag), "r"(1u) : "memory");
     }
     util::u64_t const deadline = util::global_nanoseconds() + member.wait_nanoseconds;
-    while (multimem_load_acquire_(member.own_flag()) < target)
+    while (util::multimem_load_acquire_(member.own_flag()) < target)
         if (util::global_nanoseconds() > deadline)
             util::trap_with(member.fault, util::gpu_fault_code_t::barrier_deadline_k, member.member_index, target, 0u);
     __threadfence_system();

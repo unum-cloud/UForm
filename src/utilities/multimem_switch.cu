@@ -46,7 +46,7 @@ extern "C" __global__ void multimem_barrier_switch_kernel_(util::multimem_member
     util::u32_t const target = *member.round + member.member_count;
     multimem_red_add_release_(member.multimem_flag, 1u);
     util::u64_t const deadline = util::global_nanoseconds() + member.wait_nanoseconds;
-    while (multimem_load_acquire_(member.own_flag()) < target)
+    while (util::multimem_load_acquire_(member.own_flag()) < target)
         if (util::global_nanoseconds() > deadline)
             util::trap_with(member.fault, util::gpu_fault_code_t::barrier_deadline_k, member.member_index, target, 0u);
     __threadfence_system();
