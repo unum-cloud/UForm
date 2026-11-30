@@ -51,7 +51,7 @@
 # SASS, and with it only the GPU classes it runs, `native` the family code of each visible GPU, and `all` the release
 # set. The `xeon4_hopper`, `xeon6_blackwell`, `grace_hopper`, `vera_rubin` and `venice_mi450` presets set all three for
 # one machine.
-cmake_minimum_required(VERSION 3.28)
+cmake_minimum_required(VERSION 4.3)
 file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/VERSION" uform_version_name_ LIMIT_COUNT 1)
 # `project()` takes the numeric core alone, so a candidate's suffix stays in the name.
 if (NOT uform_version_name_ MATCHES "^([0-9]+\\.[0-9]+\\.[0-9]+)")
@@ -192,9 +192,6 @@ if (UFORM_CUDA_ARCH)
         set(uform_cuda_architectures_ ${UFORM_CUDA_ARCH}-real)
     else ()
         message(FATAL_ERROR "UFORM_CUDA_ARCH takes all, native or one code like 100f, not `${UFORM_CUDA_ARCH}`")
-    endif ()
-    if (CMAKE_VERSION VERSION_LESS 3.31 AND uform_cuda_architectures_ MATCHES "1[0-9][0-9][af]")
-        message(FATAL_ERROR "Three-digit \"a\" and \"f\" CUDA codes need CMake 3.31, found ${CMAKE_VERSION}")
     endif ()
     set(CMAKE_CUDA_ARCHITECTURES "${uform_cuda_architectures_}")
     # NVCC's default leaves Turing and Ampere cubins uncompressed, ten times their compressed size.

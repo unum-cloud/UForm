@@ -672,6 +672,12 @@ It builds the Swift binaries for that version, stamps every version site and the
 Then it publishes the GitHub release with the binaries attached, marking `X.Y.Z-rc.N` candidates as prereleases.
 Publishing starts every `release-<binding>.yml` at once, and each runs `check-release.sh` before it builds anything, so each registry trusts only its own binding's file.
 
+## Continuous Integration
+
+CI rows run inside the FatWheels images, pinned by digest, which carry every toolchain: see FatWheels' Scope for the vocabulary.
+A row chooses its compiler once, through the image default or `CC` and `CXX`, and never installs a compiler, edits `PATH` or `LD_LIBRARY_PATH` for one, or repeats it as `-D CMAKE_*_COMPILER`.
+This project's own dependencies, such as libjpeg-turbo, libpng, libwebp, FFmpeg, libibverbs, libcudf, yyjson and {fmt}, install in its CI or vendor in its build, never in an image.
+
 ## Classes and Picks
 
 Class values are shared by USearch, UStore, UCall and UForm, so one value names the same hardware in all four.

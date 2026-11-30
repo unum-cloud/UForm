@@ -1,7 +1,8 @@
 # UForm for C++
 
 The C++ SDK is a header-only layer over the stable C ABI in `c/uform/`, so it compiles no tower and links the same library C does.
-It needs CMake 3.28 and a C++23 compiler: GCC 15, Clang 21 with libstdc++ 15 or libc++ 21, Xcode 26 or VS 2026; CUDA code needs nvcc 13.5.
+It needs a C++23 compiler: GCC 15, Clang 22 with libstdc++ 15 or libc++ 22, Xcode 26 or VS 2026; CUDA code needs nvcc 13.5.
+Building from source needs CMake 4.3, or 4.4 with CUDA, which `pip install cmake` provides where the system package is older.
 It throws nothing: every call answers `auto [value, status]`, and every handle is an RAII owner.
 Every verb is a batch, and every output whose length the call decides lands in an arena you reuse.
 

@@ -1,6 +1,9 @@
 # GPU languages, and the C++23 dialect every CUDA unit compiles at.
 
 if (UFORM_CUDA_ARCH)
+    if (CMAKE_VERSION VERSION_LESS 4.4)
+        message(FATAL_ERROR "CUDA builds need CMake 4.4, the first to pass CUDA_STANDARD 23 to nvcc")
+    endif ()
     enable_language(CUDA)
     if (CMAKE_CUDA_COMPILER_VERSION VERSION_LESS 13.5)
         message(FATAL_ERROR "UForm needs CUDA 13.5 or newer, found ${CMAKE_CUDA_COMPILER_VERSION}")
@@ -8,13 +11,8 @@ if (UFORM_CUDA_ARCH)
     # The assembler embeds device-only bundles, see `uform_gpu_bundle`.
     enable_language(ASM)
     find_package(CUDAToolkit 13.5 REQUIRED)
-    # C++23: the multidimensional subscript `tensor[row, column]` is the project's indexing default, device code
-    # included. CMake maps that dialect for `nvcc` from 4.3 on, while the minimum is 3.28, so older ones get it here.
+    # C++23: the multidimensional subscript `tensor[row, column]` is the project's indexing default, device code included.
     set(CMAKE_CUDA_STANDARD 23)
-    if (NOT CMAKE_CUDA23_STANDARD_COMPILE_OPTION)
-        set(CMAKE_CUDA23_STANDARD_COMPILE_OPTION "-std=c++23")
-        set(CMAKE_CUDA23_EXTENSION_COMPILE_OPTION "-std=c++23")
-    endif ()
     set(CMAKE_CUDA_STANDARD_REQUIRED ON)
 endif ()
 # One code object per listed target; `native` leaves CMake to list the visible GPUs through `rocm_agent_enumerator`.

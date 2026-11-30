@@ -102,7 +102,7 @@ Issues = "https://github.com/unum-cloud/UForm/issues"
 [tool.scikit-build]
 build-dir = "build_python/{wheel_tag}"
 build.targets = ["uform_python"]
-cmake.version = ">=3.28"
+cmake.version = ">=4.3"
 install.components = ["uform_python"]
 minimum-version = "build-system.requires"
 wheel.packages = ["python/uform"]

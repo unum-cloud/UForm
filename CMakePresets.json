@@ -1,8 +1,8 @@
 {
   "version": 6,
   "cmakeMinimumRequired": {
-    "major": 3,
-    "minor": 28,
+    "major": 4,
+    "minor": 3,
     "patch": 0
   },
   "configurePresets": [
@@ -18,16 +18,6 @@
         "CMAKE_CXX_COMPILER_LAUNCHER": "$env{CMAKE_CXX_COMPILER_LAUNCHER}",
         "CMAKE_CUDA_COMPILER_LAUNCHER": "$env{CMAKE_CUDA_COMPILER_LAUNCHER}",
         "UFORM_WITH_CODECS": "ON"
-      }
-    },
-    {
-      "name": "clang",
-      "hidden": true,
-      "description": "Clang for the host code, NVCC included, wherever the toolchain file names no compiler of its own.",
-      "cacheVariables": {
-        "CMAKE_C_COMPILER": "clang",
-        "CMAKE_CXX_COMPILER": "clang++",
-        "CMAKE_CUDA_HOST_COMPILER": "clang++"
       }
     },
     {
@@ -59,10 +49,7 @@
     },
     {
       "name": "debug",
-      "inherits": [
-        "base",
-        "clang"
-      ],
+      "inherits": "base",
       "displayName": "Debug - unoptimized host code",
       "description": "Unoptimized host code with full DWARF, every host library, tool and suite.",
       "cacheVariables": {
@@ -74,10 +61,7 @@
     },
     {
       "name": "check",
-      "inherits": [
-        "base",
-        "clang"
-      ],
+      "inherits": "base",
       "displayName": "Check - fastest compile cycle",
       "description": "Does it still compile, nothing more: -O0 without debug information on the host and in ptxas where CUDA is added, cicc at -O1 because nvcc 13.4 rejects __dp4a at -O0, with warnings as errors.",
       "cacheVariables": {
@@ -93,10 +77,7 @@
     },
     {
       "name": "relwithdebinfo",
-      "inherits": [
-        "base",
-        "clang"
-      ],
+      "inherits": "base",
       "displayName": "RelWithDebInfo - optimized with symbols and device line tables",
       "description": "Optimized, with host DWARF and -lineinfo device line tables for cuda-gdb and Nsight. The tree `.clangd` reads.",
       "cacheVariables": {
@@ -109,10 +90,7 @@
     },
     {
       "name": "release",
-      "inherits": [
-        "base",
-        "clang"
-      ],
+      "inherits": "base",
       "displayName": "Release - every host target",
       "description": "The host libraries and the conformance suites, fully optimized, with build paths remapped so the binaries name none.",
       "cacheVariables": {
@@ -127,10 +105,7 @@
     },
     {
       "name": "profile",
-      "inherits": [
-        "base",
-        "clang"
-      ],
+      "inherits": "base",
       "displayName": "Profile - benchmarks under perf",
       "description": "The profiling tree behind bench/README.md: full optimization, plus the symbols `perf` needs to attribute samples.",
       "cacheVariables": {
@@ -143,10 +118,7 @@
     },
     {
       "name": "tsan",
-      "inherits": [
-        "base",
-        "clang"
-      ],
+      "inherits": "base",
       "displayName": "TSan - host suites under ThreadSanitizer",
       "description": "ThreadSanitizer over UForm's own host units in RelWithDebInfo, in a tree of its own because AddressSanitizer cannot share a process with it. Its libraries keep their own flags.",
       "cacheVariables": {
@@ -179,9 +151,8 @@
       "name": "rocm",
       "inherits": "release",
       "displayName": "ROCm - every target with the AMD residency",
-      "description": "The release build plus the AMD residency, its HIP units compiled by ROCm's own Clang.",
+      "description": "The release build plus the AMD residency, its HIP units compiled by ROCm's own Clang, which HIPCXX names.",
       "cacheVariables": {
-        "CMAKE_HIP_COMPILER": "/opt/rocm/llvm/bin/clang++",
         "UFORM_ROCM_ARCH": "all"
       }
     },
@@ -200,10 +171,7 @@
     },
     {
       "name": "library",
-      "inherits": [
-        "library_options",
-        "clang"
-      ],
+      "inherits": "library_options",
       "displayName": "Library - the C library for the host alone",
       "description": "The C library alone, fully optimized, without the trainer or the conformance suites, with build paths remapped."
     },
@@ -218,10 +186,7 @@
     },
     {
       "name": "swift",
-      "inherits": [
-        "base",
-        "clang"
-      ],
+      "inherits": "base",
       "displayName": "Swift - the XCFramework or artifact bundle SwiftPM links",
       "description": "The CPU library packed for SwiftPM, or with UFORM_BUILD_STUB the stand-in the Swift suite runs against. An Apple slice names its SDK and architecture, here or with -D, and any other target its Swift triples in UFORM_SWIFT_TRIPLES.",
       "cacheVariables": {
@@ -238,7 +203,6 @@
       "displayName": "CUDA and ROCm Library - the C library with both GPU residencies",
       "description": "Clang compiles the host code of both vendors: NVCC hosts on it, and ROCm's own Clang compiles the HIP units.",
       "cacheVariables": {
-        "CMAKE_HIP_COMPILER": "/opt/rocm/llvm/bin/clang++",
         "UFORM_CUDA_ARCH": "all",
         "UFORM_ROCM_ARCH": "all",
         "UFORM_BUILD_TRAIN": "ON"
@@ -253,7 +217,6 @@
       "displayName": "Linux CUDA and ROCm - the inference library with both GPU residencies and no trainer",
       "description": "Both vendors' encoder variants in one shared library that links no GPU runtime of its own, which the vendor-boundary check reads with readelf.",
       "cacheVariables": {
-        "CMAKE_HIP_COMPILER": "/opt/rocm/llvm/bin/clang++",
         "UFORM_CUDA_ARCH": "all",
         "UFORM_ROCM_ARCH": "all"
       }

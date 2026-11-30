@@ -23,6 +23,9 @@ jobs:
     name: Test C on Ubuntu with the CPU Library
     runs-on: ubuntu-26.04
     timeout-minutes: 30
+    env:
+      CC: clang
+      CXX: clang++
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v7
@@ -116,7 +119,7 @@ jobs:
   verify_models:
     name: Check Promela Models
     runs-on: ubuntu-26.04
-    container: ghcr.io/ashvardanian/fatwheels:verify@sha256:c29899edae67fe85f0fa80ec3dfaa577a24e297cd4796c0fcdddda60a9010415
+    container: ghcr.io/ashvardanian/fatwheels:verify@sha256:0b01113c29c05c399ab4366a0e7f656002597959ee8c30f6ebcd51da39a96326
     timeout-minutes: 30
     steps:
       - name: Checkout Repository
@@ -134,7 +137,7 @@ jobs:
     runs-on: ubuntu-26.04
     timeout-minutes: 60
     container:
-      image: ghcr.io/ashvardanian/fatwheels:gpu@sha256:adc894895112a6ee6e7d8164bd9180335211e39b05a6bd8d9147ef07c4b3870d
+      image: ghcr.io/ashvardanian/fatwheels:gpu@sha256:ff4feb361f90aeb7cd19a2718e4788bb2cbbf73764e10d2072b1fd784aa350dd
       options: -v /usr/share/dotnet:/host/dotnet -v /usr/local/lib/android:/host/android -v /opt/ghc:/host/ghc
     steps:
       - name: Free Disk Space
@@ -153,9 +156,7 @@ jobs:
           .venv/bin/pip install --extra-index-url https://pypi.nvidia.com libcudf-cu13
       - name: Build Libraries and the Trainer
         run: |
-          cmake --preset cuda_rocm_library -D CMAKE_C_COMPILER=clang-22 -D CMAKE_CXX_COMPILER=clang++-22 \
-            -D CMAKE_CUDA_HOST_COMPILER=clang++-22 -D UFORM_BUILD_TOOLS=ON -D CMAKE_HIP_ARCHITECTURES=gfx942 \
-            -D CMAKE_PREFIX_PATH=/opt/rocm
+          cmake --preset cuda_rocm_library -D UFORM_BUILD_TOOLS=ON
           cmake --build --preset cuda_rocm_library
 
   # Compile-only: the inference library with both GPU residencies and no trainer must name no GPU driver or training
@@ -165,7 +166,7 @@ jobs:
     name: Check the Inference Library Links No GPU Driver
     runs-on: ubuntu-26.04
     timeout-minutes: 30
-    container: ghcr.io/ashvardanian/fatwheels:gpu@sha256:adc894895112a6ee6e7d8164bd9180335211e39b05a6bd8d9147ef07c4b3870d
+    container: ghcr.io/ashvardanian/fatwheels:gpu@sha256:ff4feb361f90aeb7cd19a2718e4788bb2cbbf73764e10d2072b1fd784aa350dd
     steps:
       - name: Install the Codecs
         run: apt-get update && apt-get install -y $UBUNTU_CODECS
@@ -173,8 +174,7 @@ jobs:
         uses: actions/checkout@v7
       - name: Build the Inference Library
         run: |
-          cmake --preset linux_cuda_rocm -D CMAKE_C_COMPILER=clang-22 -D CMAKE_CXX_COMPILER=clang++-22 \
-            -D CMAKE_CUDA_HOST_COMPILER=clang++-22 -D CMAKE_HIP_ARCHITECTURES=gfx942 -D CMAKE_PREFIX_PATH=/opt/rocm
+          cmake --preset linux_cuda_rocm
           cmake --build --preset linux_cuda_rocm
       - name: Check Its Direct Dependencies
         run: |
@@ -189,7 +189,7 @@ jobs:
     runs-on: ${{ contains(fromJSON('["grace_hopper", "vera_rubin"]'), matrix.preset) && 'ubuntu-26.04-arm' || 'ubuntu-26.04' }}
     timeout-minutes: 60
     container:
-      image: ghcr.io/ashvardanian/fatwheels:gpu@sha256:adc894895112a6ee6e7d8164bd9180335211e39b05a6bd8d9147ef07c4b3870d
+      image: ghcr.io/ashvardanian/fatwheels:gpu@sha256:ff4feb361f90aeb7cd19a2718e4788bb2cbbf73764e10d2072b1fd784aa350dd
       options: -v /usr/share/dotnet:/host/dotnet -v /usr/local/lib/android:/host/android -v /opt/ghc:/host/ghc
     strategy:
       fail-fast: false
@@ -211,8 +211,7 @@ jobs:
           .venv/bin/pip install --extra-index-url https://pypi.nvidia.com libcudf-cu13
       - name: Build
         run: |
-          cmake --preset ${{ matrix.preset }} -D CMAKE_C_COMPILER=clang-22 -D CMAKE_CXX_COMPILER=clang++-22 \
-            -D CMAKE_CUDA_HOST_COMPILER=clang++-22
+          cmake --preset ${{ matrix.preset }}
           cmake --build --preset ${{ matrix.preset }}
 
   # Compile-only: the Venice profile builds the C library for Zen 6 and MI450-class GPUs, without the trainer, in the
@@ -221,7 +220,10 @@ jobs:
     name: Build Machine Profile venice_mi450
     runs-on: ubuntu-26.04
     timeout-minutes: 60
-    container: ghcr.io/ashvardanian/fatwheels:gpu@sha256:adc894895112a6ee6e7d8164bd9180335211e39b05a6bd8d9147ef07c4b3870d
+    container: ghcr.io/ashvardanian/fatwheels:gpu@sha256:ff4feb361f90aeb7cd19a2718e4788bb2cbbf73764e10d2072b1fd784aa350dd
+    env:
+      CC: clang
+      CXX: clang++
     steps:
       - name: Install the Codecs
         run: apt-get update && apt-get install -y $UBUNTU_CODECS
@@ -229,6 +231,5 @@ jobs:
         uses: actions/checkout@v7
       - name: Build
         run: |
-          cmake --preset venice_mi450 -D CMAKE_C_COMPILER=clang-23 -D CMAKE_CXX_COMPILER=clang++-23 \
-            -D CMAKE_PREFIX_PATH=/opt/rocm
+          cmake --preset venice_mi450
           cmake --build --preset venice_mi450

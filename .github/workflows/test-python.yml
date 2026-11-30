@@ -33,6 +33,9 @@ jobs:
           sudo apt-get install -y ninja-build $UBUNTU_CODECS
       # The inference parity test loads the tiny checkpoint the C suites' fixture writes.
       - name: Write the Tiny Checkpoint
+        env:
+          CC: clang
+          CXX: clang++
         run: |
           cmake --preset library -D UFORM_BUILD_TEST=ON
           cmake --build --preset library --target uform_tiny_checkpoint

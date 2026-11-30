@@ -24,21 +24,42 @@ jobs:
       - name: Test Swift
         run: swift test
 
-  test_swift_ubuntu:
-    name: Test Swift on Ubuntu
+  # The Swift image carries SwiftPM alone, so the stub bundle builds in the FatWheels CPU image and travels to it.
+  build_swift_bundle_ubuntu:
+    name: Build the Swift Stub Bundle on Ubuntu
     runs-on: ubuntu-26.04
     timeout-minutes: 30
-    container: swift:6.4
-    env:
-      UFORM_SWIFT_ARTIFACT: build_swift/UFormC.artifactbundle
+    container: ghcr.io/ashvardanian/fatwheels:cpu@sha256:245a516be5150bd61545eacb259c0478b3a55dcd10235c0ecc230e1eba162635
     steps:
-      - name: Install CMake
-        run: apt-get update && apt-get install -y cmake ninja-build
       - name: Checkout Repository
         uses: actions/checkout@v7
       - name: Build the Stub Artifact Bundle
         run: |
-          cmake --preset swift -D UFORM_BUILD_STUB=ON -D CMAKE_C_COMPILER=clang -D CMAKE_CXX_COMPILER=clang++
+          cmake --preset swift -D UFORM_BUILD_STUB=ON -D UFORM_WITH_CODECS=OFF
           cmake --build --preset swift
+      - name: Upload the Stub Artifact Bundle
+        uses: actions/upload-artifact@v7
+        with:
+          name: swift-stub-bundle
+          path: build_swift/UFormC.artifactbundle
+          if-no-files-found: error
+          retention-days: 1
+
+  test_swift_ubuntu:
+    name: Test Swift on Ubuntu
+    needs: build_swift_bundle_ubuntu
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    container: swift:6.4@sha256:e0f67c4120502628d4ced5058df25d334332e21501ae1a0797fd0c0a96486e79
+    env:
+      UFORM_SWIFT_ARTIFACT: build_swift/UFormC.artifactbundle
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v7
+      - name: Download the Stub Artifact Bundle
+        uses: actions/download-artifact@v8
+        with:
+          name: swift-stub-bundle
+          path: build_swift/UFormC.artifactbundle
       - name: Test Swift
         run: swift test
