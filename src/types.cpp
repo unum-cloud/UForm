@@ -457,6 +457,9 @@ UFORM_EXPORT uform_status_t uform_executor_free(uform_executor_t executor) {
     return uform_status_success_k;
 }
 
+/* Overloads need C++ linkage, which GCC enforces even on static functions inside `extern "C"`. */
+extern "C++" {
+
 /** The native handle of @p stream : the CUDA or HIP stream it queues on, or the Metal queue it
  *  commits to. */
 static void* native_stream_(util::cuda_executor_t::stream_t const& stream) noexcept {
@@ -523,6 +526,8 @@ static uform_status_t follow_foreign_(util::hip_executor_t::stream_t& stream, vo
 static uform_status_t follow_foreign_(util::metal_executor_t::stream_t&, void*, void*) noexcept {
     return uform_status_unsupported_k;
 }
+
+} // extern "C++"
 
 UFORM_EXPORT void uform_executor_stream(uform_executor_stream_t* arguments) {
     call_outcome_t outcome(arguments->outcome);

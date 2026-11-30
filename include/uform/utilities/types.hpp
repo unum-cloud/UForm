@@ -612,7 +612,7 @@ struct expected {
      *  and records the failure site @ref format_at_t captured. */
     template <typename... arg_types_>
     [[nodiscard]] static expected fail(status_t status, format_at_t format, arg_types_&&... args) noexcept {
-        expected result {failure_t {}, status};
+        expected result {failure_t {0}, status};
         result.location_ = format.location;
         std::vformat_to(format_into_t {&result.description_}, format.format, std::make_format_args(args...));
         return result;
@@ -621,7 +621,7 @@ struct expected {
     /** Failure tagged with @p code and its static @p note , with nothing to format. */
     [[nodiscard]] static expected fail(status_code_t code, char const* note,
                                        std::source_location location = std::source_location::current()) noexcept {
-        expected failure {failure_t {}, {code, note}};
+        expected failure {failure_t {0}, {code, note}};
         failure.location_ = location;
         return failure;
     }
@@ -631,7 +631,7 @@ struct expected {
      *  forwarding never reformats and never loses the original location. */
     template <typename other_type_>
     [[nodiscard]] static expected fail(expected<other_type_>&& other) noexcept {
-        expected result {failure_t {}, other.status_};
+        expected result {failure_t {0}, other.status_};
         result.cu_error_ = other.cu_error_;
         result.description_ = std::move(other.description_);
         result.location_ = other.location_;
@@ -639,10 +639,9 @@ struct expected {
     }
 
   private:
-    /** The tag of the failure constructor, which no brace @c {} spells, so the value-and-status
-     *  constructor alone takes <tt>{{}, status}</tt> . */
+    /** Takes an argument, so <tt>{{}, status}</tt> picks the value-and-status constructor. */
     struct failure_t {
-        explicit failure_t() noexcept = default;
+        explicit constexpr failure_t(int) noexcept {}
     };
 
     /** Failure ctor: sets a non-success @p status and leaves the union @c value_ unconstructed, so
