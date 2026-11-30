@@ -108,8 +108,6 @@ minimum-version = "build-system.requires"
 wheel.packages = ["python/uform"]
 
 [tool.scikit-build.cmake.define]
-CMAKE_C_COMPILER = "clang-22"
-CMAKE_CXX_COMPILER = "clang++-22"
 UFORM_BUILD_PYTHON = "ON"
 
 # `VERSION` is what every other SDK reads, so the wheel takes its version from the same file rather than from a second

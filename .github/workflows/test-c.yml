@@ -153,8 +153,9 @@ jobs:
           .venv/bin/pip install --extra-index-url https://pypi.nvidia.com libcudf-cu13
       - name: Build Libraries and the Trainer
         run: |
-          cmake --preset cuda_rocm_library -D UFORM_BUILD_TOOLS=ON -D CMAKE_HIP_ARCHITECTURES=gfx942 \
-            -D CMAKE_PREFIX_PATH=/opt/rocm -D CMAKE_CUDA_HOST_COMPILER=clang++-22
+          cmake --preset cuda_rocm_library -D CMAKE_C_COMPILER=clang-22 -D CMAKE_CXX_COMPILER=clang++-22 \
+            -D CMAKE_CUDA_HOST_COMPILER=clang++-22 -D UFORM_BUILD_TOOLS=ON -D CMAKE_HIP_ARCHITECTURES=gfx942 \
+            -D CMAKE_PREFIX_PATH=/opt/rocm
           cmake --build --preset cuda_rocm_library
 
   # Compile-only: the inference library with both GPU residencies and no trainer must name no GPU driver or training

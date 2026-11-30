@@ -31,8 +31,10 @@ jobs:
         run: for header in cpp/uform/*.hpp; do clang++-23 -std=c++23 -fsyntax-only -I c -I cpp -x c++ "$header"; done
       - name: Reject the SDK Below C++23
         run: |
-          diagnostic=$(clang++-23 -std=c++20 -fsyntax-only -I c -I cpp -x c++ cpp/uform/types.hpp 2>&1) && exit 1
-          grep -F 'UForm requires C++23 or later' <<< "$diagnostic"
+          for header in cpp/uform/*.hpp; do
+            diagnostic=$(clang++-23 -std=c++20 -fsyntax-only -I c -I cpp -x c++ "$header" 2>&1) && exit 1
+            grep -F 'UForm requires C++23 or later' <<< "$diagnostic"
+          done
       - name: Build the Stub Suite
         run: |
           cmake --preset debug -D CMAKE_C_COMPILER=clang-23 -D CMAKE_CXX_COMPILER=clang++-23 -D UFORM_BUILD_STUB=ON -D UFORM_BUILD_TEST=ON
@@ -40,8 +42,7 @@ jobs:
       - name: Test the Stub Suite
         run: ctest --preset debug --tests-regex '^uform_test_cpp_stub$' --no-tests=error --output-on-failure
 
-  # GCC 15 and Clang 21 are Ubuntu 26.04's compilers and the C++23 floor, so each SDK header compiles alone under both,
-  # with Clang taking each standard library in turn.
+  # GCC 15 and Clang 21 are Ubuntu 26.04's compilers and the C++23 floor.
   test_cpp_floor:
     name: Compile C++ Headers with GCC 15 and Clang 21
     runs-on: ubuntu-26.04
