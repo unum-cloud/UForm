@@ -58,7 +58,7 @@ train = [
   "rmm-cu13>=26.4.0",
   "pyarrow>=24.0.0",
   "safetensors>=0.4.5",
-  "cuda-toolkit[cccl,cublas,cudart,cufft,cufile,curand,cusparse,nvcc,nvjitlink,nvrtc,nvtx,nvvm]>=13.0.2",
+  "cuda-toolkit[cccl,cublas,cudart,cufft,cufile,curand,cusparse,nvcc,nvjitlink,nvrtc,nvtx,nvvm]>=13.5",
   "nvidia-nvimgcodec-cu13>=0.8",
   "zstandard>=0.23.0",
   "usearch>=2.16.0",
@@ -128,12 +128,17 @@ test-groups = ["test"]
 [tool.cibuildwheel.linux]
 archs = ["x86_64", "aarch64"]
 before-build = ["rm -rf {project}/CMakeCache.txt {project}/build_python {project}/.pytest_cache"]
-# Newer images carry the newer compilers the C++23 sources need.
+# The manylinux images ship GCC 14, below the C++23 floor, so `build-wheels.yml` installs GCC 15 from their AppStream.
 manylinux-aarch64-image = "manylinux_2_34"
 manylinux-x86_64-image = "manylinux_2_34"
 musllinux-aarch64-image = "musllinux_1_2"
 musllinux-x86_64-image = "musllinux_1_2"
 repair-wheel-command = "auditwheel repair --lib-sdir . -w {dest_dir} {wheel}"
+
+[tool.cibuildwheel.linux.environment]
+PATH = "/opt/rh/gcc-toolset-15/root/usr/bin:$PATH"
+# The image lists GCC 14's libraries first, so GCC 15's linker would load their older `libctf` and `libsframe`.
+LD_LIBRARY_PATH = "/opt/rh/gcc-toolset-15/root/usr/lib64:$LD_LIBRARY_PATH"
 
 [tool.cibuildwheel.macos]
 archs = ["x86_64", "universal2", "arm64"]

@@ -11,7 +11,7 @@ env:
   NODE_VERSION: 22
   WASI_SDK_VERSION: "34"
   WASMTIME_VERSION: v50.0.1
-  CUDA_VERSION: "13-4"
+  CUDA_VERSION: "13-5"
   # The host codecs the engine decodes images, video and audio with; WebAssembly builds take decoded media instead.
   UBUNTU_CODECS: >-
     libturbojpeg0-dev libpng-dev libwebp-dev libavformat-dev libavcodec-dev libavutil-dev libswresample-dev
@@ -127,34 +127,23 @@ jobs:
         run: verification/check.sh
 
   # Compile-only: no hosted runner carries a GPU, so this proves both residencies, the trainer and the mesh build.
-  # ROCm publishes no Ubuntu 26.04 packages, so AMD's 26.04 image carries it, and the mounted host folders let the job
-  # free the runner's disk.
+  # The FatWheels GPU image carries CUDA, ROCm and Clang 22, the newest host NVCC accepts, and the mounted host folders
+  # let the job free the runner's disk.
   build_gpu_libraries:
     name: Build NVIDIA and AMD Libraries
     runs-on: ubuntu-26.04
     timeout-minutes: 60
     container:
-      image: rocm/dev-ubuntu-26.04:10.0.0-full
+      image: ghcr.io/ashvardanian/fatwheels:gpu@sha256:adc894895112a6ee6e7d8164bd9180335211e39b05a6bd8d9147ef07c4b3870d
       options: -v /usr/share/dotnet:/host/dotnet -v /usr/local/lib/android:/host/android -v /opt/ghc:/host/ghc
     steps:
       - name: Free Disk Space
         run: rm -rf /host/dotnet/* /host/android/* /host/ghc/*
-      # ROCm 10's Clang is LLVM 23, under which NVCC 13.4's front end rejects libstdc++'s `<atomic>`, so NVCC hosts
-      # on Clang 22.
-      - name: Install CUDA, Clang 22 and the Codecs
+      - name: Install the CUDA Codecs and the Host Codecs
         run: |
-          apt-get update && apt-get install -y curl gnupg git cmake ninja-build python3-venv
-          curl -sSLO https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2604/x86_64/cuda-keyring_1.1-1_all.deb
-          dpkg -i cuda-keyring_1.1-1_all.deb
-          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | gpg --dearmor -o /usr/share/keyrings/llvm.gpg
-          echo "deb [signed-by=/usr/share/keyrings/llvm.gpg] http://apt.llvm.org/resolute/ llvm-toolchain-resolute-22 main" \
-            > /etc/apt/sources.list.d/llvm.list
           apt-get update
-          apt-get install -y clang-22 libibverbs-dev $UBUNTU_CODECS \
-            cuda-minimal-build-"$CUDA_VERSION" cuda-driver-dev-"$CUDA_VERSION" \
-            libnvjpeg-dev-"$CUDA_VERSION" libnpp-dev-"$CUDA_VERSION" \
-            libnvidia-decode-580
-          echo "/usr/local/cuda-${CUDA_VERSION/-/.}/bin" >> "$GITHUB_PATH"
+          apt-get install -y libibverbs-dev $UBUNTU_CODECS \
+            libnvjpeg-dev-"$CUDA_VERSION" libnpp-dev-"$CUDA_VERSION" libnvidia-decode-580
       - name: Checkout Repository
         uses: actions/checkout@v7
       # The loaders read Parquet through libcudf, which ships as a wheel that CMake finds in the repository's `.venv`.
@@ -175,19 +164,10 @@ jobs:
     name: Check the Inference Library Links No GPU Driver
     runs-on: ubuntu-26.04
     timeout-minutes: 30
-    container: rocm/dev-ubuntu-26.04:10.0.0-full
+    container: ghcr.io/ashvardanian/fatwheels:gpu@sha256:adc894895112a6ee6e7d8164bd9180335211e39b05a6bd8d9147ef07c4b3870d
     steps:
-      - name: Install CUDA, Clang 22 and the Codecs
-        run: |
-          apt-get update && apt-get install -y curl gnupg git cmake ninja-build binutils
-          curl -sSLO https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2604/x86_64/cuda-keyring_1.1-1_all.deb
-          dpkg -i cuda-keyring_1.1-1_all.deb
-          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | gpg --dearmor -o /usr/share/keyrings/llvm.gpg
-          echo "deb [signed-by=/usr/share/keyrings/llvm.gpg] http://apt.llvm.org/resolute/ llvm-toolchain-resolute-22 main" \
-            > /etc/apt/sources.list.d/llvm.list
-          apt-get update
-          apt-get install -y clang-22 $UBUNTU_CODECS cuda-minimal-build-"$CUDA_VERSION"
-          echo "/usr/local/cuda-${CUDA_VERSION/-/.}/bin" >> "$GITHUB_PATH"
+      - name: Install the Codecs
+        run: apt-get update && apt-get install -y $UBUNTU_CODECS
       - name: Checkout Repository
         uses: actions/checkout@v7
       - name: Build the Inference Library
@@ -205,34 +185,25 @@ jobs:
   # runners. Clang 22 compiles the host code, as the first Clang to know Olympus.
   build_machine_profile:
     name: Build Machine Profile ${{ matrix.preset }}
-    runs-on: ${{ matrix.cuda_repository == 'sbsa' && 'ubuntu-26.04-arm' || 'ubuntu-26.04' }}
+    runs-on: ${{ contains(fromJSON('["grace_hopper", "vera_rubin"]'), matrix.preset) && 'ubuntu-26.04-arm' || 'ubuntu-26.04' }}
     timeout-minutes: 60
+    container:
+      image: ghcr.io/ashvardanian/fatwheels:gpu@sha256:adc894895112a6ee6e7d8164bd9180335211e39b05a6bd8d9147ef07c4b3870d
+      options: -v /usr/share/dotnet:/host/dotnet -v /usr/local/lib/android:/host/android -v /opt/ghc:/host/ghc
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { preset: xeon4_hopper, cuda_repository: x86_64 }
-          - { preset: xeon6_blackwell, cuda_repository: x86_64 }
-          - { preset: grace_hopper, cuda_repository: sbsa }
-          - { preset: vera_rubin, cuda_repository: sbsa }
+        preset: [xeon4_hopper, xeon6_blackwell, grace_hopper, vera_rubin]
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v7
       - name: Free Disk Space
-        run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
-      - name: Install CUDA, Clang 22 and the Codecs
+        run: rm -rf /host/dotnet/* /host/android/* /host/ghc/*
+      - name: Install the CUDA Codecs and the Host Codecs
         run: |
-          curl -sSLO https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2604/${{ matrix.cuda_repository }}/cuda-keyring_1.1-1_all.deb
-          sudo dpkg -i cuda-keyring_1.1-1_all.deb
-          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor -o /usr/share/keyrings/llvm.gpg
-          echo "deb [signed-by=/usr/share/keyrings/llvm.gpg] http://apt.llvm.org/resolute/ llvm-toolchain-resolute-22 main" \
-            | sudo tee /etc/apt/sources.list.d/llvm.list
-          sudo apt-get update
-          sudo apt-get install -y ninja-build clang-22 libibverbs-dev $UBUNTU_CODECS \
-            cuda-minimal-build-"$CUDA_VERSION" cuda-driver-dev-"$CUDA_VERSION" \
-            libnvjpeg-dev-"$CUDA_VERSION" libnpp-dev-"$CUDA_VERSION" \
-            libnvidia-decode-580
-          echo "/usr/local/cuda-${CUDA_VERSION/-/.}/bin" >> "$GITHUB_PATH"
+          apt-get update
+          apt-get install -y libibverbs-dev $UBUNTU_CODECS \
+            libnvjpeg-dev-"$CUDA_VERSION" libnpp-dev-"$CUDA_VERSION" libnvidia-decode-580
       - name: Install libcudf
         run: |
           python3 -m venv .venv
@@ -243,21 +214,16 @@ jobs:
             -D CMAKE_CUDA_HOST_COMPILER=clang++-22
           cmake --build --preset ${{ matrix.preset }}
 
-  # Compile-only: the Venice profile builds the C library for Zen 6 and MI450-class GPUs, without the trainer, in AMD's
-  # image, as ROCm publishes no Ubuntu 26.04 packages.
+  # Compile-only: the Venice profile builds the C library for Zen 6 and MI450-class GPUs, without the trainer, in the
+  # FatWheels GPU image, which carries ROCm on x86-64.
   build_venice_profile:
     name: Build Machine Profile venice_mi450
     runs-on: ubuntu-26.04
     timeout-minutes: 60
-    container: rocm/dev-ubuntu-26.04:10.0.0-full
+    container: ghcr.io/ashvardanian/fatwheels:gpu@sha256:adc894895112a6ee6e7d8164bd9180335211e39b05a6bd8d9147ef07c4b3870d
     steps:
-      - name: Install Clang 23 and the Codecs
-        run: |
-          apt-get update && apt-get install -y curl gnupg git cmake ninja-build
-          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | gpg --dearmor -o /usr/share/keyrings/llvm.gpg
-          echo "deb [signed-by=/usr/share/keyrings/llvm.gpg] http://apt.llvm.org/resolute/ llvm-toolchain-resolute-23 main" \
-            > /etc/apt/sources.list.d/llvm.list
-          apt-get update && apt-get install -y clang-23 $UBUNTU_CODECS
+      - name: Install the Codecs
+        run: apt-get update && apt-get install -y $UBUNTU_CODECS
       - name: Checkout Repository
         uses: actions/checkout@v7
       - name: Build

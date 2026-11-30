@@ -2,12 +2,20 @@
 
 if (UFORM_CUDA_ARCH)
     enable_language(CUDA)
-    if (CMAKE_CUDA_COMPILER_VERSION VERSION_LESS 13)
-        message(FATAL_ERROR "UForm needs CUDA 13 or newer, found ${CMAKE_CUDA_COMPILER_VERSION}")
+    if (CMAKE_CUDA_COMPILER_VERSION VERSION_LESS 13.5)
+        message(FATAL_ERROR "UForm needs CUDA 13.5 or newer, found ${CMAKE_CUDA_COMPILER_VERSION}")
     endif ()
     # The assembler embeds device-only bundles, see `uform_gpu_bundle`.
     enable_language(ASM)
-    find_package(CUDAToolkit 13 REQUIRED)
+    find_package(CUDAToolkit 13.5 REQUIRED)
+    # C++23: the multidimensional subscript `tensor[row, column]` is the project's indexing default, device code
+    # included. CMake maps that dialect for `nvcc` from 4.3 on, while the minimum is 3.28, so older ones get it here.
+    set(CMAKE_CUDA_STANDARD 23)
+    if (NOT CMAKE_CUDA23_STANDARD_COMPILE_OPTION)
+        set(CMAKE_CUDA23_STANDARD_COMPILE_OPTION "-std=c++23")
+        set(CMAKE_CUDA23_EXTENSION_COMPILE_OPTION "-std=c++23")
+    endif ()
+    set(CMAKE_CUDA_STANDARD_REQUIRED ON)
 endif ()
 # One code object per listed target; `native` leaves CMake to list the visible GPUs through `rocm_agent_enumerator`.
 if (UFORM_ROCM_ARCH)
@@ -26,14 +34,3 @@ endif ()
 if (UFORM_METAL_ARCH AND NOT APPLE)
     message(FATAL_ERROR "UFORM_METAL_ARCH builds the Apple residency, which needs an Apple platform")
 endif ()
-
-# C++23: the multidimensional subscript `tensor[row, column]` is the project's indexing default — device code included,
-# which needs `nvcc` >= 13.1 (`-std=c++23` first shipped there; 13.0 rejects it). Host targets declare `cxx_std_23`
-# themselves, while CMake's own `nvcc` dialect table still stops at 20 (`Modules/Compiler/NVIDIA.cmake` as of CMake 4.3),
-# so no CUDA target can declare `cuda_std_23`, and the dialect and its flag mapping stay here until upstream catches up.
-set(CMAKE_CUDA_STANDARD 23)
-if (CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 13.1 AND NOT CMAKE_CUDA23_STANDARD_COMPILE_OPTION)
-    set(CMAKE_CUDA23_STANDARD_COMPILE_OPTION "-std=c++23")
-    set(CMAKE_CUDA23_EXTENSION_COMPILE_OPTION "-std=c++23")
-endif ()
-set(CMAKE_CUDA_STANDARD_REQUIRED ON)

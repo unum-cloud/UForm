@@ -1,7 +1,8 @@
 # UForm for C++
 
 The C++ SDK is a header-only layer over the stable C ABI in `c/uform/`, so it compiles no tower and links the same library C does.
-It needs a C++20 compiler and CMake 3.28, and throws nothing: every call answers `auto [value, status]`, and every handle is an RAII owner.
+It needs CMake 3.28 and a C++23 compiler: GCC 15, Clang 21 with libstdc++ 15 or libc++ 21, Xcode 26 or VS 2026; CUDA code needs nvcc 13.5.
+It throws nothing: every call answers `auto [value, status]`, and every handle is an RAII owner.
 Every verb is a batch, and every output whose length the call decides lands in an arena you reuse.
 
 - `model_t` encodes text, images, video and audio into pooled embeddings, per-token states and token vectors, and scores calibrated choices over text.

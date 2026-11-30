@@ -501,7 +501,7 @@
       "name": "vera_rubin",
       "inherits": "machine",
       "displayName": "Vera with Rubin - compile only",
-      "description": "Olympus cores need Clang 22 or GCC 15 and CUDA 13.4 names no Rubin code, so it compiles 100f; WFET is on, as no compiler macro reports it, and SVE off, as on Grace.",
+      "description": "Olympus cores need Clang 22 or GCC 15, and the profile compiles 100f; WFET is on, as no compiler macro reports it, and SVE off, as on Grace.",
       "cacheVariables": {
         "UFORM_MARCH": "olympus",
         "UFORM_CUDA_ARCH": "100f",

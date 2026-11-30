@@ -8,7 +8,7 @@ target_include_directories(
     uform_cpp INTERFACE $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/cpp> $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
 )
 target_link_libraries(uform_cpp INTERFACE uform::abi uform::static)
-target_compile_features(uform_cpp INTERFACE cxx_std_20)
+target_compile_features(uform_cpp INTERFACE cxx_std_23)
 
 # The smoke test against the engine loads the checkpoint the suites seed, as the C test does; the stand-in's loads any
 # bytes.
@@ -24,7 +24,7 @@ endif ()
 if (UFORM_BUILD_TEST AND UFORM_BUILD_STUB)
     add_executable(uform_test_cpp_stub test.cpp)
     target_include_directories(uform_test_cpp_stub PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-    target_compile_features(uform_test_cpp_stub PRIVATE cxx_std_20)
+    target_compile_features(uform_test_cpp_stub PRIVATE cxx_std_23)
     target_link_libraries(
         uform_test_cpp_stub PRIVATE uform::abi uform_static_stub fmt::fmt uform_warnings uform_sanitizers
     )

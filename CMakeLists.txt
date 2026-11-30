@@ -5,12 +5,12 @@
 # and test links.
 #
 # Prerequisites — native libraries (apt).
-# The CUDA toolkit must be 13.3+ on `PATH`: `nvcc` needs to be >= 13.1 for `-std=c++23` (see `cmake/uform_gpu.cmake`).
+# The CUDA toolkit must be 13.5+ on `PATH`, the floor `cmake/uform_gpu.cmake` checks for `-std=c++23` device code.
 # The machine default lives in `/etc/profile.d/cuda.sh`, pointing `PATH` / `LD_LIBRARY_PATH` at the `/usr/local/cuda`
 # symlink; repoint that symlink to switch toolkits globally. Then the once-per-machine native set:
 #
 #   sudo apt install -y \
-#     libnpp-dev-13-3 libnvjpeg-dev-13-3 \
+#     libnpp-dev-13-5 libnvjpeg-dev-13-5 \
 #     libavformat-dev libavcodec-dev libavutil-dev libswresample-dev \
 #     libturbojpeg0-dev libpng-dev libwebp-dev \
 #     libibverbs-dev ccache

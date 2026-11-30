@@ -1,7 +1,8 @@
 # UForm for Rust
 
 The crate links the precompiled library and calls the stable C ABI in `c/uform/` through `extern "C"` declarations, so no tower is compiled in your build.
-It needs Rust 1.100 or newer, CMake 3.27 and a C++23 compiler, Clang by default.
+It needs Rust 1.100 or newer, CMake 3.27 and a C++23 compiler: GCC 15, Clang 21 with libstdc++ 15 or libc++ 21, Xcode 26 or VS 2026; CUDA code needs nvcc 13.5.
+The build script takes `clang++` unless `CXX` names another.
 Every verb is a batch, and every output whose length the call decides lands in an arena you reuse.
 
 - `Model` encodes text, images, video and audio into pooled embeddings, per-token states and token vectors, and scores calibrated choices over text.

@@ -13,6 +13,10 @@
  */
 #pragma once
 
+#if !(__cplusplus >= 202302L || (defined(_MSVC_LANG) && _MSVC_LANG > 202002L))
+#error "UForm requires C++23 or later"
+#endif
+
 #include <cassert> // `assert`
 #include <cstddef> // `std::size_t`, `std::byte`
 #include <cstdint> // `std::uint8_t`, `std::uint16_t`, `std::int8_t`, `std::int32_t`
