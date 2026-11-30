@@ -27,7 +27,10 @@ struct vram_placer {
     using stream_t = typename entries_kit_type_::stream_t;
 
     [[no_unique_address]] nk::allocator<b8_t> allocator {};
-    stream_t* stream = nullptr;
+
+    /** The raw handle of @ref stream_record , which the packs queue on. */
+    nk_stream_t stream = nullptr;
+    stream_t* stream_record = nullptr;
 
     /** Copy @p values into @p target , a fresh array in device memory. */
     template <typename value_type_>
@@ -39,7 +42,7 @@ struct vram_placer {
             return expected_t::fail(util::status_code_t::out_of_memory_k, "{} allocation failed ({} bytes)", what,
                                     values.size_bytes());
         return checked(entries_kit_type_::copy(std::as_writable_bytes(std::span<value_type_> {target}),
-                                               std::as_bytes(values), *stream),
+                                               std::as_bytes(values), *stream_record),
                        what);
     }
 };
@@ -151,7 +154,8 @@ struct vram_tower {
                                                    nk_allocator_t policy,
                                                    typename entries_kit_type_::stream_t& stream) noexcept {
         // The weights allocate and free on no stream, outliving the one their packs queue on
-        vram_placer<entries_kit_type_> const placer {nk::allocator<b8_t> {policy, nullptr}, &stream};
+        vram_placer<entries_kit_type_> const placer {nk::allocator<b8_t> {policy, nullptr},
+                                                     entries_kit_type_::raw(stream), &stream};
         auto [weights, status] = pack_weights<products_kit_type_, staging_kit_type_>(checkpoint, geometry, precision,
                                                                                      placer);
         // The copies queued into the weights land before any path frees them or hands them out
