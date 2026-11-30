@@ -228,6 +228,7 @@ static void test_draw_primitives_are_stable() {
     util::u64_t const folded = hash(seed, file_draw_salt_k);
     expect_true(folded == finalize(seed + 0x9E3779B97F4A7C15ull + file_draw_salt_k),
                 "two-arg hash must be the splitmix64 golden-ratio fold (got {})", folded);
+    expect_true(hash(seed, 3u, 5u, 7u) == 0x7F419E9D2C9534A1ull, "four-arg hash must fold from left to right");
 
     std::size_t const draw_count = 100;
     st::basic_vector<util::u8_t> seen;

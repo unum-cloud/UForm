@@ -269,22 +269,22 @@ template <std::unsigned_integral integer_type_>
 struct splitmix64_hash_t {
 
     /** Avalanche one 64-bit word — the splitmix64 finalizer. */
-    [[nodiscard]] constexpr u64_t operator()(u64_t word) const noexcept {
+    [[nodiscard]] static constexpr u64_t operator()(u64_t word) noexcept {
         word = (word ^ (word >> 30)) * 0xBF58476D1CE4E5B9ull;
         word = (word ^ (word >> 27)) * 0x94D049BB133111EBull;
         return word ^ (word >> 31);
     }
 
     /** Fold @p value into @p key — one order-dependent mixing step (golden-ratio increment). */
-    [[nodiscard]] constexpr u64_t operator()(u64_t key, u64_t value) const noexcept {
-        return (*this)(key + 0x9E3779B97F4A7C15ull + value);
+    [[nodiscard]] static constexpr u64_t operator()(u64_t key, u64_t value) noexcept {
+        return operator()(key + 0x9E3779B97F4A7C15ull + value);
     }
 
     /** Fold three or more values left to right by recursing on the two-argument step. */
     template <typename... rest_>
         requires(sizeof...(rest_) >= 1)
-    [[nodiscard]] constexpr u64_t operator()(u64_t key, u64_t value, rest_... rest) const noexcept {
-        return (*this)((*this)(key, value), static_cast<u64_t>(rest)...);
+    [[nodiscard]] static constexpr u64_t operator()(u64_t key, u64_t value, rest_... rest) noexcept {
+        return operator()(operator()(key, value), static_cast<u64_t>(rest)...);
     }
 };
 
