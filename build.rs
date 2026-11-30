@@ -232,6 +232,23 @@ fn build_library(manifest: &Path, chosen: Implementation, target_os: &str) -> Re
         library.define("CMAKE_CUDA_HOST_COMPILER", &compiler);
     }
 
+    // A changed list, or an unset one after a set one, must reach the cache, which a skipped
+    // configure never rewrites; unset means `CMakeLists.txt`'s default.
+    println!("cargo:rerun-if-env-changed=UFORM_ENCODER_DTYPES");
+    let dtypes = match env::var("UFORM_ENCODER_DTYPES") {
+        Ok(dtypes) => dtypes,
+        Err(env::VarError::NotPresent) => String::from("bf16;e4m3"),
+        Err(error) => return Err(error.into()),
+    };
+    library.define("UFORM_ENCODER_DTYPES:STRING", &dtypes);
+    let cache = PathBuf::from(env::var("OUT_DIR")?).join("build/CMakeCache.txt");
+    let matches_cache = std::fs::read_to_string(cache).is_ok_and(|contents| {
+        contents.lines().any(|line| line.strip_prefix("UFORM_ENCODER_DTYPES:STRING=") == Some(dtypes.as_str()))
+    });
+    if !matches_cache {
+        library.always_configure(true);
+    }
+
     // `cmake-rs` has no WASI system name to hand CMake, so the checked-in toolchain names the SDK
     // and the sysroot; the one thing a user sets is `WASI_SDK_PATH`.
     if target_os == "wasi" {

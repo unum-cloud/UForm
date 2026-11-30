@@ -3213,6 +3213,12 @@ char const doc_capabilities_compiled[] =                                        
     "The hardware capabilities this binary was compiled with, comma-separated.\n" //
     "Calls `uform_capabilities_compiled`.";
 
+char const doc_encoder_dtypes_compiled[] =                                                       //
+    "encoder_dtypes_compiled() -> int\n"                                                         //
+    "\n"                                                                                         //
+    "The block-product dtypes this build's encoder compiles, bit n standing for the Scalar n.\n" //
+    "Calls `uform_encoder_dtypes_compiled`.";
+
 char const doc_capabilities_available[] =                                          //
     "capabilities_available() -> str\n"                                            //
     "\n"                                                                           //
@@ -3223,6 +3229,10 @@ PyObject* api_version(PyObject* self, PyObject* unused) { return PyUnicode_FromS
 
 PyObject* api_capabilities_compiled(PyObject* self, PyObject* unused) {
     return PyUnicode_FromString(uform_capabilities_compiled());
+}
+
+PyObject* api_encoder_dtypes_compiled(PyObject* self, PyObject* unused) {
+    return PyLong_FromUnsignedLongLong(uform_encoder_dtypes_compiled());
 }
 
 PyObject* api_capabilities_available(PyObject* self, PyObject* unused) {

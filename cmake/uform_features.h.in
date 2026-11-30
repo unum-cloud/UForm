@@ -1,0 +1,21 @@
+/**
+ *  @file uform_features.h
+ *  @brief The members this build selected, generated from `cmake/uform_features.cmake` and the
+ *      `UFORM_ENCODER_DTYPES` list it validated.
+ */
+#pragma once
+#include <cstdint> // `std::uint64_t`
+
+#include "uform/types.h" // `uform_scalar_t`, whose values number the mask's bits
+
+namespace unum::uform {
+
+/** Bit @c n is set when the encoder compiles block products of the @c uform_scalar_t valued @c n . */
+inline constexpr std::uint64_t encoder_dtypes_compiled_k = @uform_ENCODER_DTYPES_mask_@ull;
+
+/** Whether this build compiles the encoder's block products in the known scalar @p dtype . */
+[[nodiscard]] constexpr bool encoder_dtype_compiled(uform_scalar_t dtype) noexcept {
+    return (encoder_dtypes_compiled_k >> dtype) & 1;
+}
+
+} // namespace unum::uform

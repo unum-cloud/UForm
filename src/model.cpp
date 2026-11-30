@@ -69,13 +69,17 @@ static bool propagate_load_failure(util::status_t status, load_stage_t stage, uf
 }
 
 /** The precision @p quantization names, false once @p outcome records that the blocks
- *  run in neither. */
+ *  run in neither or that this build left it out. */
 static bool precision_of(uform_scalar_t quantization, ue::precision_t& precision, uform_outcome_t* outcome) noexcept {
     switch (quantization) {
-    case uform_scalar_bf16_k: precision = ue::precision_t::bf16_k; return true;
-    case uform_scalar_e4m3_k: precision = ue::precision_t::e4m3_k; return true;
+    case uform_scalar_bf16_k: precision = ue::precision_t::bf16_k; break;
+    case uform_scalar_e4m3_k: precision = ue::precision_t::e4m3_k; break;
     default: return propagate_error(uform_status_unsupported_k, outcome, "Blocks run in bf16 or e4m3 only");
     }
+    if (!encoder_dtype_compiled(quantization))
+        return propagate_error(uform_status_unsupported_k, outcome,
+                               "This build's UFORM_ENCODER_DTYPES leaves the dtype out");
+    return true;
 }
 
 /** Bytes one tower of @p geometry holds in @p precision : the block products in its dtype, the

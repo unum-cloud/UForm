@@ -20,7 +20,7 @@ from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
-from base import BACKEND_AXES, MAX_CASES_PER_TEST, SETTINGS, stream_key
+from base import BACKEND_AXES, MAX_CASES_PER_TEST, SETTINGS, encoder_dtype_compiled, stream_key
 
 import uform
 
@@ -94,7 +94,15 @@ def unraisable(monkeypatch: pytest.MonkeyPatch) -> list[object]:
 
 
 @pytest.fixture
-def checkpoint(tmp_path: Path) -> Path:
+def checkpoint(any_checkpoint: Path) -> Path:
+    """`any_checkpoint` for a test loading its model in BFloat16, skipped when this build leaves bf16 out."""
+    if not encoder_dtype_compiled(uform.Scalar.BF16):
+        pytest.skip("needs bf16 in UFORM_ENCODER_DTYPES")
+    return any_checkpoint
+
+
+@pytest.fixture
+def any_checkpoint(tmp_path: Path) -> Path:
     """The tiny checkpoint `UFORM_TEST_CHECKPOINT` names, or a file of stand-in bytes only the stub loads."""
     named = os.environ.get("UFORM_TEST_CHECKPOINT")
     if named:

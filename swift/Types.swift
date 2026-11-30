@@ -992,6 +992,12 @@ public func version() -> String { String(cString: uform_version_name()) }
 /// `uform_capabilities_compiled`.
 public func capabilitiesCompiled() -> String { String(cString: uform_capabilities_compiled()) }
 
+/// Whether the linked encoder compiles block products in `scalar`, so a model loads in it. Calls
+/// `uform_encoder_dtypes_compiled`.
+public func encoderDTypeCompiled(_ scalar: Scalar) -> Bool {
+    uform_encoder_dtypes_compiled() >> UInt64(scalar.raw.rawValue) & 1 == 1
+}
+
 /// The hardware capabilities the current machine offers at runtime, comma separated. Calls
 /// `uform_capabilities_available`.
 public func capabilitiesAvailable() -> String { String(cString: uform_capabilities_available()) }

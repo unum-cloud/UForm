@@ -955,6 +955,8 @@ UFORM_EXPORT char const* uform_capabilities_compiled(void) {
     return rendered;
 }
 
+UFORM_EXPORT std::uint64_t uform_encoder_dtypes_compiled(void) { return encoder_dtypes_compiled_k; }
+
 UFORM_EXPORT char const* uform_capabilities_available(void) {
     static char const* const rendered = [] {
         static char text[NUMKONG_CAPABILITIES_NAME_CAPACITY] = {};

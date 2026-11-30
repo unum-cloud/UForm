@@ -1212,6 +1212,10 @@ UFORM_EXPORT char const* uform_version_name(void);
 /** The hardware capabilities this binary was compiled with, as a comma-separated static string. */
 UFORM_EXPORT char const* uform_capabilities_compiled(void);
 
+/** The block-product dtypes the encoder compiles, bit @c n standing for the @c uform_scalar_t
+ *  valued @c n ; a model load in any other answers @c uform_status_unsupported_k . */
+UFORM_EXPORT uint64_t uform_encoder_dtypes_compiled(void);
+
 /** The hardware capabilities the current machine offers at runtime, as a
  *  comma-separated static string. */
 UFORM_EXPORT char const* uform_capabilities_available(void);

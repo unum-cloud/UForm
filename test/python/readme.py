@@ -16,7 +16,9 @@ Date: November 16, 2026
 from pathlib import Path
 
 import pytest
-from base import numpy_available, png
+from base import encoder_dtype_compiled, numpy_available, png
+
+import uform
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -47,6 +49,7 @@ def test_readme_quickstart(readme: str, workspace: Path, capsys: pytest.CaptureF
     assert printed.startswith(("'a cat on a mat'", "'a sunrise over the bay'"))
 
 
+@pytest.mark.skipif(not encoder_dtype_compiled(uform.Scalar.E4M3), reason="needs e4m3 in UFORM_ENCODER_DTYPES")
 def test_readme_models(workspace: Path, capsys: pytest.CaptureFixture[str]):
     """The Models snippet loads a Float8 model and prints its description."""
     exec(compile("import uform\n" + block("python/README.md", "Models"), "python/README.md", "exec"), {})

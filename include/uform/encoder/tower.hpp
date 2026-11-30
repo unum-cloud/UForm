@@ -33,6 +33,8 @@
 
 #include <span> // `std::span` — the scratch a call writes, owned by its caller
 
+#include <uform_features.h> // `encoder_dtype_compiled` — the block-product dtypes this build compiles
+
 #include <numkong/capabilities.h> // `nk_stream_t`, `nk_status_t`
 #include <numkong/memory.hpp>     // `nk::allocator` — packs on NumKong's alignment
 
@@ -287,14 +289,13 @@ template <typename attention_kit_type_>
 [[nodiscard]] static expected<std::size_t> keys_values_bytes(geometry_t const& geometry, precision_t precision,
                                                              std::size_t tokens, std::size_t segments) noexcept {
     nk_size_t block_bytes = 0, pool_bytes = 0;
-    nk_status_t status = precision == precision_t::bf16_k
-                             ? attention_kit_type_::pack_size_bf16(geometry.heads(), geometry.head_width, tokens,
-                                                                   segments, &block_bytes)
-                             : attention_kit_type_::pack_size_e4m3(geometry.heads(), geometry.head_width, tokens,
-                                                                   segments, &block_bytes);
-    if (status == nk_success_k)
-        status = attention_kit_type_::pack_size_bf16(geometry.heads(), geometry.head_width, tokens, segments,
-                                                     &pool_bytes);
+    // BFloat16 blocks pack exactly as the pool does, so only E4M3 ones size apart
+    nk_status_t status = attention_kit_type_::pack_size_bf16(geometry.heads(), geometry.head_width, tokens, segments,
+                                                             &pool_bytes);
+    if constexpr (encoder_dtype_compiled(uform_scalar_e4m3_k))
+        if (status == nk_success_k && precision == precision_t::e4m3_k)
+            status = attention_kit_type_::pack_size_e4m3(geometry.heads(), geometry.head_width, tokens, segments,
+                                                         &block_bytes);
     if (status != nk_success_k)
         return expected<std::size_t>::fail(util::status_code_t::internal_k, "attention pack sizing failed: {}",
                                            nk_status_name(status));
@@ -364,7 +365,7 @@ template <typename products_kit_type_, typename staging_kit_type_, typename plac
     nk_size_t bytes = 0;
     nk_status_t status = nk_success_k;
     if (precision == precision_t::bf16_k) status = products_kit_type_::pack_size_bf16(outputs, inputs, &bytes);
-    else if constexpr (an_e4m3_products_kit<products_kit_type_>)
+    else if constexpr (encoder_dtype_compiled(uform_scalar_e4m3_k) && an_e4m3_products_kit<products_kit_type_>)
         status = products_kit_type_::pack_size_e4m3(outputs, inputs, &bytes);
     else return expected_t::fail(util::status_code_t::unsupported_k, "The class has no E4M3 products");
     if (status != nk_success_k)
@@ -381,7 +382,7 @@ template <typename products_kit_type_, typename staging_kit_type_, typename plac
                                                      packed.bytes.data(), 0, outputs, placer.stream),
                        "packing");
     }
-    if constexpr (an_e4m3_products_kit<products_kit_type_>) {
+    if constexpr (encoder_dtype_compiled(uform_scalar_e4m3_k) && an_e4m3_products_kit<products_kit_type_>) {
         st::basic_vector<f32_t> wide;
         st::basic_vector<nk_e4m3_t> shadow;
         if (st::failed(wide.resize(st::assume_uninitialized, scalars)) ||
@@ -419,7 +420,8 @@ template <typename products_kit_type_, typename staging_kit_type_, typename plac
  *
  *  @par Statuses:
  *  - @c status_code_t::invalid_argument_k A tensor is missing or misshapen.
- *  - @c status_code_t::unsupported_k E4M3 asked of a products kit without E4M3 kernels.
+ *  - @c status_code_t::unsupported_k A @p precision this build's @c UFORM_ENCODER_DTYPES
+ *    leaves out, or E4M3 asked of a products kit without E4M3 kernels.
  */
 template <typename products_kit_type_, typename staging_kit_type_, typename placer_type_>
 [[nodiscard]] static expected<tower_weights_t> pack_weights(util::checkpoint_to_load_t const& checkpoint,
@@ -427,6 +429,9 @@ template <typename products_kit_type_, typename staging_kit_type_, typename plac
                                                             placer_type_ const& placer) noexcept {
     using result_t = expected<tower_weights_t>;
     std::size_t const hidden = geometry.hidden, ffn = geometry.ffn();
+    if (!encoder_dtype_compiled(precision == precision_t::bf16_k ? uform_scalar_bf16_k : uform_scalar_e4m3_k))
+        return result_t::fail(util::status_code_t::unsupported_k,
+                              "This build's UFORM_ENCODER_DTYPES leaves the dtype out");
     tower_weights_t weights;
     weights.geometry = geometry;
     weights.precision = precision;
@@ -636,7 +641,7 @@ template <typename steps_type_>
                 return products_kit_t::multiply_bf16(static_cast<nk_bf16_t const*>(tile_inputs), weight.bytes.data(),
                                                      tile, count, outputs, inputs, stride, products.stride_bytes(0),
                                                      nullptr, 0, stream);
-            if constexpr (an_e4m3_products_kit<products_kit_t>)
+            if constexpr (encoder_dtype_compiled(uform_scalar_e4m3_k) && an_e4m3_products_kit<products_kit_t>)
                 return products_kit_t::multiply_e4m3(static_cast<nk_e4m3_t const*>(tile_inputs), weight.bytes.data(),
                                                      tile, count, outputs, inputs, stride, products.stride_bytes(0),
                                                      nullptr, 0, stream);
@@ -727,11 +732,13 @@ template <typename steps_type_>
                         bf16_rows[nk::all, keys, nk::slice].data(), bf16_rows.stride_bytes(0),
                         bf16_rows[nk::all, values, nk::slice].data(), bf16_rows.stride_bytes(0), a.keys_values.data(),
                         first, first + count, stream);
-                return attention_kit_t::pack_e4m3(heads, head_width, a.packed_offsets.data(), nullptr, segments,
-                                                  e4m3_rows[nk::all, keys, nk::slice].data(), e4m3_rows.stride_bytes(0),
-                                                  e4m3_rows[nk::all, values, nk::slice].data(),
-                                                  e4m3_rows.stride_bytes(0), a.keys_values.data(), first, first + count,
-                                                  stream);
+                if constexpr (encoder_dtype_compiled(uform_scalar_e4m3_k))
+                    return attention_kit_t::pack_e4m3(
+                        heads, head_width, a.packed_offsets.data(), nullptr, segments,
+                        e4m3_rows[nk::all, keys, nk::slice].data(), e4m3_rows.stride_bytes(0),
+                        e4m3_rows[nk::all, values, nk::slice].data(), e4m3_rows.stride_bytes(0), a.keys_values.data(),
+                        first, first + count, stream);
+                else return nk_missing_kernel_k; // the load refused E4M3
             });
         if (!packed) return packed;
         f32r2_span_t const attended = products_of(tokens, hidden);
@@ -744,11 +751,14 @@ template <typename steps_type_>
                                        bf16_rows[nk::all, queries, nk::slice].data(), bf16_rows.stride_bytes(0),
                                        a.keys_values.data(), attended.data(), attended.stride_bytes(0), nullptr, first,
                                        first + count, nullptr, 0, stream);
-                               return attention_kit_t::attend_e4m3(
-                                   heads, heads, head_width, a.packed_offsets.data(), tokens, scale, NUMKONG_SIZE_MAX,
-                                   NUMKONG_SIZE_MAX, e4m3_rows[nk::all, queries, nk::slice].data(),
-                                   e4m3_rows.stride_bytes(0), a.keys_values.data(), attended.data(),
-                                   attended.stride_bytes(0), nullptr, first, first + count, nullptr, 0, stream);
+                               if constexpr (encoder_dtype_compiled(uform_scalar_e4m3_k))
+                                   return attention_kit_t::attend_e4m3(
+                                       heads, heads, head_width, a.packed_offsets.data(), tokens, scale,
+                                       NUMKONG_SIZE_MAX, NUMKONG_SIZE_MAX,
+                                       e4m3_rows[nk::all, queries, nk::slice].data(), e4m3_rows.stride_bytes(0),
+                                       a.keys_values.data(), attended.data(), attended.stride_bytes(0), nullptr, first,
+                                       first + count, nullptr, 0, stream);
+                               else return nk_missing_kernel_k; // the load refused E4M3
                            });
     };
     auto rotate = [&]() noexcept { // the Q and K heads lie back to back, so one angle row turns both
@@ -768,36 +778,35 @@ template <typename steps_type_>
         return rows_span_t {e4m3r2_span_t {a.shadow.data(), tokens, width}, nk_e4m3_k};
     };
 
-    for (block_weights_t const& block : weights.blocks) {
+    // Templates, so the blocks of a dtype this build leaves out are never instantiated
+    auto run_bf16_block = [&]<typename block_type_>(block_type_ const& block) noexcept {
         packed_weight_t const* const products = block.products;
-        if (precision == precision_t::bf16_k) {
-            f32r2_span_t const qkv_products = products_of(tokens, 3 * hidden);
-            f32r2_span_t const gate_up_products = products_of(tokens, 2 * ffn);
-            staged = rmscast(a.wide_residual, block.pre_norm, a.normalized, 1, hidden);
-            if (staged) staged = project(products[product_qkv_k], {a.normalized, nk_bf16_k}, qkv_products);
-            if (staged) staged = cast({qkv_products, nk_f32_k}, {a.qkv, nk_bf16_k});
-            if (staged) staged = rmscast(qkv_products, {}, a.qkv, 2 * heads, head_width);
-            if (staged) staged = rotate();
-            if (staged) staged = attend({a.qkv, nk_bf16_k});
-            if (staged) staged = cast({products_of(tokens, hidden), nk_f32_k}, {a.normalized, nk_bf16_k});
-            if (staged) staged = project(products[product_out_k], {a.normalized, nk_bf16_k}, a.wide_joined);
-            if (staged) staged = add(a.wide_joined, a.wide_residual);
-            if (staged) staged = rmscast(a.wide_joined, block.post_norm, a.normalized, 1, hidden);
-            if (staged) staged = project(products[product_gate_up_k], {a.normalized, nk_bf16_k}, gate_up_products);
-            if (staged)
-                staged = steps.split(tokens, rows_share, "SwiGLU", [&](std::size_t first, std::size_t count) noexcept {
-                    f32_t const* const gate = gate_up_products.row(first).data();
-                    return elementwise_kit_t::swiglu_f32(gate, gate + ffn, a.wide_activated.row(first).data(), count,
-                                                         ffn, gate_up_products.stride_bytes(0),
-                                                         gate_up_products.stride_bytes(0),
-                                                         a.wide_activated.stride_bytes(0), 1.0f, 1.0f, stream);
-                });
-            if (staged) staged = cast({a.wide_activated, nk_f32_k}, {a.narrow_activated, nk_bf16_k});
-            if (staged) staged = project(products[product_down_k], {a.narrow_activated, nk_bf16_k}, a.wide_residual);
-            if (staged) staged = add(a.wide_residual, a.wide_joined);
-            if (!staged) return staged;
-            continue;
-        }
+        f32r2_span_t const qkv_products = products_of(tokens, 3 * hidden);
+        f32r2_span_t const gate_up_products = products_of(tokens, 2 * ffn);
+        staged = rmscast(a.wide_residual, block.pre_norm, a.normalized, 1, hidden);
+        if (staged) staged = project(products[product_qkv_k], {a.normalized, nk_bf16_k}, qkv_products);
+        if (staged) staged = cast({qkv_products, nk_f32_k}, {a.qkv, nk_bf16_k});
+        if (staged) staged = rmscast(qkv_products, {}, a.qkv, 2 * heads, head_width);
+        if (staged) staged = rotate();
+        if (staged) staged = attend({a.qkv, nk_bf16_k});
+        if (staged) staged = cast({products_of(tokens, hidden), nk_f32_k}, {a.normalized, nk_bf16_k});
+        if (staged) staged = project(products[product_out_k], {a.normalized, nk_bf16_k}, a.wide_joined);
+        if (staged) staged = add(a.wide_joined, a.wide_residual);
+        if (staged) staged = rmscast(a.wide_joined, block.post_norm, a.normalized, 1, hidden);
+        if (staged) staged = project(products[product_gate_up_k], {a.normalized, nk_bf16_k}, gate_up_products);
+        if (staged)
+            staged = steps.split(tokens, rows_share, "SwiGLU", [&](std::size_t first, std::size_t count) noexcept {
+                f32_t const* const gate = gate_up_products.row(first).data();
+                return elementwise_kit_t::swiglu_f32(gate, gate + ffn, a.wide_activated.row(first).data(), count, ffn,
+                                                     gate_up_products.stride_bytes(0), gate_up_products.stride_bytes(0),
+                                                     a.wide_activated.stride_bytes(0), 1.0f, 1.0f, stream);
+            });
+        if (staged) staged = cast({a.wide_activated, nk_f32_k}, {a.narrow_activated, nk_bf16_k});
+        if (staged) staged = project(products[product_down_k], {a.narrow_activated, nk_bf16_k}, a.wide_residual);
+        if (staged) staged = add(a.wide_residual, a.wide_joined);
+    };
+    auto run_e4m3_block = [&]<typename block_type_>(block_type_ const& block) noexcept {
+        packed_weight_t const* const products = block.products;
         staged = rmsnorm(a.narrow_residual, block.pre_norm, a.normalized, 1, hidden);
         if (staged) staged = quantize(a.normalized);
         if (staged) staged = project(products[product_qkv_k], shadow_of(hidden), products_of(tokens, 3 * hidden));
@@ -830,6 +839,12 @@ template <typename steps_type_>
         if (staged) staged = quantize(a.narrow_activated);
         if (staged) staged = project(products[product_down_k], shadow_of(ffn), products_of(tokens, hidden));
         if (staged) staged = rescale(block, product_down_k, a.narrow_joined, a.narrow_residual);
+    };
+    for (block_weights_t const& block : weights.blocks) {
+        if constexpr (encoder_dtype_compiled(uform_scalar_bf16_k))
+            if (precision == precision_t::bf16_k) run_bf16_block(block);
+        if constexpr (encoder_dtype_compiled(uform_scalar_e4m3_k))
+            if (precision == precision_t::e4m3_k) run_e4m3_block(block);
         if (!staged) return staged;
     }
 

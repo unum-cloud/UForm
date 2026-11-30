@@ -21,9 +21,12 @@ const { Arena, Executor, Model, Outputs, Scalar, Status } = uform;
 const named = process.env.UFORM_TEST_CHECKPOINT;
 const checkpointPath = named || path.join(fs.mkdtempSync(path.join(os.tmpdir(), "uform-")), "model.safetensors");
 if (!named) fs.writeFileSync(checkpointPath, Buffer.from("a stand-in checkpoint"));
-const described = Model.loadRam(checkpointPath);
-const { dimensions, context, tokenWidth, choiceTemperatureGroups } = described.describe();
-described.free();
+/** Whether this build's UFORM_ENCODER_DTYPES keeps a dtype; a left-out one loads as unsupported. */
+const keeps = uform.encoderDTypeCompiled;
+const needsBf16 = keeps(Scalar.BF16) ? false : "needs bf16 in UFORM_ENCODER_DTYPES";
+const described = needsBf16 ? null : Model.loadRam(checkpointPath);
+const { dimensions, context, tokenWidth, choiceTemperatureGroups } = described ? described.describe() : {};
+described?.free();
 
 // Whether `verb` throws an error whose `code` is `status`.
 function throwsStatus(verb, status) {
@@ -133,13 +136,14 @@ test("arenas describe where their outputs live and whether the host reads them",
   throwsStatus(() => arena.describe(), Status.InvalidArgument);
 });
 
-test("models load from paths and buffers and describe themselves", () => {
+test("models load from paths and buffers and describe themselves", { skip: needsBf16 }, () => {
   const model = Model.loadRam(checkpointPath);
   const description = model.describe();
   assert.ok(description.dimensions > 0 && description.context > 0);
   assert.strictEqual(description.quantization, Scalar.BF16);
-  const buffered = Model.loadRamBuffer(fs.readFileSync(checkpointPath), { quantization: Scalar.E4M3 });
-  assert.strictEqual(buffered.describe().quantization, Scalar.E4M3);
+  const quantization = keeps(Scalar.E4M3) ? Scalar.E4M3 : Scalar.BF16;
+  const buffered = Model.loadRamBuffer(fs.readFileSync(checkpointPath), { quantization });
+  assert.strictEqual(buffered.describe().quantization, quantization);
   assert.strictEqual(buffered.describe().dimensions, dimensions);
   throwsStatus(() => Model.loadRam(checkpointPath + ".missing"), Status.Io);
   throwsStatus(() => Model.loadRam(checkpointPath, { quantization: Scalar.F32 }), Status.Unsupported);
@@ -149,7 +153,15 @@ test("models load from paths and buffers and describe themselves", () => {
   model.free();
 });
 
-test("text lands embeddings and states with Arrow offsets and stats", () => {
+const leftOut = [Scalar.BF16, Scalar.E4M3].filter((scalar) => !keeps(scalar));
+const keepsBoth = leftOut.length ? false : "needs a left-out dtype";
+test("loads in a dtype UFORM_ENCODER_DTYPES leaves out throw unsupported", { skip: keepsBoth }, () => {
+  for (const quantization of leftOut) {
+    throwsStatus(() => Model.loadRam(checkpointPath, { quantization }), Status.Unsupported);
+  }
+});
+
+test("text lands embeddings and states with Arrow offsets and stats", { skip: needsBf16 }, () => {
   using model = Model.loadRam(checkpointPath);
   using arena = new Arena();
   const texts = ["hello", "", "a".repeat(context + 88)];
@@ -177,7 +189,7 @@ test("text lands embeddings and states with Arrow offsets and stats", () => {
   assert.strictEqual(halves.embeddings.stride, dimensions * 2);
 });
 
-test("every call rewinds its arena, detaching the views of the call before it", () => {
+test("every call rewinds its arena, detaching the views of the call before it", { skip: needsBf16 }, () => {
   using model = Model.loadRam(checkpointPath);
   const arena = new Arena();
   const kept = new Arena();
@@ -195,7 +207,7 @@ test("every call rewinds its arena, detaching the views of the call before it", 
   throwsStatus(() => elsewhere.embeddings.data, Status.InvalidArgument);
 });
 
-test("receivers choose completion and the verb stays: blocking and deferred agree", async () => {
+test("receivers choose completion and the verb stays: blocking and deferred agree", { skip: needsBf16 }, async () => {
   using executor = Executor.forRam();
   using model = Model.loadRam(checkpointPath, { executor });
   using arena = new Arena(executor);
@@ -219,7 +231,7 @@ test("receivers choose completion and the verb stays: blocking and deferred agre
   throwsStatus(() => model.deferred(undefined), Status.InvalidArgument);
 });
 
-test("a final deferred call gives back its executor and its arena at once", async () => {
+test("a final deferred call gives back its executor and its arena at once", { skip: needsBf16 }, async () => {
   using executor = Executor.forRam();
   using model = Model.loadRam(checkpointPath);
   using arena = new Arena(executor);
@@ -230,7 +242,7 @@ test("a final deferred call gives back its executor and its arena at once", asyn
   executor.drain();
 });
 
-test("a call naming an arena another call holds throws contended without running", () => {
+test("a call naming an arena another call holds throws contended without running", { skip: needsBf16 }, () => {
   using model = Model.loadRam(checkpointPath);
   using arena = new Arena();
   const refused = [];
@@ -245,7 +257,7 @@ test("a call naming an arena another call holds throws contended without running
   assert.ok(refused.length > 0 && refused.every((code) => code === Status.Contended));
 });
 
-test("pixels take ImageData and RGB alike", () => {
+test("pixels take ImageData and RGB alike", { skip: needsBf16 }, () => {
   using model = Model.loadRam(checkpointPath);
   using arena = new Arena();
   const rgba = imageData(17, 9, 3);
@@ -259,7 +271,7 @@ test("pixels take ImageData and RGB alike", () => {
   throwsStatus(() => model.imageEncodePixels([{ data: new Uint8Array(5), width: 2, height: 2 }], arena), Status.ShapeMismatch);
 });
 
-test("samples and encoded files count their tokens", () => {
+test("samples and encoded files count their tokens", { skip: needsBf16 }, () => {
   using model = Model.loadRam(checkpointPath);
   using arena = new Arena();
   const samples = model.audioEncodeSamples([new Float32Array(1000), new Float32Array(256)], 16000, arena, {
@@ -287,7 +299,7 @@ test("samples and encoded files count their tokens", () => {
   if (video) assert.strictEqual(video.embeddings.rows, 1);
 });
 
-test("progress runs on the calling thread, and stops or reports its throw uncaught", () => {
+test("progress runs on the calling thread, and stops or reports its throw uncaught", { skip: needsBf16 }, () => {
   using model = Model.loadRam(checkpointPath);
   using arena = new Arena();
   const heard = [];
@@ -318,7 +330,7 @@ test("progress runs on the calling thread, and stops or reports its throw uncaug
   throwsStatus(() => model.on(executor).textEncode(["a"], arena, { progress: () => true }), Status.InvalidArgument);
 });
 
-test("class ceilings take their C names and fall to the best class under them, and the GPU listing answers", () => {
+test("class ceilings take their C names and fall to the best class under them, and the GPU listing answers", { skip: needsBf16 }, () => {
   for (const device of uform.gpuDevices()) assert.strictEqual(typeof device.gpuClass, "string");
   using model = Model.loadRam(checkpointPath, { cpuClassCeiling: "serial" });
   const description = model.describe();
@@ -332,7 +344,7 @@ test("class ceilings take their C names and fall to the best class under them, a
   Executor.forRam({ cpuClassCeiling: "serial" }).free();
 });
 
-test("token vectors are unit rows beside the states, or unsupported without a token head", () => {
+test("token vectors are unit rows beside the states, or unsupported without a token head", { skip: needsBf16 }, () => {
   using model = Model.loadRam(checkpointPath);
   using arena = new Arena();
   const outputs = Outputs.States | Outputs.TokenVectors;
@@ -346,7 +358,7 @@ test("token vectors are unit rows beside the states, or unsupported without a to
   }
 });
 
-test("choices sum to one per item, or unsupported without the byte decoder", () => {
+test("choices sum to one per item, or unsupported without the byte decoder", { skip: needsBf16 }, () => {
   using model = Model.loadRam(checkpointPath);
   using arena = new Arena();
   const texts = ["keep this candidate?", "expand which neighbour?", "a".repeat(context + 4)];
@@ -363,7 +375,7 @@ test("choices sum to one per item, or unsupported without the byte decoder", () 
   throwsStatus(() => model.textChoose(texts, choices, arena, past), Status.InvalidArgument);
 });
 
-test("the README's Quickstart runs as written and names a caption", () => {
+test("the README's Quickstart runs as written and names a caption", { skip: needsBf16 }, () => {
   // The Node block of `## Quickstart`, run in a directory holding the files it names; only the
   // package specifier is pointed at the in-tree build.
   const readme = fs.readFileSync(path.join(__dirname, "README.md"), "utf8");
@@ -400,7 +412,7 @@ test("training reports device on a build without GPUs", () => {
 const wasmModule = path.join(__dirname, "dist", "wasm", "uform.mjs");
 const wasmSkip = fs.existsSync(wasmModule) ? false : "run `npm run build-wasm` first";
 
-test("wasm: text reproduces the addon's embeddings through heap-laid structures", { skip: wasmSkip }, async () => {
+test("wasm: text reproduces the addon's embeddings through heap-laid structures", { skip: wasmSkip || needsBf16 }, async () => {
   const wasm = require("./dist/cjs/wasm.js");
   await wasm.initialize();
   const model = wasm.Model.loadRamBuffer(fs.readFileSync(checkpointPath));
@@ -419,7 +431,7 @@ test("wasm: text reproduces the addon's embeddings through heap-laid structures"
   throwsStatus(() => encoded.embeddings.data, Status.InvalidArgument);
 });
 
-test("wasm: pixels, samples, receivers and refusals", { skip: wasmSkip }, async () => {
+test("wasm: pixels, samples, receivers and refusals", { skip: wasmSkip || needsBf16 }, async () => {
   const wasm = require("./dist/cjs/wasm.js");
   const model = wasm.Model.loadRamBuffer(new Uint8Array(fs.readFileSync(checkpointPath)).buffer);
   const arena = new wasm.Arena();

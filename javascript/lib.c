@@ -29,6 +29,7 @@ NAPI_MODULE_INIT() {
     static napi_property_descriptor const module_properties[] = {
         {"version", NULL, uform_js_version, NULL, NULL, NULL, napi_default, NULL},
         {"capabilitiesCompiled", NULL, uform_js_capabilities_compiled, NULL, NULL, NULL, napi_default, NULL},
+        {"encoderDTypesCompiled", NULL, uform_js_encoder_dtypes_compiled, NULL, NULL, NULL, napi_default, NULL},
         {"capabilitiesAvailable", NULL, uform_js_capabilities_available, NULL, NULL, NULL, napi_default, NULL},
         {"gpuDevices", NULL, uform_js_gpu_devices, NULL, NULL, NULL, napi_default, NULL},
     };

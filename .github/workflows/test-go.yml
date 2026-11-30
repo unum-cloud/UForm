@@ -10,7 +10,7 @@ jobs:
   test_go_ubuntu_gcc:
     name: Test Go on Ubuntu with GCC 16
     runs-on: ubuntu-26.04
-    container: ghcr.io/ashvardanian/fatwheels:cpu@sha256:245a516be5150bd61545eacb259c0478b3a55dcd10235c0ecc230e1eba162635
+    container: ghcr.io/ashvardanian/fatwheels:cpu@sha256:dea62ae1cefc270388aabe2301e55970f5408693df8bf59d3b9d88ed5e527f7e
     env: { CC: gcc-16.2, CXX: g++-16.2 }
     steps:
       - name: Checkout Repository

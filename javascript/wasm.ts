@@ -59,6 +59,7 @@ export interface WasmModule {
   _uform_gpu_class_name(gpuClass: number): number;
   _uform_version_name(): number;
   _uform_capabilities_compiled(): number;
+  _uform_encoder_dtypes_compiled(): number | bigint;
   _uform_capabilities_available(): number;
   _uform_model_load_ram_buffer(arguments_: number): void;
   _uform_model_describe(arguments_: number): void;
@@ -739,6 +740,7 @@ function wasmBackend(module: WasmModule): Compiled {
     negatives: names(negativesCodes, module._uform_negatives_name),
     version: () => text(module._uform_version_name()),
     capabilitiesCompiled: () => text(module._uform_capabilities_compiled()),
+    encoderDTypesCompiled: () => Number(module._uform_encoder_dtypes_compiled()),
     capabilitiesAvailable: () => text(module._uform_capabilities_available()),
     gpuDevices: () => [],
   };

@@ -43,6 +43,8 @@
 # `-DUFORM_WITH_INFINIBAND=AUTO|ON|OFF` (default `AUTO` — probe and enable when present). `-DUFORM_BUILD_TEST=ON`,
 # `-DUFORM_BUILD_TOOLS=ON` and `-DUFORM_BUILD_BENCH=ON` add the suites in `test/`, the trainer in `tools/` and the
 # benchmarks in `bench/`, which every build leaves out unless asked.
+# `-DUFORM_ENCODER_DTYPES="bf16;e4m3"`, the default, lists the block-product dtypes the encoder compiles, and a model
+# load in a left-out one answers `uform_status_unsupported_k`; entries and heads stay BFloat16 in every build.
 #
 # Targets. `-DUFORM_MARCH=native`, an ISA level like `x86-64-v3` or a CPU name like `graniterapids` raises the floor of
 # UForm's own units and its libraries, and on WebAssembly picks the module's `serial`, `v128` or `v128relaxed`
@@ -148,6 +150,10 @@ endif ()
 
 include(cmake/find_library.cmake)
 
+include(cmake/uform_features.cmake)
+uform_members_option(ENCODER_DTYPES "bf16;e4m3" "Block-product dtypes the encoder compiles")
+configure_file(cmake/uform_features.h.in ${PROJECT_BINARY_DIR}/generated/uform_features.h @ONLY)
+
 include(cmake/uform_siblings.cmake)
 include(cmake/yyjson.cmake)
 if (UFORM_BUILD_TEST
@@ -156,6 +162,8 @@ if (UFORM_BUILD_TEST
 )
     include(cmake/fmt.cmake)
 endif ()
+# After the siblings, so only UForm's own units, host and device alike, read the generated selection.
+include_directories("${PROJECT_BINARY_DIR}/generated")
 
 # MSVC's `native` reads the widest capability NumKong found this host runs.
 set(uform_native_probe_library_ numkong)

@@ -1151,8 +1151,9 @@ mod tests {
     use crate::testing;
     use crate::types::{Executor, Mood};
 
-    fn model() -> Model {
-        Model::load_ram_buffer(&testing::checkpoint()).unwrap()
+    /// The shared model in BFloat16, or none in a build leaving bf16 out.
+    fn model() -> Option<Model> {
+        testing::keeps(crate::types::Scalar::BF16).then(|| Model::load_ram_buffer(&testing::checkpoint()).unwrap())
     }
 
     /// CRC-32 of `bytes`, as PNG chunks store it.
@@ -1233,7 +1234,7 @@ mod tests {
     /// One embedding per item, one state per byte, and the same rows from every receiver.
     #[test]
     fn texts_land_one_embedding_per_item_and_one_state_per_byte() {
-        let model = model();
+        let Some(model) = model() else { return testing::skipped("needs bf16 in UFORM_ENCODER_DTYPES") };
         let dimensions = model.describe().unwrap().dimensions;
         let texts = ["a caption", "", "another, longer caption"];
         let mut arena = Arena::new().unwrap();
@@ -1273,7 +1274,7 @@ mod tests {
     /// head refuses them.
     #[test]
     fn token_vectors_follow_the_states_or_are_refused() {
-        let model = model();
+        let Some(model) = model() else { return testing::skipped("needs bf16 in UFORM_ENCODER_DTYPES") };
         let token_width = model.describe().unwrap().token_width;
         let mut arena = Arena::new().unwrap();
         let encoded = model.text_encode(
@@ -1302,7 +1303,7 @@ mod tests {
     /// decoder refuses them.
     #[test]
     fn choices_sum_to_one_or_are_refused() {
-        let model = model();
+        let Some(model) = model() else { return testing::skipped("needs bf16 in UFORM_ENCODER_DTYPES") };
         let groups = model.describe().unwrap().choice_temperature_groups;
         let mut arena = Arena::new().unwrap();
         let texts = ["keep this candidate?", "expand which neighbour?"];
@@ -1325,7 +1326,7 @@ mod tests {
 
     #[test]
     fn states_alone_skip_the_embeddings() {
-        let model = model();
+        let Some(model) = model() else { return testing::skipped("needs bf16 in UFORM_ENCODER_DTYPES") };
         let mut arena = Arena::new().unwrap();
         let encoded = model.text_encode(&["uform"], Outputs::STATES, Scalar::BF16, &mut arena).unwrap();
         assert!(encoded.embeddings.is_none());
@@ -1338,7 +1339,7 @@ mod tests {
     /// gathered land.
     #[test]
     fn uncopied_tapes_match_gathered_items() {
-        let model = model();
+        let Some(model) = model() else { return testing::skipped("needs bf16 in UFORM_ENCODER_DTYPES") };
         let (mut gathered, mut uncopied) = (Arena::new().unwrap(), Arena::new().unwrap());
         let image = png();
         let items = vec![image.clone(), image.clone()];
@@ -1355,7 +1356,7 @@ mod tests {
 
     #[test]
     fn texts_past_the_context_are_truncated() {
-        let model = model();
+        let Some(model) = model() else { return testing::skipped("needs bf16 in UFORM_ENCODER_DTYPES") };
         let context = model.describe().unwrap().context;
         let mut stats = TextEncodeStats::default();
         let config = TextEncodeConfig { stats: Some(&mut stats), ..TextEncodeConfig::from(Scalar::F32) };
@@ -1369,7 +1370,7 @@ mod tests {
 
     #[test]
     fn pixels_need_one_height_and_width_per_item() {
-        let model = model();
+        let Some(model) = model() else { return testing::skipped("needs bf16 in UFORM_ENCODER_DTYPES") };
         let mut arena = Arena::new().unwrap();
         let image = vec![0u8; 16 * 8 * 3];
         let encoded = model
@@ -1387,7 +1388,7 @@ mod tests {
 
     #[test]
     fn samples_and_recordings_encode_through_their_own_verbs() {
-        let model = model();
+        let Some(model) = model() else { return testing::skipped("needs bf16 in UFORM_ENCODER_DTYPES") };
         let mut arena = Arena::new().unwrap();
         let samples = vec![vec![0.25f32; 1000], vec![-0.5f32; 10]];
         let mut stats = AudioEncodeStats::default();
@@ -1405,7 +1406,7 @@ mod tests {
 
     #[test]
     fn a_stopping_handler_cancels_the_call() {
-        let model = model();
+        let Some(model) = model() else { return testing::skipped("needs bf16 in UFORM_ENCODER_DTYPES") };
         let mut arena = Arena::new().unwrap();
         let mut stop = |_, _| ControlFlow::Break(());
         let config =
@@ -1418,7 +1419,7 @@ mod tests {
     /// does, and a poll past that refuses rather than answering twice.
     #[test]
     fn an_awaited_call_answers_once_final() {
-        let model = model();
+        let Some(model) = model() else { return testing::skipped("needs bf16 in UFORM_ENCODER_DTYPES") };
         let executor = testing::executor();
         let mut arena = Arena::new_in(&executor).unwrap();
         let call =
@@ -1437,7 +1438,7 @@ mod tests {
     /// fails `Contended` without running. Where the call ran at its first poll, it is final then.
     #[test]
     fn a_held_executor_refuses_other_calls() {
-        let model = model();
+        let Some(model) = model() else { return testing::skipped("needs bf16 in UFORM_ENCODER_DTYPES") };
         let executor = testing::executor();
         let mut arena = Arena::new_in(&executor).unwrap();
         let (reached, opened) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
@@ -1480,7 +1481,7 @@ mod tests {
     /// A deferred call owns its stats and hands them back once final, beside the progress it took.
     #[test]
     fn a_waited_call_hands_its_inputs_back() {
-        let model = model();
+        let Some(model) = model() else { return testing::skipped("needs bf16 in UFORM_ENCODER_DTYPES") };
         let executor = testing::executor();
         let mut arena = Arena::new_in(&executor).unwrap();
         let config = TextEncodeConfig {
@@ -1500,7 +1501,7 @@ mod tests {
     /// A refusal the binding catches arrives on creation, before anything is submitted.
     #[test]
     fn a_deferred_refusal_arrives_on_creation() {
-        let model = model();
+        let Some(model) = model() else { return testing::skipped("needs bf16 in UFORM_ENCODER_DTYPES") };
         let executor = testing::executor();
         let mut arena = Arena::new_in(&executor).unwrap();
         let tape = (b"ab".to_vec(), vec![0usize, 3]);
@@ -1512,7 +1513,7 @@ mod tests {
     /// thread, giving its arena back once a drain sees the executor free.
     #[test]
     fn unfinished_calls_drop_by_waiting_and_leaked_ones_keep_their_arena() {
-        let model = model();
+        let Some(model) = model() else { return testing::skipped("needs bf16 in UFORM_ENCODER_DTYPES") };
         let executor = testing::executor();
         let mut arena = Arena::new_in(&executor).unwrap();
         let mut context = Context::from_waker(Waker::noop());
@@ -1540,7 +1541,9 @@ mod tests {
         let executor = Executor::for_ram(&[], None, 0)?;
         let mut texts_arena = Arena::new_in(&executor)?;
         let mut images_arena = Arena::new_in(&executor)?;
-        let model = model();
+        let Some(model) = model() else {
+            return Ok(testing::skipped("needs bf16 in UFORM_ENCODER_DTYPES"));
+        };
 
         let captions = ["a cat on a mat", "a sunrise over the bay"];
         let photo = png();

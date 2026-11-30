@@ -70,7 +70,9 @@ add_library(uform_header INTERFACE)
 add_library(uform::header ALIAS uform_header)
 set_target_properties(uform_header PROPERTIES EXPORT_NAME header)
 target_include_directories(
-    uform_header INTERFACE $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
+    uform_header
+    INTERFACE $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include> $<BUILD_INTERFACE:${PROJECT_BINARY_DIR}/generated>
+              $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
 )
 target_link_libraries(uform_header INTERFACE uform_abi)
 target_compile_features(uform_header INTERFACE cxx_std_23)

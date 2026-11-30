@@ -29,6 +29,8 @@
 #include <variant>          // `std::variant`
 #include <vector>           // `std::vector`
 
+#include <uform_features.h> // `encoder_dtype_compiled` - generated from `cmake/uform_features.cmake`
+
 #include <forkunion.hpp> // `fu::standard_atomic_ref`, `fu::standard_yield_t` - the serial class's verbs
 
 #include "uform/uform.h" // every argument structure a call copies

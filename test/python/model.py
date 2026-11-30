@@ -16,7 +16,7 @@ from enum import IntEnum, IntFlag
 from pathlib import Path
 
 import pytest
-from base import requires_cpu_only_build
+from base import encoder_dtype_compiled, requires_cpu_only_build
 
 import uform
 
@@ -116,6 +116,7 @@ def test_every_failing_status_raises_its_own_class():
     assert not issubclass(uform.ContendedError, ValueError)
 
 
+@pytest.mark.skipif(not encoder_dtype_compiled(uform.Scalar.BF16), reason="needs bf16 in UFORM_ENCODER_DTYPES")
 def test_raised_failures_carry_their_status(tmp_path: Path):
     """A failure the library reports raises the subclass of its status, whose `status` names it."""
     with pytest.raises(uform.InputOutputError) as caught:
@@ -180,6 +181,22 @@ def test_load_refuses_a_quantization_the_blocks_never_run_in(checkpoint: Path):
     """Blocks run in bf16 or e4m3, so f32 is declared but unsupported."""
     with pytest.raises(uform.UnsupportedError):
         uform.Model.load_ram(checkpoint, quantization=uform.Scalar.F32)
+
+
+@pytest.mark.parametrize(
+    "scalar",
+    [
+        pytest.param(
+            scalar,
+            marks=pytest.mark.skipif(encoder_dtype_compiled(scalar), reason="needs the dtype left out of the build"),
+        )
+        for scalar in (uform.Scalar.BF16, uform.Scalar.E4M3)
+    ],
+)
+def test_load_refuses_a_dtype_the_build_leaves_out(any_checkpoint: Path, scalar: uform.Scalar):
+    """A dtype `UFORM_ENCODER_DTYPES` leaves out is known but unsupported."""
+    with pytest.raises(uform.UnsupportedError):
+        uform.Model.load_ram(any_checkpoint, quantization=scalar)
 
 
 def test_a_load_runs_through_an_executor(checkpoint: Path, executor: uform.Executor):

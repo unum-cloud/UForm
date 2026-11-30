@@ -14,10 +14,16 @@ import (
 	uform "github.com/unum-cloud/uform/golang"
 )
 
+// keeps tells whether this build's UFORM_ENCODER_DTYPES keeps scalar, so a model loads in it.
+func keeps(scalar uform.Scalar) bool { return uform.EncoderDTypesCompiled()>>uint(scalar)&1 == 1 }
+
 // newFixture makes an executor, an arena on it, and a model loaded from arbitrary bytes, which
 // only the stub accepts, closing all three when the test ends.
 func newFixture(t *testing.T) (*uform.Executor, *uform.Arena, *uform.Model) {
 	t.Helper()
+	if !keeps(uform.ScalarBF16) {
+		t.Skip("needs bf16 in UFORM_ENCODER_DTYPES")
+	}
 	executor, err := uform.ExecutorForRam(nil, uform.CPUClassUnknown, 2)
 	if err != nil {
 		t.Fatal(err)

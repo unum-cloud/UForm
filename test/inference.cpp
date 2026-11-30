@@ -97,6 +97,14 @@ static std::size_t read_floats(char const* path, std::span<float> values) {
     return count;
 }
 
+/** Whether this build compiles block products in @p precision , by the query a binding reads. */
+static bool precision_compiled(precision_t precision) {
+    uform_scalar_t const scalar = precision == precision_t::e4m3_k ? uform_scalar_e4m3_k : uform_scalar_bf16_k;
+    return (uform_encoder_dtypes_compiled() >> scalar) & 1;
+}
+
+static constexpr char const* left_out_k = "needs the precision in UFORM_ENCODER_DTYPES";
+
 /** Encodes the texts through @p verbs in @p precision into @p encoded : on @p executor , a pool
  *  for a host variant or a stream for a device one, the batch and the outputs in memory @p shared
  *  allocates, which both the host and the device address, waiting through @p wait after the packs
@@ -108,6 +116,11 @@ static case_result_t encode(encoder_verbs<residency_> const& verbs, checkpoint_t
                             typename vendored_residency_executor<residency_>::type executor, nk_stream_t stream,
                             nk_allocator_t shared, wait_type_ const& wait, encoded_t& encoded) {
     auto [tower, create_status] = verbs.create(checkpoint, geometry, precision, executor);
+    if (!precision_compiled(precision))
+        return expect_true(create_status.status_ == status_code_t::unsupported_k,
+                           "tower: a left-out precision answers unsupported, not {}", create_status.description_)
+                   ? case_result_t::skipped(left_out_k)
+                   : case_result_t {};
     if (!create_status && create_status.status_ == status_code_t::unsupported_k && precision == precision_t::e4m3_k)
         return case_result_t::skipped("needs uform_scalar_e4m3_k products in the class");
     if (!expect_true(create_status, "tower: {}", create_status.description_)) return {};
@@ -249,6 +262,11 @@ static case_result_t test_class_parity(char const* path, uform_cpu_class_t class
         .ram = {.cpu_class_ceiling = class_},
         .quantization = precision == precision_t::e4m3_k ? uform_scalar_e4m3_k : uform_scalar_bf16_k};
     uform_model_load_ram(&load);
+    if (!precision_compiled(precision))
+        return expect_true(outcome.status == uform_status_unsupported_k && !model,
+                           "load: a left-out precision answers unsupported, not {}", uform_status_name(outcome.status))
+                   ? case_result_t::skipped(left_out_k)
+                   : case_result_t {};
     if (outcome.status == uform_status_unsupported_k && precision == precision_t::e4m3_k)
         return case_result_t::skipped("needs uform_scalar_e4m3_k products in the class");
     if (!expect_true(outcome.status == uform_status_success_k, "load: {}", outcome.message)) return {};
@@ -445,6 +463,7 @@ static case_result_t test_rust_parity(char const* states_path, char const* embed
                                       std::size_t hidden) {
     if (states_path == nullptr || embeddings_path == nullptr)
         return case_result_t::skipped("needs the states and embeddings dumps in argv");
+    if (!precision_compiled(precision_t::bf16_k)) return case_result_t::skipped(left_out_k);
     encoded_t rust;
     rust.states.resize(reference.states.size()), rust.embeddings.resize(reference.embeddings.size());
     std::size_t const states_count = read_floats(states_path, rust.states);
@@ -460,6 +479,7 @@ static case_result_t test_rust_parity(char const* states_path, char const* embed
 /** Checks every token vector of the serial floor's @p reference has unit length at
  *  the BFloat16 floor. */
 static case_result_t test_token_vectors_unit_length(encoded_t const& reference, std::size_t width) {
+    if (!precision_compiled(precision_t::bf16_k)) return case_result_t::skipped(left_out_k);
     if (reference.token_vectors.empty()) return case_result_t::skipped("needs a checkpoint with a token head");
     f32r2_view_t const vectors {reference.token_vectors.data(), reference.token_vectors.size() / width, width};
     double worst = 0;
@@ -560,8 +580,9 @@ int main(int argc, char** argv) {
     auto const landed = [] { return true; }; // a host tower is done when its call returns
     encode(reference, checkpoint, geometry, precision_t::bf16_k, pool, nullptr, heap, landed, bf16_reference);
     encode(reference, checkpoint, geometry, precision_t::e4m3_k, pool, nullptr, heap, landed, e4m3_reference);
-    if (!expect_true(!bf16_reference.states.empty() && !e4m3_reference.states.empty(),
-                     "the serial floor encodes in both precisions"))
+    if (!expect_true((!precision_compiled(precision_t::bf16_k) || !bf16_reference.states.empty()) &&
+                         (!precision_compiled(precision_t::e4m3_k) || !e4m3_reference.states.empty()),
+                     "the serial floor encodes in every compiled precision"))
         return finish_test_run();
     run_test_case("test_token_vectors_unit_length", test_token_vectors_unit_length, bf16_reference,
                   geometry.token_width);

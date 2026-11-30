@@ -169,6 +169,13 @@ static inline void finish_test_case(char const* skip_reason) {
     current_case = NULL;
 }
 
+/** Runs the case @p label through @p body, or skips it for @p skip_reason when one is given. */
+static void run_test_case(char const* label, void (*body)(void), char const* skip_reason) {
+    start_test_case(label);
+    if (!skip_reason) body();
+    finish_test_case(skip_reason);
+}
+
 /** The exit code: 1 when a case or a check outside any case failed, or nothing ran; 3 when
  *  skips are refused and one happened; else 0. */
 static inline int finish_test_run(void) {
@@ -289,6 +296,8 @@ static void check_states(uform_rows_tape_view_t const* states, size_t count, ufo
  *  table read back. */
 static void test_library_probes(void) {
     expect_(uform_capabilities_compiled() != NULL);
+    uint64_t const block_dtypes = (UINT64_C(1) << uform_scalar_bf16_k) | (UINT64_C(1) << uform_scalar_e4m3_k);
+    expect_((uform_encoder_dtypes_compiled() & ~block_dtypes) == 0);
     expect_(uform_capabilities_available() != NULL);
     int major = -1, minor = -1, patch = -1;
     uform_version(&major, &minor, &patch);
@@ -573,6 +582,22 @@ static void test_executor_streams(void) {
         expect_(outcome.status == uform_status_success_k);
     }
     uform_executor_free(gpu);
+}
+
+/** Loads in every dtype this build's UFORM_ENCODER_DTYPES leaves out answer unsupported. */
+static void test_left_out_dtypes(void) {
+    uform_scalar_t const dtypes[] = {uform_scalar_bf16_k, uform_scalar_e4m3_k};
+    for (size_t index = 0; index != sizeof(dtypes) / sizeof(dtypes[0]); ++index) {
+        if ((uform_encoder_dtypes_compiled() >> dtypes[index]) & 1) continue;
+        uform_outcome_t outcome = {0};
+        uform_model_t model = NULL;
+        uform_model_load_ram(&(uform_model_load_ram_t) {.model = &model,
+                                                        .outcome = &outcome,
+                                                        .path = view_of(checkpoint_path),
+                                                        .quantization = dtypes[index]});
+        expect_(outcome.status == uform_status_unsupported_k);
+        expect_(model == NULL);
+    }
 }
 
 /** A checkpoint loads from a path and from a buffer, in either quantization, and its description
@@ -1690,23 +1715,29 @@ int main(int argc, char* argv[]) {
     else checkpoint_path = scratch = write_scratch_checkpoint();
     printf("- Checkpoint: %s\n", checkpoint_path);
 
-    start_test_case("test_library_probes"), test_library_probes(), finish_test_case(NULL);
-    start_test_case("test_executors"), test_executors(), finish_test_case(NULL);
-    start_test_case("test_executor_streams"), test_executor_streams(), finish_test_case(NULL);
-    start_test_case("test_model_load"), test_model_load(), finish_test_case(NULL);
-    start_test_case("test_text_shapes"), test_text_shapes(), finish_test_case(NULL);
-    start_test_case("test_heads"), test_heads(), finish_test_case(NULL);
-    start_test_case("test_media_shapes"), test_media_shapes(), finish_test_case(NULL);
-    start_test_case("test_executor_free_with_live_arena"), test_executor_free_with_live_arena(), finish_test_case(NULL);
-    start_test_case("test_arena_generation"), test_arena_generation(), finish_test_case(NULL);
-    start_test_case("test_blocking_and_deferred"), test_blocking_and_deferred(), finish_test_case(NULL);
+    uint64_t const compiled = uform_encoder_dtypes_compiled();
+    uint64_t const block_dtypes = (UINT64_C(1) << uform_scalar_bf16_k) | (UINT64_C(1) << uform_scalar_e4m3_k);
+    char const* const keeps_all = (compiled & block_dtypes) == block_dtypes ? "needs a left-out dtype" : NULL;
+    // Every case below that loads a model loads it in BFloat16
+    char const* const needs_bf16 = (compiled >> uform_scalar_bf16_k) & 1 ? NULL : "needs bf16 in UFORM_ENCODER_DTYPES";
+    run_test_case("test_library_probes", test_library_probes, NULL);
+    run_test_case("test_executors", test_executors, NULL);
+    run_test_case("test_executor_streams", test_executor_streams, NULL);
+    run_test_case("test_left_out_dtypes", test_left_out_dtypes, keeps_all);
+    run_test_case("test_model_load", test_model_load, needs_bf16);
+    run_test_case("test_text_shapes", test_text_shapes, needs_bf16);
+    run_test_case("test_heads", test_heads, needs_bf16);
+    run_test_case("test_media_shapes", test_media_shapes, needs_bf16);
+    run_test_case("test_executor_free_with_live_arena", test_executor_free_with_live_arena, NULL);
+    run_test_case("test_arena_generation", test_arena_generation, needs_bf16);
+    run_test_case("test_blocking_and_deferred", test_blocking_and_deferred, needs_bf16);
 #if !UFORM_TEST_STUB
-    start_test_case("test_held_calls"), test_held_calls(), finish_test_case(NULL);
+    run_test_case("test_held_calls", test_held_calls, needs_bf16);
 #endif
-    start_test_case("test_arenas"), test_arenas(), finish_test_case(NULL);
-    start_test_case("test_progress"), test_progress(), finish_test_case(NULL);
-    start_test_case("test_refusals"), test_refusals(), finish_test_case(NULL);
-    start_test_case("test_quickstart"), test_quickstart(), finish_test_case(NULL);
+    run_test_case("test_arenas", test_arenas, needs_bf16);
+    run_test_case("test_progress", test_progress, needs_bf16);
+    run_test_case("test_refusals", test_refusals, needs_bf16);
+    run_test_case("test_quickstart", test_quickstart, needs_bf16);
 
     if (scratch) remove(scratch);
     return finish_test_run();

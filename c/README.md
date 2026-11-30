@@ -251,6 +251,7 @@ Residency is in the verb name, as in USearch and UStore, so a residency a build 
 
 On NVIDIA, text and JPEG images never leave the device; container demux, PNG and WebP, audio, and every modality on AMD decode on host threads the executor spawns beside its streams.
 `uform_capabilities_compiled` and `uform_capabilities_available` report what the binary was built with and what the machine offers.
+`uform_encoder_dtypes_compiled` masks the block-product dtypes `UFORM_ENCODER_DTYPES` kept, and a load in any other answers `uform_status_unsupported_k`.
 
 `uform_model_describe` reports the model's `dimensions`, `context`, `quantization`, memory usage and the CPU or GPU class it dispatched to.
 It also reports the `cpu_class` a RAM model was packed for or the `gpu_class` a VRAM model runs as, the `token_width` of its token head, and the `choice_temperature_groups` of its byte decoder, each zero when the checkpoint has no such part.

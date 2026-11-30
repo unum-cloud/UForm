@@ -18,10 +18,12 @@
 
 using namespace unum::uform;
 
-/** Refuses a quantization the engine does not run its blocks in. */
+/** Refuses a quantization the engine does not run its blocks in, or that this build left out. */
 static bool reject_quantization(uform_scalar_t quantization, uform_outcome_t* outcome) {
     return reject_if(quantization != uform_scalar_bf16_k && quantization != uform_scalar_e4m3_k,
-                     uform_status_unsupported_k, "Blocks run in bf16 or e4m3 only", outcome);
+                     uform_status_unsupported_k, "Blocks run in bf16 or e4m3 only", outcome) ||
+           reject_if(!encoder_dtype_compiled(quantization), uform_status_unsupported_k,
+                     "This build's UFORM_ENCODER_DTYPES leaves the dtype out", outcome);
 }
 
 /** Reads the whole file at @p path, answering its length, or zero once @p outcome

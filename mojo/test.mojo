@@ -78,6 +78,7 @@ def _stream_key(seed: UInt64, name: String, index: UInt64 = 0) -> UInt64:
 
 comptime library_missing_k = "the shared library is not on the loader path"
 comptime checkpoint_missing_k = "needs UFORM_TEST_CHECKPOINT"
+comptime bf16_missing_k = "needs bf16 in UFORM_ENCODER_DTYPES"
 
 # region Pure Logic
 
@@ -229,18 +230,47 @@ def test_host_reads_follow_host_access() raises:
     assert_true(refused == Status.DEVICE, "device memory must never read as a host span")
 
 
+def _keeps(library: Library, scalar: ScalarKind) -> Bool:
+    """Whether this build's `UFORM_ENCODER_DTYPES` keeps `scalar`, so a model loads in it."""
+    return (library.encoder_dtypes_compiled() >> UInt64(scalar.code)) & 1 == 1
+
+
 def test_a_missing_checkpoint_is_refused_with_its_status() raises:
     """Loading a path that does not exist raises `IO`."""
     if not _library_is_present():
         _skipped(library_missing_k)
         return
     var library = Library()
+    if not _keeps(library, ScalarKind.BF16):
+        _skipped(bf16_missing_k)
+        return
     var refused = Status.SUCCESS
     try:
         _ = Model.load_ram(Executor(library), "/nonexistent/uform/model.safetensors")
     except error:
         refused = error.status
     assert_true(refused == Status.IO, "a missing checkpoint must be refused")
+
+
+def test_left_out_dtypes_load_as_unsupported() raises:
+    """A dtype `UFORM_ENCODER_DTYPES` leaves out raises `UNSUPPORTED`, whatever the checkpoint."""
+    if not _library_is_present():
+        _skipped(library_missing_k)
+        return
+    var library = Library()
+    var left_out = 0
+    for scalar in [ScalarKind.BF16, ScalarKind.E4M3]:
+        if _keeps(library, scalar):
+            continue
+        left_out += 1
+        var refused = Status.SUCCESS
+        try:
+            _ = Model.load_ram(Executor(library), "/nonexistent/uform/model.safetensors", quantization=scalar)
+        except error:
+            refused = error.status
+        assert_true(refused == Status.UNSUPPORTED, "a left-out dtype must be refused as unsupported")
+    if left_out == 0:
+        _skipped("needs a dtype UFORM_ENCODER_DTYPES leaves out")
 
 
 def test_undecodable_bytes_are_refused() raises:
@@ -348,6 +378,9 @@ def test_a_loaded_model_describes_itself_on_every_receiver() raises:
     if path.byte_length() == 0:
         _skipped(checkpoint_missing_k)
         return
+    if not _keeps(Library(), ScalarKind.BF16):
+        _skipped(bf16_missing_k)
+        return
     var library = Library()
     var executor = Executor.for_ram(library, threads=2)
     var model = Model.load_ram(executor, path)
@@ -368,6 +401,9 @@ def test_a_ceiling_loads_the_best_class_under_it() raises:
     if path.byte_length() == 0:
         _skipped(checkpoint_missing_k)
         return
+    if not _keeps(Library(), ScalarKind.BF16):
+        _skipped(bf16_missing_k)
+        return
     var library = Library()
     var executor = Executor.for_ram(library, threads=2)
     for ceiling in [CPUClass.SERIAL, CPUClass.WASM64_EXTENDED]:
@@ -383,6 +419,9 @@ def test_texts_land_one_embedding_per_item_and_one_state_per_byte() raises:
     var path = _checkpoint()
     if path.byte_length() == 0:
         _skipped(checkpoint_missing_k)
+        return
+    if not _keeps(Library(), ScalarKind.BF16):
+        _skipped(bf16_missing_k)
         return
     var library = Library()
     var executor = Executor.for_ram(library, threads=2)
@@ -417,6 +456,9 @@ def test_a_later_call_retires_earlier_rows() raises:
     if path.byte_length() == 0:
         _skipped(checkpoint_missing_k)
         return
+    if not _keeps(Library(), ScalarKind.BF16):
+        _skipped(bf16_missing_k)
+        return
     var library = Library()
     var model = Model.load_ram(Executor(library), path)
     var texts = "first".as_bytes()
@@ -440,6 +482,9 @@ def test_deferred_encoding_matches_the_blocking_one() raises:
     var path = _checkpoint()
     if path.byte_length() == 0:
         _skipped(checkpoint_missing_k)
+        return
+    if not _keeps(Library(), ScalarKind.BF16):
+        _skipped(bf16_missing_k)
         return
     var library = Library()
     var executor = Executor.for_ram(library, threads=2)
@@ -484,6 +529,9 @@ def test_awaited_fan_out_answers_both_models() raises:
     if path.byte_length() == 0:
         _skipped(checkpoint_missing_k)
         return
+    if not _keeps(Library(), ScalarKind.BF16):
+        _skipped(bf16_missing_k)
+        return
     var library = Library()
     var first_executor = Executor.for_ram(library, threads=2)
     var second_executor = Executor.for_ram(library, threads=2)
@@ -526,6 +574,9 @@ def test_awaited_failures_raise() raises:
     if path.byte_length() == 0:
         _skipped(checkpoint_missing_k)
         return
+    if not _keeps(Library(), ScalarKind.BF16):
+        _skipped(bf16_missing_k)
+        return
     var library = Library()
     var executor = Executor.for_ram(library, threads=2)
     var model = Model.load_ram(executor, path)
@@ -547,6 +598,9 @@ def test_arenas_free_before_their_executor() raises:
     var path = _checkpoint()
     if path.byte_length() == 0:
         _skipped(checkpoint_missing_k)
+        return
+    if not _keeps(Library(), ScalarKind.BF16):
+        _skipped(bf16_missing_k)
         return
     var library = Library()
     var model = Model.load_ram(Executor(library), path)
@@ -589,6 +643,9 @@ def test_a_held_executor_refuses_other_calls() raises:
     if path.byte_length() == 0:
         _skipped(checkpoint_missing_k)
         return
+    if not _keeps(Library(), ScalarKind.BF16):
+        _skipped(bf16_missing_k)
+        return
     var library = Library()
     var executor = Executor.for_ram(library, threads=2)
     var model = Model.load_ram(executor, path)
@@ -626,6 +683,9 @@ def test_a_stopping_handler_cancels_the_call() raises:
     if path.byte_length() == 0:
         _skipped(checkpoint_missing_k)
         return
+    if not _keeps(Library(), ScalarKind.BF16):
+        _skipped(bf16_missing_k)
+        return
     var library = Library()
     var model = Model.load_ram(Executor(library), path)
     var texts = "onetwothreefour".as_bytes()
@@ -650,6 +710,9 @@ def test_choices_sum_to_one_or_are_refused() raises:
     var path = _checkpoint()
     if path.byte_length() == 0:
         _skipped(checkpoint_missing_k)
+        return
+    if not _keeps(Library(), ScalarKind.BF16):
+        _skipped(bf16_missing_k)
         return
     var library = Library()
     var model = Model.load_ram(Executor(library), path)
@@ -687,6 +750,9 @@ def test_pixels_and_samples_encode_without_codecs() raises:
     if path.byte_length() == 0:
         _skipped(checkpoint_missing_k)
         return
+    if not _keeps(Library(), ScalarKind.BF16):
+        _skipped(bf16_missing_k)
+        return
     var library = Library()
     var model = Model.load_ram(Executor(library), path)
     var arena = Arena(library)
@@ -712,6 +778,9 @@ def test_mismatched_pixel_shapes_are_refused_before_the_call() raises:
     var path = _checkpoint()
     if path.byte_length() == 0:
         _skipped(checkpoint_missing_k)
+        return
+    if not _keeps(Library(), ScalarKind.BF16):
+        _skipped(bf16_missing_k)
         return
     var library = Library()
     var model = Model.load_ram(Executor(library), path)
@@ -755,6 +824,9 @@ def test_readme_quickstart() raises:
     var path = _checkpoint()
     if path.byte_length() == 0:
         _skipped(checkpoint_missing_k)
+        return
+    if not _keeps(Library(), ScalarKind.BF16):
+        _skipped(bf16_missing_k)
         return
     var library = Library()
     var executor = Executor.for_ram(library)
@@ -807,6 +879,7 @@ def main() raises:
     suite.test[test_executors_and_arenas_open_and_drain]()
     suite.test[test_host_reads_follow_host_access]()
     suite.test[test_a_missing_checkpoint_is_refused_with_its_status]()
+    suite.test[test_left_out_dtypes_load_as_unsupported]()
     suite.test[test_undecodable_bytes_are_refused]()
     suite.test[test_a_device_executor_needs_a_device]()
     suite.test[test_training_verbs_refuse_a_host_executor]()

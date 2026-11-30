@@ -28,6 +28,10 @@ def capabilities_compiled() -> str:
     """The hardware capabilities this binary was compiled with. Calls `uform_capabilities_compiled`."""
     ...
 
+def encoder_dtypes_compiled() -> int:
+    """The block-product dtypes this build's encoder compiles, bit n standing for the Scalar n. Calls `uform_encoder_dtypes_compiled`."""
+    ...
+
 def capabilities_available() -> str:
     """The hardware capabilities this machine offers at runtime. Calls `uform_capabilities_available`."""
     ...

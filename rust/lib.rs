@@ -52,5 +52,5 @@ pub use train::{
 pub use types::{
     Arena, ArenaDescription, Blocking, CPUClass, Deferred, Deferring, Element, Error, Executor, GPUClass, GPUDevice,
     GPUVendor, HostAccess, Mood, On, Progress, Residency, Result, Rows, RowsTape, Scalar, Status, Tape,
-    capabilities_available, capabilities_compiled, gpu_devices, version,
+    capabilities_available, capabilities_compiled, encoder_dtypes_compiled, gpu_devices, version,
 };

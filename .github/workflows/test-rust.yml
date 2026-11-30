@@ -35,3 +35,7 @@ jobs:
         run: cargo test --no-run
       - name: Test Rust over the Stub
         run: cargo test --features stub
+      - name: Test Rust over the Stub without BFloat16
+        run: UFORM_ENCODER_DTYPES=e4m3 cargo test --features stub -- --nocapture
+      - name: Rebuild Rust when the Encoder Dtypes Change
+        run: cargo test --features stub --lib compiled_dtypes_match_cargo_selection

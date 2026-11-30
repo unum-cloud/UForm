@@ -273,6 +273,7 @@ export interface Compiled {
   negatives: Readonly<Record<string, number>>;
   version(): string;
   capabilitiesCompiled(): string;
+  encoderDTypesCompiled(): number;
   capabilitiesAvailable(): string;
   gpuDevices(): CompiledGpuDevice[];
 }

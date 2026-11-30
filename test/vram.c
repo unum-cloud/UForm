@@ -20,8 +20,9 @@
 #include <string.h> // `memset`, `strlen`
 #include <time.h>   // `time`, `clock` - the seed a random run draws
 
+#include <float.h>    // `FLT_MAX`, `FLT_EPSILON`
 #include <inttypes.h> // `PRIu64`
-#include <math.h>     // `fabsf`
+#include <math.h>     // `fabsf`, `isfinite`, `isinf`, `INFINITY`, `NAN`
 #include <stdbool.h>  // `bool`
 #include <stdint.h>   // `uint8_t`, `uint32_t`
 
@@ -328,27 +329,37 @@ typedef struct fetched_t {
     size_t tokens;
 } fetched_t;
 
-static void copy_out(void* target, void const* source, size_t bytes, bool is_on_device) {
-    if (!bytes) return;
+/** Copies @p bytes to the host, false and a failed check on a null pointer or a failed copy. */
+static bool copy_out(void* target, void const* source, size_t bytes, bool is_on_device) {
+    if (!bytes) return true;
+    if (!expect_(target != NULL && source != NULL)) return false;
     if (!is_on_device) {
         memcpy(target, source, bytes);
-        return;
+        return true;
     }
-    CUresult const copied = cuMemcpyDtoH(target, (CUdeviceptr)source, bytes);
-    expect_(copied == CUDA_SUCCESS);
+    return expect_(cuMemcpyDtoH(target, (CUdeviceptr)source, bytes) == CUDA_SUCCESS);
 }
 
+/** The landed outputs on the host, or all null when any read failed. */
 static fetched_t fetch(landed_t const* landed, size_t dimensions, bool is_on_device) {
     fetched_t fetched = {0};
+    if (!expect_(landed->tokens != 0)) return fetched;
     fetched.tokens = landed->tokens;
     fetched.embeddings = malloc(items_count * dimensions * sizeof(float));
-    fetched.states = malloc((landed->tokens ? landed->tokens : 1) * dimensions * sizeof(float));
-    expect_(fetched.embeddings && fetched.states);
-    expect_(landed->embeddings.stride == dimensions * sizeof(float));
-    copy_out(fetched.embeddings, landed->embeddings.data, items_count * dimensions * sizeof(float), is_on_device);
-    copy_out(fetched.states, landed->states.rows.data, landed->tokens * dimensions * sizeof(float), is_on_device);
-    copy_out(fetched.offsets, landed->states.offsets, sizeof(fetched.offsets), is_on_device);
-    return fetched;
+    fetched.states = malloc(landed->tokens * dimensions * sizeof(float));
+    size_t const row_bytes = dimensions * sizeof(float);
+    uform_rows_view_t const embeddings = landed->embeddings, states = landed->states.rows;
+    bool const is_read = expect_(embeddings.stride == row_bytes && embeddings.columns == dimensions &&
+                                 embeddings.scalar == uform_scalar_f32_k) &&
+                         expect_(states.stride == row_bytes && states.columns == dimensions &&
+                                 states.scalar == uform_scalar_f32_k) &&
+                         copy_out(fetched.offsets, landed->states.offsets, sizeof(fetched.offsets), is_on_device) &&
+                         expect_(fetched.offsets[items_count] == landed->tokens) &&
+                         copy_out(fetched.embeddings, landed->embeddings.data, items_count * row_bytes, is_on_device) &&
+                         copy_out(fetched.states, landed->states.rows.data, landed->tokens * row_bytes, is_on_device);
+    if (is_read) return fetched;
+    free(fetched.embeddings), free(fetched.states);
+    return (fetched_t) {0};
 }
 
 /** The largest over rows of the row's largest absolute difference relative to the reference
@@ -358,10 +369,21 @@ static float relative_error(float const* rows, float const* reference, size_t co
     for (size_t row = 0; row != count; ++row) {
         float difference = 0.0f, scale = 0.0f;
         for (size_t column = 0; column != dimensions; ++column) {
-            float const expected = reference[row * dimensions + column];
-            float const delta = fabsf(rows[row * dimensions + column] - expected);
+            float const actual = rows[row * dimensions + column], expected = reference[row * dimensions + column];
+            if (!isfinite(actual) || !isfinite(expected)) return INFINITY;
+            float const delta = fabsf(actual - expected);
             difference = delta > difference ? delta : difference;
             scale = fabsf(expected) > scale ? fabsf(expected) : scale;
+        }
+        // Halving rows and scale keeps the ratio and brings a difference past FLT_MAX back in range
+        if (isinf(difference)) {
+            difference = 0.0f;
+            for (size_t column = 0; column != dimensions; ++column) {
+                size_t const index = row * dimensions + column;
+                float const delta = fabsf(0.5f * rows[index] - 0.5f * reference[index]);
+                difference = delta > difference ? delta : difference;
+            }
+            scale *= 0.5f;
         }
         float const relative = scale > 0.0f ? difference / scale : difference;
         worst = relative > worst ? relative : worst;
@@ -378,7 +400,6 @@ typedef struct heads_t {
     float* token_vectors;
     size_t token_offsets[items_count + 1];
     float probabilities[choices_count];
-    size_t probability_offsets[items_count + 1];
 } heads_t;
 
 static heads_t read_heads(inputs_t const* inputs, uform_model_t model, uform_executor_t executor, uform_arena_t arena,
@@ -387,6 +408,7 @@ static heads_t read_heads(inputs_t const* inputs, uform_model_t model, uform_exe
     uform_outcome_t outcome = {0};
     uform_tape_view_t const texts = {inputs->texts, inputs->text_offsets, uform_scalar_u8_k};
     uform_rows_tape_view_t token_vectors = {0};
+    uform_text_encode_stats_t stats = {0};
     uform_text_encode(&(uform_text_encode_t) {.model = model,
                                               .executor = executor,
                                               .outcome = &outcome,
@@ -394,14 +416,24 @@ static heads_t read_heads(inputs_t const* inputs, uform_model_t model, uform_exe
                                               .texts = texts,
                                               .token_vectors = &token_vectors,
                                               .arena = arena,
-                                              .outputs_scalar = uform_scalar_f32_k});
-    expect_success_at(&outcome, __FILE__, __LINE__);
-    expect_(token_vectors.rows.stride == token_width * sizeof(float));
-    copy_out(heads.token_offsets, token_vectors.offsets, sizeof(heads.token_offsets), is_on_device);
-    size_t const tokens = heads.token_offsets[items_count];
-    heads.token_vectors = malloc((tokens ? tokens : 1) * token_width * sizeof(float));
-    expect_(heads.token_vectors != NULL);
-    copy_out(heads.token_vectors, token_vectors.rows.data, tokens * token_width * sizeof(float), is_on_device);
+                                              .outputs_scalar = uform_scalar_f32_k,
+                                              .stats = &stats});
+    if (!expect_success_at(&outcome, __FILE__, __LINE__)) return heads;
+    bool is_read = expect_(token_vectors.rows.stride == token_width * sizeof(float) &&
+                           token_vectors.rows.columns == token_width &&
+                           token_vectors.rows.scalar == uform_scalar_f32_k) &&
+                   copy_out(heads.token_offsets, token_vectors.offsets, sizeof(heads.token_offsets), is_on_device) &&
+                   expect_(stats.tokens != 0 && heads.token_offsets[items_count] == stats.tokens);
+    if (is_read) {
+        size_t const tokens = stats.tokens;
+        heads.token_vectors = malloc(tokens * token_width * sizeof(float));
+        is_read = expect_(heads.token_vectors != NULL) && copy_out(heads.token_vectors, token_vectors.rows.data,
+                                                                   tokens * token_width * sizeof(float), is_on_device);
+    }
+    if (!is_read) {
+        free(heads.token_vectors);
+        return (heads_t) {0};
+    }
 
     uform_tape_view_t probabilities = {0};
     uform_text_choose(&(uform_text_choose_t) {.model = model,
@@ -412,9 +444,14 @@ static heads_t read_heads(inputs_t const* inputs, uform_model_t model, uform_exe
                                               .choices = {choice_bytes, choice_offsets, uform_scalar_u8_k},
                                               .probabilities = &probabilities,
                                               .arena = arena});
-    expect_success_at(&outcome, __FILE__, __LINE__);
-    copy_out(heads.probability_offsets, probabilities.offsets, sizeof(heads.probability_offsets), is_on_device);
-    copy_out(heads.probabilities, probabilities.data, sizeof(heads.probabilities), is_on_device);
+    size_t probability_offsets[items_count + 1];
+    if (!expect_success_at(&outcome, __FILE__, __LINE__) || !expect_(probabilities.scalar == uform_scalar_f32_k) ||
+        !copy_out(probability_offsets, probabilities.offsets, sizeof(probability_offsets), is_on_device) ||
+        !expect_(memcmp(probability_offsets, choice_offsets, sizeof(choice_offsets)) == 0) ||
+        !copy_out(heads.probabilities, probabilities.data, sizeof(heads.probabilities), is_on_device)) {
+        free(heads.token_vectors);
+        return (heads_t) {0};
+    }
     return heads;
 }
 
@@ -503,6 +540,13 @@ static void test_model_loads_on_every_listed_ordinal(uform_bytes_view_t path) {
 
 static void test_vram_matches_ram_within_the_bfloat16_floor(loaded_model_t host, loaded_model_t gpu,
                                                             uform_model_description_t const* description) {
+    float const finite = 1.0f, not_a_number = NAN, infinity = INFINITY, negative_infinity = -INFINITY;
+    expect_(relative_error(&not_a_number, &finite, 1, 1) == INFINITY);
+    expect_(relative_error(&finite, &infinity, 1, 1) == INFINITY);
+    expect_(relative_error(&negative_infinity, &negative_infinity, 1, 1) == INFINITY);
+    float const extreme_row[] = {FLT_MAX, 0.0f}, extreme_reference[] = {-FLT_MAX / 2.0f, FLT_MAX};
+    expect_(fabsf(relative_error(extreme_row, extreme_reference, 1, 2) - 1.5f) <= FLT_EPSILON);
+
     static inputs_t inputs;
     fill_inputs(&inputs);
     size_t const dimensions = description->dimensions;
@@ -511,8 +555,9 @@ static void test_vram_matches_ram_within_the_bfloat16_floor(loaded_model_t host,
         landed_t landed;
         uform_progress_t const quiet = {0};
         encode(verb, &inputs, host.model, host.executor, host.arena, uform_completion_blocking_k, quiet, &landed);
-        expect_success_at(&landed.outcome, __FILE__, __LINE__);
+        if (!expect_success_at(&landed.outcome, __FILE__, __LINE__)) return;
         fetched_t const reference = fetch(&landed, dimensions, false);
+        if (!reference.embeddings) return;
 
         char const* const runs[] = {"blocking", "deferred", "two slices"};
         for (size_t run = 0; run != 3; ++run) {
@@ -520,9 +565,17 @@ static void test_vram_matches_ram_within_the_bfloat16_floor(loaded_model_t host,
             uform_progress_t const progress = {run == 2 ? carry_on : NULL, &reports, 2};
             uform_completion_t const completion = run == 1 ? uform_completion_deferred_k : uform_completion_blocking_k;
             encode(verb, &inputs, gpu.model, gpu.executor, gpu.arena, completion, progress, &landed);
-            expect_success_at(&landed.outcome, __FILE__, __LINE__);
-            expect_(landed.tokens == reference.tokens);
+            // A shorter device output would be read past its end below
+            if (!expect_success_at(&landed.outcome, __FILE__, __LINE__) ||
+                !expect_(landed.tokens == reference.tokens)) {
+                free(reference.embeddings), free(reference.states);
+                return;
+            }
             fetched_t const fetched = fetch(&landed, dimensions, true);
+            if (!fetched.embeddings) {
+                free(reference.embeddings), free(reference.states);
+                return;
+            }
             expect_(memcmp(fetched.offsets, reference.offsets, sizeof(fetched.offsets)) == 0);
             expect_(run != 2 || reports == 2);
             float const embeddings = relative_error(fetched.embeddings, reference.embeddings, items_count, dimensions);
@@ -538,10 +591,13 @@ static void test_vram_matches_ram_within_the_bfloat16_floor(loaded_model_t host,
 
     size_t const token_width = description->token_width;
     heads_t const reference = read_heads(&inputs, host.model, host.executor, host.arena, token_width, false);
+    if (!reference.token_vectors) return;
     heads_t const fetched = read_heads(&inputs, gpu.model, gpu.executor, gpu.arena, token_width, true);
-    expect_(memcmp(fetched.token_offsets, reference.token_offsets, sizeof(fetched.token_offsets)) == 0);
-    expect_(memcmp(fetched.probability_offsets, choice_offsets, sizeof(choice_offsets)) == 0 &&
-            memcmp(reference.probability_offsets, choice_offsets, sizeof(choice_offsets)) == 0);
+    if (!fetched.token_vectors ||
+        !expect_(memcmp(fetched.token_offsets, reference.token_offsets, sizeof(fetched.token_offsets)) == 0)) {
+        free(fetched.token_vectors), free(reference.token_vectors);
+        return;
+    }
     float const token_vectors = relative_error(fetched.token_vectors, reference.token_vectors,
                                                reference.token_offsets[items_count], token_width);
     float probabilities = 0.0f;
@@ -578,48 +634,62 @@ int main(int argc, char* argv[]) {
         &(uform_executor_for_vram_t) {.executor = &gpu.executor, .outcome = &outcome, .vram = {&device, 1}});
     expect_success_at(&outcome, __FILE__, __LINE__);
 
+    CUcontext context = NULL;
+    CUdevice handle = 0;
+    expect_(cuInit(0) == CUDA_SUCCESS && cuDeviceGet(&handle, device) == CUDA_SUCCESS);
+    expect_(cuDevicePrimaryCtxRetain(&context, handle) == CUDA_SUCCESS);
+    expect_(cuCtxSetCurrent(context) == CUDA_SUCCESS);
+    // Every case below needs the executors and context; a failed setup ends the run.
+    if (failed_checks != 0) return finish_test_run();
+
+    // These cases need no model, so they run whichever encoder dtypes the build keeps
+    start_test_case("test_executor_leaves_its_creator_cores"), test_executor_leaves_its_creator_cores(),
+        finish_test_case(NULL);
+    start_test_case("test_mesh_dispatches_as_a_known_class"), finish_test_case(test_mesh_dispatches_as_a_known_class());
+
+    // A build without BFloat16 blocks refuses the BFloat16 model, and the cases needing it skip
+    int const is_bf16_compiled = (int)((uform_encoder_dtypes_compiled() >> uform_scalar_bf16_k) & 1u);
+    start_test_case("test_model_loads_where_bfloat16_compiled");
     uform_model_load_ram(&(uform_model_load_ram_t) {.model = &host.model,
                                                     .executor = host.executor,
                                                     .outcome = &outcome,
                                                     .path = path,
                                                     .quantization = uform_scalar_bf16_k});
-    expect_success_at(&outcome, __FILE__, __LINE__);
+    if (is_bf16_compiled) expect_success_at(&outcome, __FILE__, __LINE__);
+    else expect_(outcome.status == uform_status_unsupported_k && !host.model);
     uform_model_load_vram(&(uform_model_load_vram_t) {.model = &gpu.model,
                                                       .executor = gpu.executor,
                                                       .outcome = &outcome,
                                                       .path = path,
                                                       .vram = {&device, 1},
                                                       .quantization = uform_scalar_bf16_k});
-    expect_success_at(&outcome, __FILE__, __LINE__);
+    if (is_bf16_compiled) expect_success_at(&outcome, __FILE__, __LINE__);
+    else expect_(outcome.status == uform_status_unsupported_k && !gpu.model);
+    finish_test_case(NULL);
+
     uform_model_description_t description = {0};
-    uform_model_describe(&(uform_model_describe_t) {.model = gpu.model,
-                                                    .executor = gpu.executor,
-                                                    .outcome = &outcome,
-                                                    .description = &description});
-    expect_success_at(&outcome, __FILE__, __LINE__);
-    printf("- VRAM model: %zu dimensions, %zu context, %s\n", description.dimensions, description.context,
-           uform_gpu_class_name(description.gpu_class));
+    if (host.model && gpu.model) {
+        uform_model_describe(&(uform_model_describe_t) {.model = gpu.model,
+                                                        .executor = gpu.executor,
+                                                        .outcome = &outcome,
+                                                        .description = &description});
+        expect_success_at(&outcome, __FILE__, __LINE__);
+        printf("- VRAM model: %zu dimensions, %zu context, %s\n", description.dimensions, description.context,
+               uform_gpu_class_name(description.gpu_class));
+        uform_arena_init(&(uform_arena_init_t) {.arena = &host.arena, .executor = host.executor, .outcome = &outcome});
+        expect_success_at(&outcome, __FILE__, __LINE__);
+        uform_arena_init(&(uform_arena_init_t) {.arena = &gpu.arena, .executor = gpu.executor, .outcome = &outcome});
+        expect_success_at(&outcome, __FILE__, __LINE__);
+    }
 
-    uform_arena_init(&(uform_arena_init_t) {.arena = &host.arena, .executor = host.executor, .outcome = &outcome});
-    expect_success_at(&outcome, __FILE__, __LINE__);
-    uform_arena_init(&(uform_arena_init_t) {.arena = &gpu.arena, .executor = gpu.executor, .outcome = &outcome});
-    expect_success_at(&outcome, __FILE__, __LINE__);
-
-    CUcontext context = NULL;
-    CUdevice handle = 0;
-    expect_(cuInit(0) == CUDA_SUCCESS && cuDeviceGet(&handle, device) == CUDA_SUCCESS);
-    expect_(cuDevicePrimaryCtxRetain(&context, handle) == CUDA_SUCCESS);
-    expect_(cuCtxSetCurrent(context) == CUDA_SUCCESS);
-    // Every case below needs the executors, models and context; a failed setup ends the run.
-    if (failed_checks != 0) return finish_test_run();
-
-    start_test_case("test_executor_leaves_its_creator_cores"), test_executor_leaves_its_creator_cores(),
-        finish_test_case(NULL);
-    start_test_case("test_mesh_dispatches_as_a_known_class"), finish_test_case(test_mesh_dispatches_as_a_known_class());
-    start_test_case("test_model_loads_on_every_listed_ordinal"), test_model_loads_on_every_listed_ordinal(path),
-        finish_test_case(NULL);
-    start_test_case("test_vram_matches_ram_within_the_bfloat16_floor"),
-        test_vram_matches_ram_within_the_bfloat16_floor(host, gpu, &description), finish_test_case(NULL);
+    char const* const model_skip = is_bf16_compiled ? NULL : "needs bf16 in UFORM_ENCODER_DTYPES";
+    start_test_case("test_model_loads_on_every_listed_ordinal");
+    if (!model_skip) test_model_loads_on_every_listed_ordinal(path);
+    finish_test_case(model_skip);
+    start_test_case("test_vram_matches_ram_within_the_bfloat16_floor");
+    if (!model_skip && expect_(host.arena && gpu.arena && description.dimensions != 0))
+        test_vram_matches_ram_within_the_bfloat16_floor(host, gpu, &description);
+    finish_test_case(model_skip);
 
     uform_arena_free(gpu.arena);
     uform_arena_free(host.arena);

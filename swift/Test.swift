@@ -43,6 +43,9 @@ private func checkpoint() throws -> String {
 /// A model over the checkpoint.
 private func model() throws -> Model { try Model.loadRam(path: try checkpoint()) }
 
+/// The dtypes this build's `UFORM_ENCODER_DTYPES` leaves out, whose loads answer unsupported.
+private let leftOut = [Scalar.bf16, .e4m3].filter { !encoderDTypeCompiled($0) }
+
 /// CRC-32 of `bytes`, as PNG chunks store it.
 private func crc32(_ bytes: [UInt8]) -> UInt32 {
     ~bytes.reduce(~UInt32(0)) { crc, byte in
@@ -157,8 +160,17 @@ struct VocabularyTests {
         #expect(try gpuDevices().allSatisfy { $0.vendor != .unknown && $0.gpuClass != nil })
     }
 
-    @Test func aMissingCheckpointFailsWithTheIOStatus() {
+    @Test(.enabled(if: encoderDTypeCompiled(.bf16), "needs bf16 in UFORM_ENCODER_DTYPES"))
+    func aMissingCheckpointFailsWithTheIOStatus() {
         #expect(failure(of: try Model.loadRam(path: "/nonexistent/uform.safetensors"))?.status == .io)
+    }
+
+    @Test(.enabled(if: !leftOut.isEmpty, "needs a dtype UFORM_ENCODER_DTYPES leaves out"))
+    func leftOutDTypesLoadAsUnsupported() throws {
+        let path = try checkpoint()
+        for quantization in leftOut {
+            #expect(failureStatus(of: try Model.loadRam(path: path, quantization: quantization)) == .unsupported)
+        }
     }
 
     @Test func theLibraryNamesItsCapabilities() {
@@ -183,16 +195,17 @@ struct ExecutorTests {
     }
 }
 
-@Suite("Models")
+@Suite("Models", .enabled(if: encoderDTypeCompiled(.bf16), "needs bf16 in UFORM_ENCODER_DTYPES"))
 struct ModelTests {
 
     @Test func loadsDescribeTheirCheckpoint() throws {
         let executor = try Executor.forRam()
         let path = try checkpoint()
-        let loaded = try Model.loadRam(path: path, executor: executor, quantization: .e4m3)
+        let quantization: Scalar = encoderDTypeCompiled(.e4m3) ? .e4m3 : .bf16
+        let loaded = try Model.loadRam(path: path, executor: executor, quantization: quantization)
         let description = try loaded.describe()
         #expect(description.dimensions > 0 && description.context > 0)
-        #expect(description.quantization == .e4m3)
+        #expect(description.quantization == quantization)
         #expect(description.memoryUsage > 0)
         #expect(try loaded.on(executor).describe().memoryUsage == description.memoryUsage)
         #expect(try loaded.deferred(executor).describe().wait().dimensions == description.dimensions)
@@ -234,7 +247,7 @@ struct ModelTests {
     }
 }
 
-@Suite("Encoding")
+@Suite("Encoding", .enabled(if: encoderDTypeCompiled(.bf16), "needs bf16 in UFORM_ENCODER_DTYPES"))
 struct EncodeTests {
 
     /// Both surfaces come from one call, the states one row per byte of text, and nothing past
@@ -428,7 +441,7 @@ struct EncodeTests {
     #endif
 }
 
-@Suite("Deferred")
+@Suite("Deferred", .enabled(if: encoderDTypeCompiled(.bf16), "needs bf16 in UFORM_ENCODER_DTYPES"))
 struct DeferredTests {
 
     /// The calling thread, a blocking executor call and a deferred one land the same rows, and a
@@ -574,7 +587,7 @@ struct TrainTests {
 /// The Quickstart of `swift/README.md`, line for line. It reads the checkpoint and the photo from
 /// the paths the suite owns rather than `model.safetensors` and `cat.png` in the working directory,
 /// since suites run in parallel and share one, and it returns the caption it would print.
-@Suite("Quickstart")
+@Suite("Quickstart", .enabled(if: encoderDTypeCompiled(.bf16), "needs bf16 in UFORM_ENCODER_DTYPES"))
 struct QuickstartTests {
     @Test func theCaptionClosestToThePhotoIsNamed() throws {
         let photoPath = FileManager.default.temporaryDirectory.appendingPathComponent("cat-\(UUID().uuidString).png")

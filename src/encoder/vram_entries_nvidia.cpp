@@ -60,6 +60,11 @@ static char const* const kernel_names_k[] = {
     "uform_quantize_bf16_tokens_kernel", "uform_quantize_f32_tokens_kernel", "uform_rescale_tokens_kernel",
 };
 
+/** The leading kernels of @ref kernel_names_k the bundle carries, the E4M3 ones only when kept. */
+static constexpr std::size_t bundled_kernels_k = uf::encoder_dtype_compiled(uform_scalar_e4m3_k)
+                                                     ? std::size(kernel_names_k)
+                                                     : static_cast<std::size_t>(kernel_t::quantize_bf16_tokens_k);
+
 /** The driver every entry calls through, the GPU runtime's; empty without one. */
 [[nodiscard]] static cuda_api_t const& driver_() noexcept { return uf::gpu_drivers().cuda; }
 
@@ -87,7 +92,7 @@ template <typename enqueue_type_>
         auto [loaded, status] = util::cuda_module_t::load(driver, device, bundle);
         if (status.failed()) return util::status_t {status};
         module = std::move(loaded);
-        for (std::size_t index = 0; index != std::size(kernel_names_k); ++index)
+        for (std::size_t index = 0; index != bundled_kernels_k; ++index)
             if (!(into[index] = module.function(kernel_names_k[index])))
                 return util::status_t {util::status_code_t::device_k, "The bundle lacks a kernel"};
         return util::status_t {};
@@ -201,12 +206,14 @@ nk_status_t ue::vram_nvidia_entries_kit_t::mrope(bf16r2_span_t values, u32_t rol
 
 nk_status_t ue::vram_nvidia_entries_kit_t::quantize_tokens_e4m3(bf16r2_view_t values, e4m3r2_span_t shadow,
                                                                 f32r1_span_t token_scales, stream_t& stream) noexcept {
+    if constexpr (!uf::encoder_dtype_compiled(uform_scalar_e4m3_k)) return nk_missing_kernel_k; // not in the bundle
     return launch_(kernel_t::quantize_bf16_tokens_k, static_cast<unsigned>(values.extent(0)), entries_block_threads_k,
                    stream, values, shadow, token_scales);
 }
 
 nk_status_t ue::vram_nvidia_entries_kit_t::quantize_tokens_e4m3(f32r2_view_t values, e4m3r2_span_t shadow,
                                                                 f32r1_span_t token_scales, stream_t& stream) noexcept {
+    if constexpr (!uf::encoder_dtype_compiled(uform_scalar_e4m3_k)) return nk_missing_kernel_k; // not in the bundle
     return launch_(kernel_t::quantize_f32_tokens_k, static_cast<unsigned>(values.extent(0)), entries_block_threads_k,
                    stream, values, shadow, token_scales);
 }
@@ -214,6 +221,7 @@ nk_status_t ue::vram_nvidia_entries_kit_t::quantize_tokens_e4m3(f32r2_view_t val
 nk_status_t ue::vram_nvidia_entries_kit_t::rescale_tokens(f32r2_view_t products, f32r1_view_t token_scales,
                                                           f32_t weight_descale, bf16r2_view_t residual,
                                                           bf16r2_span_t values, stream_t& stream) noexcept {
+    if constexpr (!uf::encoder_dtype_compiled(uform_scalar_e4m3_k)) return nk_missing_kernel_k; // not in the bundle
     return launch_(kernel_t::rescale_tokens_k, stride_blocks_(values.extent(0) * values.extent(1)),
                    entries_block_threads_k, stream, products, token_scales, weight_descale, residual, values);
 }

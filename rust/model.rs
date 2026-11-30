@@ -594,6 +594,9 @@ mod tests {
 
     #[test]
     fn a_loaded_model_describes_itself_on_every_receiver() {
+        if !testing::keeps(Scalar::BF16) {
+            return testing::skipped("needs bf16 in UFORM_ENCODER_DTYPES");
+        }
         let checkpoint = testing::checkpoint();
         let model = Model::load_ram_buffer(&checkpoint).unwrap();
         let local = model.describe().unwrap();
@@ -609,6 +612,9 @@ mod tests {
     /// this CPU does not run falls to serial; the description reports the class picked.
     #[test]
     fn a_ceiling_loads_the_best_class_under_it() {
+        if !testing::keeps(Scalar::BF16) {
+            return testing::skipped("needs bf16 in UFORM_ENCODER_DTYPES");
+        }
         let checkpoint = testing::checkpoint();
         for ceiling in [CPUClass::Serial, CPUClass::Wasm64Extended] {
             let config = ModelLoadRamBufferConfig {
@@ -622,6 +628,9 @@ mod tests {
 
     #[test]
     fn loads_refuse_what_they_cannot_read() {
+        if !testing::keeps(Scalar::BF16) {
+            return testing::skipped("needs bf16 in UFORM_ENCODER_DTYPES");
+        }
         let missing = Model::load_ram("/nonexistent/uform/model.safetensors");
         assert_eq!(missing.unwrap_err().status, Status::Io);
         let empty = Model::load_ram_buffer(&[0u8; 0][..]);
@@ -632,7 +641,25 @@ mod tests {
     }
 
     #[test]
+    fn loads_refuse_a_dtype_the_build_leaves_out() {
+        let left_out: Vec<Scalar> =
+            [Scalar::BF16, Scalar::E4M3].into_iter().filter(|&scalar| !testing::keeps(scalar)).collect();
+        if left_out.is_empty() {
+            return testing::skipped("needs a dtype UFORM_ENCODER_DTYPES leaves out");
+        }
+        let checkpoint = testing::checkpoint();
+        for quantization in left_out {
+            let config =
+                ModelLoadRamBufferConfig { quantization, ..ModelLoadRamBufferConfig::from(checkpoint.as_slice()) };
+            assert_eq!(Model::load_ram_buffer(config).unwrap_err().status, Status::Unsupported);
+        }
+    }
+
+    #[test]
     fn a_stopped_load_creates_no_model() {
+        if !testing::keeps(Scalar::BF16) {
+            return testing::skipped("needs bf16 in UFORM_ENCODER_DTYPES");
+        }
         let checkpoint = testing::checkpoint();
         let mut stop = |_, _| ControlFlow::Break(());
         let config = ModelLoadRamBufferConfig {

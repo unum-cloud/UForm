@@ -100,6 +100,8 @@ void uform_version(int* major, int* minor, int* patch) {
 
 char const* uform_version_name(void) { return UFORM_VERSION_NAME; }
 char const* uform_capabilities_compiled(void) { return "serial"; }
+
+std::uint64_t uform_encoder_dtypes_compiled(void) { return encoder_dtypes_compiled_k; }
 char const* uform_capabilities_available(void) { return "serial"; }
 
 uform_status_t uform_outcome_wait(uform_outcome_t* outcome) {

@@ -48,8 +48,43 @@
       }
     },
     {
+      "name": "features_empty",
+      "hidden": true,
+      "description": "No encoder dtype: every model load answers unsupported.",
+      "cacheVariables": {
+        "UFORM_ENCODER_DTYPES": ""
+      }
+    },
+    {
+      "name": "features_minimal",
+      "hidden": true,
+      "description": "BFloat16 block products alone.",
+      "cacheVariables": {
+        "UFORM_ENCODER_DTYPES": "bf16"
+      }
+    },
+    {
+      "name": "features_default",
+      "hidden": true,
+      "description": "The selection a plain configure, every package and every release build ship: both model dtypes.",
+      "cacheVariables": {
+        "UFORM_ENCODER_DTYPES": "bf16;e4m3"
+      }
+    },
+    {
+      "name": "features_full",
+      "hidden": true,
+      "description": "Every member, for development, sanitizer and benchmark trees.",
+      "cacheVariables": {
+        "UFORM_ENCODER_DTYPES": "bf16;e4m3"
+      }
+    },
+    {
       "name": "debug",
-      "inherits": "base",
+      "inherits": [
+        "base",
+        "features_full"
+      ],
       "displayName": "Debug - unoptimized host code",
       "description": "Unoptimized host code with full DWARF, every host library, tool and suite.",
       "cacheVariables": {
@@ -61,7 +96,10 @@
     },
     {
       "name": "check",
-      "inherits": "base",
+      "inherits": [
+        "base",
+        "features_full"
+      ],
       "displayName": "Check - fastest compile cycle",
       "description": "Does it still compile, nothing more: -O0 without debug information on the host and in ptxas where CUDA is added, cicc at -O1 because nvcc 13.4 rejects __dp4a at -O0, with warnings as errors.",
       "cacheVariables": {
@@ -77,7 +115,10 @@
     },
     {
       "name": "relwithdebinfo",
-      "inherits": "base",
+      "inherits": [
+        "base",
+        "features_full"
+      ],
       "displayName": "RelWithDebInfo - optimized with symbols and device line tables",
       "description": "Optimized, with host DWARF and -lineinfo device line tables for cuda-gdb and Nsight. The tree `.clangd` reads.",
       "cacheVariables": {
@@ -105,7 +146,10 @@
     },
     {
       "name": "profile",
-      "inherits": "base",
+      "inherits": [
+        "base",
+        "features_full"
+      ],
       "displayName": "Profile - benchmarks under perf",
       "description": "The profiling tree behind bench/README.md: full optimization, plus the symbols `perf` needs to attribute samples.",
       "cacheVariables": {
@@ -118,7 +162,10 @@
     },
     {
       "name": "tsan",
-      "inherits": "base",
+      "inherits": [
+        "base",
+        "features_full"
+      ],
       "displayName": "TSan - host suites under ThreadSanitizer",
       "description": "ThreadSanitizer over UForm's own host units in RelWithDebInfo, in a tree of its own because AddressSanitizer cannot share a process with it. Its libraries keep their own flags.",
       "cacheVariables": {

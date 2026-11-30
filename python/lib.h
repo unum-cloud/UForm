@@ -626,11 +626,13 @@ PyObject* uform_py_tape_answer(uform_py_call_t const* call, uform_tape_view_t co
 
 extern char const doc_version[];
 extern char const doc_capabilities_compiled[];
+extern char const doc_encoder_dtypes_compiled[];
 extern char const doc_capabilities_available[];
 extern char const doc_gpu_devices[];
 
 PyObject* api_version(PyObject* self, PyObject* unused);
 PyObject* api_capabilities_compiled(PyObject* self, PyObject* unused);
+PyObject* api_encoder_dtypes_compiled(PyObject* self, PyObject* unused);
 PyObject* api_capabilities_available(PyObject* self, PyObject* unused);
 PyObject* api_gpu_devices(PyObject* self, PyObject* unused);
 

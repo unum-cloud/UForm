@@ -5,16 +5,16 @@
  *  @brief The test of the C++ SDK: every handle it owns, every encode verb's refusals, blocking,
  *      deferred and awaited calls, and the training refusals, against the engine and the stub.
  *
- *  The engine's run takes the seeded checkpoint as @c argv[1]; without one, the model loads from a
- *  buffer of arbitrary bytes, which only the stub accepts. Every check reads the model's geometry
- *  from @c describe rather than assuming one, so both libraries pass the same assertions.
+ *  The engine's run takes the seeded checkpoint as its positional argument, else the model loads
+ *  from arbitrary bytes that only the stub accepts. Every check reads the model's geometry from
+ *  @c describe, so the engine and the stub pass the same assertions.
  */
 #undef NDEBUG // ! A test's oracle must stay live in every build
 
 #include <cmath>   // `std::abs`
 #include <cstddef> // `std::size_t`
 #include <cstdint> // `std::uint8_t`, `std::uint32_t`
-#include <cstdlib> // `std::abort`, `EXIT_SUCCESS`, `EXIT_FAILURE`
+#include <cstdlib> // `std::abort`, `std::getenv`, `EXIT_SUCCESS`, `EXIT_FAILURE`
 
 #include <array>           // `std::array` - the test loop's ring
 #include <coroutine>       // `std::suspend_never`
@@ -368,15 +368,50 @@ int main(int argc, char* argv[]) {
     auto [executor, executor_status] = uf::executor_t::for_ram({.threads = 2});
     expect_true(!executor_status.failed());
     fixture.executor = std::move(executor);
+    test_executors_and_arenas(fixture);
+    test_training_refusals(fixture);
+
+    // `--no-skips` or `UFORM_NO_SKIPS` turns a skip into exit code 3, read as in the C suites.
+    char const* checkpoint = nullptr;
+    // A following argument is the flag's value only as a switch word, never a checkpoint path.
+    char const* no_skips = nullptr;
+    for (int index = 1; index < argc; ++index) {
+        std::string_view const argument = argv[index];
+        if (argument == "--no-skips") {
+            std::string_view const next = index + 1 < argc ? argv[index + 1] : "";
+            bool const is_switch = next == "0" || next == "1" || next == "true" || next == "false" || next == "on" ||
+                                   next == "off" || next == "yes" || next == "no";
+            char const* const value = is_switch ? argv[++index] : "1";
+            if (!no_skips) no_skips = value;
+        }
+        else if (argument.starts_with("--no-skips=")) {
+            if (!no_skips) no_skips = argv[index] + std::string_view("--no-skips=").size();
+        }
+        else if (!checkpoint) checkpoint = argv[index];
+    }
+    if (!no_skips) {
+        char const* const variable = std::getenv("UFORM_NO_SKIPS");
+        no_skips = variable && *variable ? variable : "0";
+    }
+    std::string_view const setting = no_skips;
+    bool const refuse_skips = setting != "0" && setting != "false" && setting != "off" && setting != "no";
 
     // The stub loads any bytes, while the engine reads only the seeded checkpoint it is handed.
     std::uint8_t const arbitrary[] = {'u', 'f', 'o', 'r', 'm'};
-    auto [model, model_status] = argc > 1 ? uf::model_t::load_ram({.executor = fixture.executor.handle(),
-                                                                   .path = uf::bytes_view(argv[1]),
-                                                                   .quantization = uform_scalar_bf16_k})
-                                          : uf::model_t::load_ram_buffer({.executor = fixture.executor.handle(),
-                                                                          .buffer = uf::bytes_view(arbitrary),
-                                                                          .quantization = uform_scalar_bf16_k});
+    auto [model, model_status] = checkpoint ? uf::model_t::load_ram({.executor = fixture.executor.handle(),
+                                                                     .path = uf::bytes_view(checkpoint),
+                                                                     .quantization = uform_scalar_bf16_k})
+                                            : uf::model_t::load_ram_buffer({.executor = fixture.executor.handle(),
+                                                                            .buffer = uf::bytes_view(arbitrary),
+                                                                            .quantization = uform_scalar_bf16_k});
+    bool const is_bf16_compiled = (uform_encoder_dtypes_compiled() >> uform_scalar_bf16_k) & 1u;
+    if (!is_bf16_compiled) {
+        expect_true(model_status == uf::status_code_t::unsupported_k && !model.handle());
+        fmt::println("- Model cases ... skipped: needs bf16 in UFORM_ENCODER_DTYPES");
+        fmt::println("{} failed checks", failed_checks);
+        if (failed_checks != 0) return EXIT_FAILURE;
+        return refuse_skips ? 3 : EXIT_SUCCESS;
+    }
     expect_true(!model_status.failed());
     fixture.model = std::move(model);
     auto [description, describe_status] = fixture.model.describe(); // the calling thread
@@ -384,14 +419,12 @@ int main(int argc, char* argv[]) {
     fixture.description = description;
     fmt::println("- Model: {} dimensions, {} tokens of context", description.dimensions, description.context);
 
-    test_executors_and_arenas(fixture);
     test_model_lifecycle(fixture);
     test_text_encode(fixture);
     test_refusals(fixture);
     test_text_choose(fixture);
     test_deferred(fixture);
     test_awaiter(fixture);
-    test_training_refusals(fixture);
     fmt::println("{} failed checks", failed_checks);
     return failed_checks == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }

@@ -88,6 +88,9 @@ comptime BINDING_MAJOR = 4
 comptime StaticText = def() thin abi("C") -> CString
 """`uform_version_name` and both capability getters: a static C string returned by value."""
 
+comptime StaticMask = def() thin abi("C") -> UInt64
+"""`uform_encoder_dtypes_compiled`: a mask returned by value."""
+
 comptime VersionOf = def(
     Pointer[c_int, MutAnyOrigin], Pointer[c_int, MutAnyOrigin], Pointer[c_int, MutAnyOrigin]
 ) thin abi("C") -> None
@@ -138,6 +141,8 @@ struct Symbols:
     """`uform_capabilities_compiled`."""
     var capabilities_available: StaticText
     """`uform_capabilities_available`."""
+    var encoder_dtypes_compiled: StaticMask
+    """`uform_encoder_dtypes_compiled`."""
 
     var outcome_wait: OutcomeStatus
     """`uform_outcome_wait`."""
@@ -271,6 +276,7 @@ struct Symbols:
         self.version_name = _resolve[StaticText](handle, "uform_version_name")
         self.capabilities_compiled = _resolve[StaticText](handle, "uform_capabilities_compiled")
         self.capabilities_available = _resolve[StaticText](handle, "uform_capabilities_available")
+        self.encoder_dtypes_compiled = _resolve[StaticMask](handle, "uform_encoder_dtypes_compiled")
 
         self.outcome_wait = _resolve[OutcomeStatus](handle, "uform_outcome_wait")
         self.outcome_status = _resolve[OutcomeStatus](handle, "uform_outcome_status")
@@ -396,6 +402,11 @@ struct Library(ImplicitlyCopyable):
         """The hardware capabilities this build of the engine was compiled with, comma-separated.
         Calls `uform_capabilities_compiled`."""
         return text_at(self.symbols().capabilities_compiled())
+
+    def encoder_dtypes_compiled(self) -> UInt64:
+        """The block-product dtypes this build's encoder compiles, bit `n` standing for the scalar valued `n`.
+        Calls `uform_encoder_dtypes_compiled`."""
+        return self.symbols().encoder_dtypes_compiled()
 
     def capabilities_available(self) -> String:
         """The hardware capabilities this machine offers now, which the build does not imply.

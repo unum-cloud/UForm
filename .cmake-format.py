@@ -25,6 +25,8 @@ with section("parse"):
         "uform_gpu_bundle": {"pargs": 4, "kwargs": {"CODES": "*"}},
         "uform_gpu_class": {"pargs": 4},
         "uform_gpu_codes_claimed": {"pargs": "1+"},
+        "uform_member": {"pargs": 2, "kwargs": {"VALUE": 1}},
+        "uform_members_option": {"pargs": 3},
         "uform_sibling": {"pargs": 4},
         "uform_variants": {"pargs": "3+"},
     }

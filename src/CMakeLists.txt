@@ -372,8 +372,13 @@ if (UFORM_CUDA_ARCH)
         PRIVATE $<BUILD_INTERFACE:numkong::cuda_capabilities_compiled>
         PUBLIC ${CMAKE_DL_LIBS}
     )
+    # A build leaving E4M3 out compiles no device code for it.
+    set(uform_encoder_nvidia_kernels_ encoder/vram_kernels_nvidia.cu)
+    if ("e4m3" IN_LIST UFORM_ENCODER_DTYPES)
+        set(uform_encoder_nvidia_kernels_ encoder/vram_kernels_nvidia_e4m3.cu)
+    endif ()
     uform_gpu_bundle(
-        uform_encoder_vram_nvidia_variants nvidia uform_encoder_nvidia encoder/vram_kernels_nvidia.cu
+        uform_encoder_vram_nvidia_variants nvidia uform_encoder_nvidia ${uform_encoder_nvidia_kernels_}
         CODES ${uform_encoder_nvidia_codes_}
     )
     target_link_libraries(
@@ -390,8 +395,12 @@ if (UFORM_ROCM_ARCH)
         PRIVATE $<BUILD_INTERFACE:numkong::rocm_capabilities_compiled>
         PUBLIC ${CMAKE_DL_LIBS}
     )
+    set(uform_encoder_amd_kernels_ encoder/vram_kernels_amd.hip)
+    if ("e4m3" IN_LIST UFORM_ENCODER_DTYPES)
+        set(uform_encoder_amd_kernels_ encoder/vram_kernels_amd_e4m3.hip)
+    endif ()
     uform_gpu_bundle(
-        uform_encoder_vram_amd_variants amd uform_encoder_amd encoder/vram_kernels_amd.hip
+        uform_encoder_vram_amd_variants amd uform_encoder_amd ${uform_encoder_amd_kernels_}
         CODES ${CMAKE_HIP_ARCHITECTURES}
     )
 endif ()

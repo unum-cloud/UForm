@@ -7,7 +7,7 @@
 
 #![allow(dead_code, reason = "the Shared Testing region is the same in every sibling library, used or not")]
 
-use crate::types::Executor;
+use crate::types::{Executor, Scalar, encoder_dtypes_compiled};
 
 /// The environment variable the run's seed is read from, as in the C and C++ suites.
 const SEED_VARIABLE: &str = "UFORM_SEED";
@@ -112,6 +112,28 @@ pub(crate) fn block_on<F: core::future::Future>(future: F) -> F::Output {
     }
 }
 // endregion Shared Testing
+
+/// Whether this build's `UFORM_ENCODER_DTYPES` keeps `scalar`, so a model loads in it.
+pub(crate) fn keeps(scalar: Scalar) -> bool {
+    encoder_dtypes_compiled() >> scalar as u32 & 1 == 1
+}
+
+/// The linked archive keeps exactly the dtypes Cargo asked `build.rs` for, so a stale one fails.
+#[test]
+fn compiled_dtypes_match_cargo_selection() {
+    // A prebuilt library was chosen elsewhere, with its own selection.
+    if option_env!("UFORM_LIBRARY_DIR").is_some() {
+        return skipped("UFORM_LIBRARY_DIR links a prebuilt archive");
+    }
+    let requested = option_env!("UFORM_ENCODER_DTYPES").unwrap_or("bf16;e4m3");
+    let mut expected: u64 = 0;
+    for (name, scalar) in [("bf16", Scalar::BF16), ("e4m3", Scalar::E4M3)] {
+        if requested.split(';').any(|member| member == name) {
+            expected |= 1_u64 << scalar as u32;
+        }
+    }
+    assert_eq!(encoder_dtypes_compiled(), expected);
+}
 
 /// The tiny checkpoint `UFORM_TEST_CHECKPOINT` names, or stand-in bytes only the stub loads.
 pub(crate) fn checkpoint() -> Vec<u8> {

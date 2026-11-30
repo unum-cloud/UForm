@@ -9,7 +9,7 @@
  *      import `@unum-cloud/uform/wasm` instead.
  */
 import { loadAddon } from "./library.js";
-import { backend, bind } from "./types.js";
+import { type Scalar, backend, bind, scalarCode } from "./types.js";
 
 bind(loadAddon());
 
@@ -69,6 +69,12 @@ export function version(): string {
  *  comma-separated. Calls `uform_capabilities_compiled`. */
 export function capabilitiesCompiled(): string {
   return backend().capabilitiesCompiled();
+}
+
+/** Whether this build's encoder compiles block products in `scalar`, so a
+ *  model loads in it. Calls `uform_encoder_dtypes_compiled`. */
+export function encoderDTypeCompiled(scalar: Scalar): boolean {
+  return ((backend().encoderDTypesCompiled() >> scalarCode(scalar)) & 1) === 1;
 }
 
 /** The hardware capabilities the current machine offers at runtime,

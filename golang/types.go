@@ -1264,6 +1264,10 @@ func Version() string { return C.GoString(C.uform_version_name()) }
 // comma separated.
 func CapabilitiesCompiled() string { return C.GoString(C.uform_capabilities_compiled()) }
 
+// EncoderDTypesCompiled is the mask of block-product dtypes the linked encoder compiles, bit n
+// standing for the Scalar valued n.
+func EncoderDTypesCompiled() uint64 { return uint64(C.uform_encoder_dtypes_compiled()) }
+
 // CapabilitiesAvailable lists the hardware capabilities the current machine offers at
 // runtime, comma separated.
 func CapabilitiesAvailable() string { return C.GoString(C.uform_capabilities_available()) }

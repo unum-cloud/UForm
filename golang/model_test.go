@@ -14,6 +14,9 @@ import (
 )
 
 func TestModelLoads(t *testing.T) {
+	if !keeps(uform.ScalarBF16) {
+		t.Skip("needs bf16 in UFORM_ENCODER_DTYPES")
+	}
 	if _, err := uform.ModelLoadRam("/nonexistent/uform.safetensors", nil); !errors.Is(err, uform.StatusIO) {
 		t.Fatalf("a missing checkpoint answers %v", err)
 	}
@@ -35,6 +38,22 @@ func TestModelLoads(t *testing.T) {
 	model.Close()
 	if _, err := model.Describe(); !errors.Is(err, uform.StatusUninitialized) {
 		t.Fatalf("a closed model answers %v", err)
+	}
+}
+
+func TestModelLoadsRefuseLeftOutDTypes(t *testing.T) {
+	leftOut := 0
+	for _, scalar := range []uform.Scalar{uform.ScalarBF16, uform.ScalarE4M3} {
+		if keeps(scalar) {
+			continue
+		}
+		leftOut++
+		if _, err := uform.ModelLoadRamBuffer([]byte("uform"), &uform.ModelLoadRamConfig{Quantization: scalar}); !errors.Is(err, uform.StatusUnsupported) {
+			t.Fatalf("a left-out %v answers %v", scalar, err)
+		}
+	}
+	if leftOut == 0 {
+		t.Skip("needs a dtype UFORM_ENCODER_DTYPES leaves out")
 	}
 }
 

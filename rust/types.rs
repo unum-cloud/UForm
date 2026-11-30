@@ -257,6 +257,7 @@ unsafe extern "C" {
 
     pub fn uform_version_name() -> *const c_char;
     pub fn uform_capabilities_compiled() -> *const c_char;
+    pub fn uform_encoder_dtypes_compiled() -> u64;
     pub fn uform_capabilities_available() -> *const c_char;
 }
 
@@ -538,6 +539,14 @@ pub fn version() -> &'static str {
 /// Calls `uform_capabilities_compiled`.
 pub fn capabilities_compiled() -> &'static str {
     unsafe { static_string(uform_capabilities_compiled()) }
+}
+
+/// The block-product dtypes this build's encoder compiles, bit `n` standing for the [`Scalar`]
+/// valued `n`.
+///
+/// Calls `uform_encoder_dtypes_compiled`.
+pub fn encoder_dtypes_compiled() -> u64 {
+    unsafe { uform_encoder_dtypes_compiled() }
 }
 
 /// Comma-separated hardware capabilities this machine offers at runtime.
