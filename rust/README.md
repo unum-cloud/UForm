@@ -12,6 +12,8 @@ Every verb is a batch, and every output whose length the call decides lands in a
 
 ## Installation
 
+Add the crate to your manifest; it carries the library's sources rather than a prebuilt binary:
+
 ```sh
 cargo add uform
 ```
@@ -19,13 +21,17 @@ cargo add uform
 CMake builds the library from the crate's sources into Cargo's output directory and links it as a static archive, along with the system image, video and audio codecs.
 Four features swap what is linked, and `build.rs` refuses the stub beside any GPU feature, and `metal` beside `cuda` or `rocm`:
 
-- `cuda` adds the NVIDIA residency, the trainer and the mesh, and needs a CUDA toolkit at build time.
+- `cuda` adds the NVIDIA residency, and needs a CUDA toolkit at build time.
+  It leaves `UFORM_BUILD_TRAIN` off, so `Trainer` and `Mesh` constructors answer `Status::Unsupported`.
+  `training_compiled()` reports whether the linked library includes training.
 - `rocm` adds the AMD residency, and needs ROCm at build time.
 - `metal` adds the Apple residency on macOS, which opens Metal at first use and links only the Metal and Foundation frameworks NumKong's archive needs; its kernels compile on each device at first use.
 - `stub` links a stand-in that answers the same verbs over the C++ standard library alone, with deterministic rows, seconds to build and no codecs, for testing a caller and never for shipping.
 
 CMake builds the NumKong, StringZilla, ForkUnion and SmashTable trees of the crates Cargo resolved, rather than fetching their pinned revisions again.
 `UFORM_LIBRARY_DIR`, naming the directory of a `libuform_static.a` CMake already built, links that archive instead of running CMake.
+`UFORM_ENCODER_DTYPES` in the environment, like `bf16` alone, narrows the block-product dtypes the library compiles from the default `bf16;e4m3`, and a model load in a left-out one answers `Status::Unsupported`.
+`encoder_dtypes_compiled()` answers the kept ones as a mask, bit `n` standing for the `Scalar` valued `n`.
 A WASI build reads the SDK from `WASI_SDK_PATH` and needs `-C target-feature=+simd128`.
 The suites run against the stub:
 
@@ -142,7 +148,7 @@ threads.drain(Mood::Spinning)?;                                         // waits
 
 The second argument is a `CPUClass` or `GPUClass` ceiling: calls dispatch as the best class under it the hardware runs, and `None` sets no ceiling.
 `gpu_devices(&mut devices)` fills a slice of `GPUDevice` and answers how many GPUs the process can drive, and a device's position there is the ordinal `for_vram` and `load_vram` name it by.
-`for_vram` is `unsafe`, since it takes raw stream handles; it answers `Status::Unsupported` for any, as the executor drives only streams it creates.
+`for_vram` is `unsafe`, since it takes raw stream handles: `streams` is empty or holds one per device in `devices` order, and a CUDA or HIP stream becomes the executor's, which synchronizes and destroys it, while a Metal queue is retained and stays the caller's to release too.
 An executor runs one call at a time, so two threads that genuinely overlap take one apiece; an executor is `Send` but not `Sync`, while models stay freely shared.
 Dropping an executor drains it, and an arena refers to the executor that made it, so every arena drops first.
 

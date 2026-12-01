@@ -1,6 +1,17 @@
 # Contributing to UForm
 
-UForm 4 is a training and inference engine behind one C ABI, with bindings for Python, Rust, JavaScript and Swift, and Python data tooling around it.
+UForm 4 is a training and inference engine behind one C ABI, with bindings for C++, Python, Rust, JavaScript, Swift, Go and Mojo, and Python data tooling around it.
+
+## Bugs First
+
+The most useful contributions, in order:
+
+- __A reproducible bug report:__ the smallest input that fails, the exact version and build, the hardware, and what you expected.
+- __A bug fix__ with the test that catches it.
+- __A feature request__ that describes the problem you face.
+
+Features, refactors and "improvements" come last, and only after we agree on a design in an issue.
+UForm keeps one design language across its kernels, C ABI and bindings, and code written before that conversation rarely fits it.
 
 ## Before You Start
 
@@ -24,6 +35,7 @@ Machine specifics such as a compiler path go into a gitignored `CMakeUserPresets
 ## Building
 
 The prerequisites are listed at the top of `CMakeLists.txt`.
+Every C++ unit compiles as C++23, which needs GCC 15, Clang 22 with libstdc++ 15 or libc++ 22, Xcode 26 or VS 2026; CUDA units need nvcc 13.5 and CMake 4.4.
 Every preset in `CMakePresets.json` builds into `build_<preset>`, with Clang compiling the host code and hosting `nvcc`:
 
 ```sh
@@ -34,7 +46,8 @@ ctest --test-dir build_library
 
 - `library` builds the engine for the host alone, and `stub_library` the stand-in in `src_stub/`.
 - `cuda_rocm_library` adds both GPU residencies and the trainer, `linux_cuda_rocm` both residencies alone, the tree whose `readelf` check guards the vendor boundary, `darwin_metal` the Apple residency on Apple silicon, while `debug`, `check`, `relwithdebinfo` and `release` also build the trainer and its suites, `check` with warnings as errors.
-- `wasm32_emscripten` and `wasm32_wasi` build for WebAssembly, with Node or Wasmtime running the tests.
+- `wasm32_emscripten`, `wasm64_emscripten` and `wasm32_wasi` build for WebAssembly, with Node or Wasmtime running the tests.
+- `linux_arm64`, `linux_riscv64` and `linux_ppc64le` cross-compile the C library for Linux on Arm, RISC-V and POWER, `android_arm64` builds it through the NDK, and `msvc2026_x64` and `msvc2026_arm64` with Visual Studio 2026.
 - `-D UFORM_BUILD_BENCH=ON` adds the benchmarks [`bench/README.md`](bench/README.md) describes.
 
 Configuring CMake also arms the hooks in `.githooks/`; to arm them without a build, run `git config core.hooksPath .githooks`.
@@ -65,14 +78,17 @@ Configuring CMake also arms the hooks in `.githooks/`; to arm them without a bui
 | `scripts/data/`            | acquisition, repack and mining scripts, and their tests      | none                     |
 | `scripts/mixtures/`        | the dataset mixture JSONs a run trains on                    | none                     |
 | `scripts/slurm/`           | the `.sbatch` runners and the cluster notes                  | none                     |
+| `cpp/uform/`               | the header-only C++ SDK over the C ABI                       | `unum::uform`            |
 | `python/`                  | the CPython extension over the C ABI                         | none                     |
 | `rust/`                    | the Rust crate over the C ABI                                | none                     |
 | `javascript/`              | the Node-API addon and the WebAssembly module over the C ABI | none                     |
 | `swift/`                   | the Swift package over the C ABI                             | none                     |
+| `golang/`                  | the cgo package over the C ABI                               | none                     |
+| `mojo/`                    | the Mojo package over the C ABI                              | none                     |
 | `docs/`                    | the Doxygen configuration of the C reference                 | none                     |
 
 Namespaces mirror directories and nothing else: a directory adds a namespace component, and no namespace groups symbols by theme.
-`c/`, `include/` and `src/` are include roots that add no component, so `src/train/` and `include/uform/train/` both open `unum::uform::train`.
+`c/`, `cpp/`, `include/` and `src/` are include roots that add no component, so `src/train/` and `include/uform/train/` both open `unum::uform::train`.
 Templates and model implementations live in `include/uform/<dir>/` and are always spelled `"uform/<dir>/..."`, while `src/` holds their instantiations, the dispatch and the per-class units, with only its flat `lib.hpp`, `encode.hpp` and encoder dispatch headers included as `"lib.hpp"`.
 Dependencies run one way:
 
@@ -223,7 +239,8 @@ Return types are declared before the name, never after an arrow.
 clang-format 22 with the checked-in `.clang-format` judges every changed line, and no file turns a formatter off in-band.
 A file never includes both a library's SDK umbrella `<X/X.hpp>` and its native umbrella `<X.hpp>`, for this library and every sibling, and nothing under `include/` includes a header that resolves under `cpp/`; C headers are the ABI every SDK sits on, so they are free everywhere. `.githooks/pre-commit` refuses both.
 
-Each library keeps its containers in `include/<lib>/*.hpp` behind its `::types` target, which links only the C ABI, carries no define, includes no kernel and calls nothing the library exports.
+Each kernel library, such as NumKong or StringZilla, keeps its containers in `include/<lib>/*.hpp` behind its `::types` target, which links only the C ABI, carries no define, includes no kernel and calls nothing the library exports.
+Each engine keeps its templates in `include/<lib>/`, which its `::header` target names.
 ForkUnion and SmashTable define nothing for header-only builds, so their `::header` is also their container layer.
 Every operation one of a library's kernels backs is a verb under `cpp/`, which links the library, calls only `_best` exports and includes only C and `::types` headers.
 No relative header path sits in two of `c/`, `include/` and `cpp/`.
@@ -357,18 +374,23 @@ A comment that explains the line pins it just as well, and a bare `//` on a memb
 
 ### Vocabulary
 
-| Concept                                                          | Word                                  | Refused                                       |
-| :--------------------------------------------------------------- | :------------------------------------ | :-------------------------------------------- |
-| a kind of work in a plan, ended by a barrier                     | phase                                 | stage, step, pass                             |
-| the same work again, counted                                     | repetition, named for what repeats: round, depth, nesting | phase, pass       |
-| an independent unit of one phase, run by any thread in any order | task                                 | step, chunk                                   |
-| sequential work                                                  | step                                  | task                                          |
-| a per-capability kernel bundle                                   | kit                                   | trait                                         |
-| a compiled alternative per class, dtype or residency             | variant                               | arm, cell                                     |
-| RAM, VRAM or NVMe                                                | residency                             | home, memory side                             |
-| an exported operation and its table entry                        | verb; trampoline                      | …                                             |
-| a fixed-shape collection a verb fills                            | outputs                               | landing, lander                               |
-| a member of a plan, cursor or walk                               | what it holds and when it holds it    | bits, current, state, data, flags, tmp, scratch |
+| Concept                                              | Word             | Refused               |
+| :--------------------------------------------------- | :--------------- | :-------------------- |
+| a kind of work in a plan, ended by a barrier         | phase            | stage, step, pass     |
+| the same work again, counted                         | repetition¹      | phase, pass           |
+| an independent unit of one phase²                    | task             | step, chunk           |
+| sequential work                                      | step             | task                  |
+| a per-capability kernel bundle                       | kit              | trait                 |
+| a compiled alternative per class, dtype or residency | variant          | arm, cell             |
+| RAM, VRAM or NVMe                                    | residency        | home, memory side     |
+| an exported operation and its table entry            | verb; trampoline | …                     |
+| a fixed-shape collection a verb fills                | outputs          | landing, lander       |
+| a member of a plan, cursor or walk                   | what it holds³   | bits, current, state⁴ |
+
+> ¹ Named for what repeats: round, depth or nesting.
+> ² Run by any thread in any order.
+> ³ Named for what it holds and when it holds it.
+> ⁴ And data, flags, tmp and scratch.
 
 ### Hardening
 
@@ -474,6 +496,8 @@ pixi run test
 npm install --ignore-scripts && npm run build-native-stub && npm run build-js && npm test
 cmake --preset swift -D UFORM_BUILD_STUB=ON && cmake --build --preset swift
 UFORM_SWIFT_ARTIFACT=build_swift/UFormC.artifactbundle swift test
+cmake --preset stub_library -D UFORM_WITH_CODECS=OFF && cmake --build --preset stub_library --target uform_static_stub
+CGO_LDFLAGS="-L$PWD/build_stub_library/stub" go test -race ./golang/...
 ```
 
 `test/python` and `scripts/data` run as separate pytest sessions, as each has a `conftest.py` and a `base.py` of its own.
@@ -484,19 +508,26 @@ Swift formatting follows the `.swift-format` file at the root, applied with `swi
 
 The suites and benchmarks read these variables, and a C++ test or bench binary also takes each as a flag, which overrides it:
 
-| Variable                | Flag                | Default            | Meaning                                                                                  |
-| :---------------------- | :------------------ | :----------------- | :--------------------------------------------------------------------------------------- |
-| `UFORM_SEED`            | `--seed`            | `42`               | Seed every draw derives from, an unsigned 64-bit integer or `random`, which a run prints |
-| `UFORM_FILTER`          | `--filter`          | unset              | C++ case labels or benchmark rows to run, as an ECMAScript regex                         |
-| `UFORM_SCALE`           | `--scale`           | `1`                | Multiplier of every baseline iteration count and sweep, like `0.1` or `10`               |
-| `UFORM_TRAP_ON_FAILURE` | `--trap-on-failure` | unset              | C++ only: raises `SIGTRAP` at the first failed check, to stop there under a debugger     |
-| `UFORM_NO_SKIPS`        | `--no-skips`        | unset              | C++ only: a run in which a case skipped exits with 3                                     |
-| `UFORM_DEVICES`         | `--devices`         | one of each vendor | C++ only: comma-separated UForm device ordinals the GPU cases run on                     |
-| `UFORM_TEST_CHECKPOINT` | `--checkpoint`      | unset              | The tiny checkpoint the C and C++ suites and every binding's suite load                  |
-| `UFORM_TEST_STATES`     | `--states`          | unset              | `uform_test_inference` only: the Rust crate's BFloat16 states dump to match              |
-| `UFORM_TEST_EMBEDDINGS` | `--embeddings`      | unset              | `uform_test_inference` only: the Rust crate's BFloat16 embeddings dump to match          |
-| `UFORM_WARMUP`          | `--warmup`          | `1s`               | Benchmarks only: the untimed run per benchmark, like `200ms` or `1s`                     |
-| `UFORM_TIME_LIMIT`      | `--time-limit`      | `10s`              | Benchmarks only: the timed run per benchmark, like `200ms` or `10s`                      |
+| Variable                | Flag                | Default            | Meaning                                   |
+| :---------------------- | :------------------ | :----------------- | :---------------------------------------- |
+| `UFORM_SEED`            | `--seed`            | `42`               | the seed every draw derives from¹         |
+| `UFORM_FILTER`          | `--filter`          | unset              | C++ cases or benchmark rows to run²       |
+| `UFORM_SCALE`           | `--scale`           | `1`                | iteration multiplier, like `0.1` or `10`  |
+| `UFORM_TRAP_ON_FAILURE` | `--trap-on-failure` | unset              | C++: `SIGTRAP` at the first failed check³ |
+| `UFORM_NO_SKIPS`        | `--no-skips`        | unset              | C++: exit 3 when any case skipped⁴        |
+| `UFORM_DEVICES`         | `--devices`         | one of each vendor | C++: device ordinals the GPU cases run on |
+| `UFORM_TEST_CHECKPOINT` | `--checkpoint`      | unset              | the tiny checkpoint the suites load⁵      |
+| `UFORM_TEST_STATES`     | `--states`          | unset              | the Rust crate's BFloat16 states dump⁶    |
+| `UFORM_TEST_EMBEDDINGS` | `--embeddings`      | unset              | the Rust crate's embeddings dump⁶         |
+| `UFORM_WARMUP`          | `--warmup`          | `1s`               | benchmarks: untimed run, like `200ms`     |
+| `UFORM_TIME_LIMIT`      | `--time-limit`      | `10s`              | benchmarks: timed run, like `200ms`       |
+
+> ¹ An unsigned 64-bit integer or `random`, which a run prints.
+> ² As an ECMAScript regex.
+> ³ To stop there under a debugger.
+> ⁴ For runners that must cover everything.
+> ⁵ Read by the C and C++ suites and every binding's suite.
+> ⁶ Read by `uform_test_inference` alone, to match the Rust crate.
 
 The C suites read `UFORM_SEED` and run every case, as C has no portable regex.
 The Python suites read `UFORM_SEED` and `UFORM_SCALE` and select through `pytest -k`, and the Rust suite reads `UFORM_SEED`.
@@ -584,6 +615,9 @@ Every CMake option takes the `UFORM_` prefix, and every `UFORM_BUILD_*` switch i
 - `UFORM_INSTALL_HEADER`: off by default, `include/uform/` and `uform::header`, the header-only engine compiled with `UFORM_HEADER_ONLY=1`, which the C++ SDK refuses.
 - `UFORM_WITH_INFINIBAND`: `AUTO` probes for InfiniBand and enables it when present, `ON` requires it and `OFF` leaves it out.
 - `UFORM_WITH_CODECS`: the host image, video and audio codecs the verbs over files decode with, on by default and off on WebAssembly, Android and Windows presets; CUDA needs it.
+- `UFORM_ENCODER_DTYPES`: the block-product dtypes the encoder compiles, a list of `bf16` and `e4m3`, both by default and in every package, seeded from the environment at the first configure.
+  Each adds kernels to every CPU and GPU class built, a model load in a left-out one answers `uform_status_unsupported_k`, and `uform_encoder_dtypes_compiled` reports the kept ones as a mask.
+  Entries and heads stay BFloat16 in every build, and the hidden `features_empty`, `features_minimal`, `features_default` and `features_full` presets name the usual selections.
 - `UFORM_MARCH`: the `-march` floor of UForm's units and its libraries', an ISA level, `native` or a CPU name like `graniterapids`, and on WebAssembly the module's `serial`, `v128` or `v128relaxed`; empty by default, seeded from the environment.
 - `UFORM_MULTIVERSIONED`: on by default, every CPU class that exists, `serial` included, picked at run time; off, one `monoversioned` CPU class over every capability the libraries enabled, which is what the floor implies and what a preset vouches for with `-D <LIBRARY>_TARGET_<CAPABILITY>=1`, and only the newest GPU class of each vendor, so a ceiling below it is refused; configure stops when no class runs the one GPU code.
 - The `xeon4_hopper`, `xeon6_blackwell`, `grace_hopper` and `vera_rubin` presets build the C library for one machine, naming its CPU and its one GPU code.
@@ -607,7 +641,7 @@ Their tests run as [Test Suites](#test-suites) describes, in a pytest session of
 ## Bindings
 
 Every binding is a thin layer over the C interface, and these rules hold in each of them.
-Typed bindings are those whose compiler checks callback signatures, and dynamic bindings are the rest; in UForm the typed ones are Rust, Swift and Mojo, and the dynamic ones are Python and JavaScript.
+Typed bindings are those whose compiler checks callback signatures, and dynamic bindings are the rest; in UForm the typed ones are C++, Rust, Swift, Go and Mojo, and the dynamic ones are Python and JavaScript.
 
 The C library decides what is valid.
 A binding forwards its status, turns each status into its language's error in one place, re-checks nothing the library refuses, and keeps no copy of state the library already holds.
@@ -768,5 +802,7 @@ Each binding reaches the C ABI through a CMake build and compiles nothing of `sr
 - `rust/`: `build.rs` configures CMake with the switches its enabled features name, and links what that build produced.
 - `javascript/`: cmake-js builds the Node-API addon under `UFORM_BUILD_NODE`, and `npm run build-wasm` the WebAssembly module.
 - `swift/`: SwiftPM compiles no C, and links the `uform_static` archive the `swift` preset packs as an XCFramework or an artifact bundle.
+- `golang/`: cgo compiles only its shim, and links the `uform_static` archive a CMake build produced, which `CGO_LDFLAGS` names.
+- `mojo/`: pixi builds the engine through the tree's CMake, and the package opens its shared library with `dlopen`.
 
-The Design sections of [`python/README.md`](python/README.md), [`rust/README.md`](rust/README.md), [`javascript/README.md`](javascript/README.md) and [`swift/README.md`](swift/README.md) spell these rules out in each language.
+The Design sections of [`cpp/README.md`](cpp/README.md), [`python/README.md`](python/README.md), [`rust/README.md`](rust/README.md), [`javascript/README.md`](javascript/README.md), [`swift/README.md`](swift/README.md), [`golang/README.md`](golang/README.md) and [`mojo/README.md`](mojo/README.md) spell these rules out in each language.

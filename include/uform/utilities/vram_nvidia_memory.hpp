@@ -9,11 +9,11 @@
  *  Driver API (the multi-device symmetric memory of a multimem_domain lives with the multimem
  *  collectives, beside its one consumer):
  *
- *    - @ref util::gpu_arena_t — a virtual-memory (VMM) bump arena for fixed-shape workloads.
- *    - @ref util::gpu_alloc — a stream-ordered allocator for shape-varying workloads.
- *    - @ref util::gpu_arena_alloc — the same @c std::alloc_traits facade over a caller-owned arena.
+ *    - @c util::gpu_arena_t — a virtual-memory (VMM) bump arena for fixed-shape workloads.
+ *    - @c util::gpu_alloc — a stream-ordered allocator for shape-varying workloads.
+ *    - @c util::gpu_arena_alloc — the same @c std::alloc_traits facade over a caller-owned arena.
  *
- *  The bump arena, @ref util::gpu_arena_t , serves @b homogeneous workloads, where every call
+ *  The bump arena, @c util::gpu_arena_t , serves @b homogeneous workloads, where every call
  *  allocates the same sequence of sizes — model training and inference steps. It owns the weights,
  *  activations, and step scratch: reserves a large VA range once, maps physical chunks in on
  *  demand, and hands out aligned allocations as pure pointer arithmetic — no deallocation, only
@@ -21,19 +21,19 @@
  *  legal inside capture. Growth through @c cuMemMap happens on the host at init, never on the step
  *  path, as it returns only once the pages are mapped.
  *
- *  The stream-ordered allocator, @ref util::gpu_alloc , over @c cuMemAllocAsync and
+ *  The stream-ordered allocator, @c util::gpu_alloc , over @c cuMemAllocAsync and
  *  @c cuMemFreeAsync , serves exactly the opposite: @b heterogeneous workloads, where every call
  *  differs — the data loaders' variable-length blobs and decode scratch, living outside captured
  *  graphs. It satisfies @c std::alloc_traits , so it plugs into NumKong's owning
  *  @c nk::tensor<value_type,gpu_alloc<value_type>,rank> directly. The arena's facade,
- *  @ref util::gpu_arena_alloc , lets model code instantiate owning tensors whose storage is arena
+ *  @c util::gpu_arena_alloc , lets model code instantiate owning tensors whose storage is arena
  *  allocations: deallocation is a no-op, and reclamation is the arena's cursor rewind.
  *
  *  There is no in-house memory ledger: the driver already keeps the truth — @c cuMemGetInfo for a
  *  device's totals, the default pool's attributes for the stream-ordered tier's usage and
- *  high-water marks — and @ref util::gpu_memory_report reads it on demand.
- *  Per-owner attribution is each owner's own accessors ( @ref util::gpu_arena_t::used /
- *  @ref util::gpu_arena_t::mapped ).
+ *  high-water marks — and @ref unum::uform::utilities::gpu_memory_report reads it on demand.
+ *  Per-owner attribution is each owner's own accessors ( @c util::gpu_arena_t::used /
+ *  @ref unum::uform::utilities::gpu_arena_t::mapped ).
  *
  *  The arena's physical chunks are created @c gpuDirectRDMACapable wherever the device supports it,
  *  so the same chunks can later be registered as InfiniBand MRs or bound to a multicast object —
@@ -110,7 +110,7 @@ inline constexpr std::size_t arena_alignment_k = 256u;
 inline constexpr std::size_t cache_line_bytes_k = 128u;
 
 /** One device's memory picture, straight from the driver — see
- *  @ref util::gpu_memory_report . */
+ *  @ref unum::uform::utilities::gpu_memory_report . */
 struct gpu_memory_report_t {
 
     /** HBM not yet allocated by anyone in any process, per @c cuMemGetInfo . */
@@ -152,8 +152,8 @@ struct gpu_memory_report_t {
  *
  *  Built for @b homogeneous fixed-shape workloads — model training and inference, where the batch
  *  shape is frozen at step construction and every step allocates the identical sequence of sizes. A
- *  workload whose shapes vary call to call belongs on @ref util::gpu_alloc instead; a bump cursor
- *  has no free list, so shape variance here only accretes.
+ *  workload whose shapes vary call to call belongs on @c util::gpu_alloc instead; a bump cursor has
+ *  no free list, so shape variance here only accretes.
  *
  *  A large VA range is reserved once at @ref make ; physical memory arrives lazily in
  *  granularity-rounded chunks as @ref allocate_bytes outgrows the mapped prefix, so an
@@ -438,7 +438,7 @@ struct gpu_arena_t {
 };
 
 /**
- *  @brief Standard-allocator facade over a caller-owned @ref util::gpu_arena_t , so owning
+ *  @brief Standard-allocator facade over a caller-owned @c util::gpu_arena_t , so owning
  *      containers size arena allocations without the bespoke allocation spelling.
  *
  *  An owning @c nk::tensor over @c gpu_arena_alloc<f32_t>{arena} , made through its
@@ -446,7 +446,7 @@ struct gpu_arena_t {
  *  the same way.
  *
  *  Deallocation is deliberately a no-op: a bump arena reclaims through
- *  @ref util::gpu_arena_t::rewind / @ref util::gpu_arena_t::release , never per buffer — so a
+ *  @ref gpu_arena_t::rewind / @ref gpu_arena_t::release , never per buffer — so a
  *  container backed by this allocator must not outlive its arena, nor a rewind past its
  *  allocation. The handle is trivially copyable, rebinds freely, and never owns the arena.
  */
@@ -480,7 +480,7 @@ struct gpu_arena_alloc {
     }
 
     /** A no-op: bump-arena memory is reclaimed by
-     *  @ref util::gpu_arena_t::rewind , never per buffer. */
+     *  @ref gpu_arena_t::rewind , never per buffer. */
     void deallocate(value_type*, std::size_t) noexcept {}
 
     [[nodiscard]] constexpr bool operator==(gpu_arena_alloc const& other) const noexcept {
@@ -492,14 +492,14 @@ struct gpu_arena_alloc {
 using gpu_arena_alloc_t = gpu_arena_alloc<b8_t>;
 
 /**
- *  @brief The RDMA-registrable sibling of @ref util::gpu_arena_alloc : every allocation lies
+ *  @brief The RDMA-registrable sibling of @c util::gpu_arena_alloc : every allocation lies
  *      within one physical chunk of the arena — the precondition @c nvidia_peermem places on
  *      @c ibv_reg_mr — via @c gpu_arena_t::allocate_registrable_bytes .
  *
  *  For the symmetric heaps the InfiniBand collectives register with their NICs; everything else
  *  stays on the ordinary arena allocator.
  *
- *  Same contract as @ref util::gpu_arena_alloc otherwise: caller-owned arena,
+ *  Same contract as @ref unum::uform::utilities::gpu_arena_alloc otherwise: caller-owned arena,
  *  no-op deallocate, free rebind.
  */
 template <typename value_type_ = std::byte>
@@ -532,7 +532,7 @@ struct gpu_registrable_alloc {
     }
 
     /** A no-op: bump-arena memory is reclaimed by
-     *  @ref util::gpu_arena_t::rewind , never per buffer. */
+     *  @ref gpu_arena_t::rewind , never per buffer. */
     void deallocate(value_type*, std::size_t) noexcept {}
 
     [[nodiscard]] constexpr bool operator==(gpu_registrable_alloc const& other) const noexcept {
@@ -617,7 +617,7 @@ using pinned_alloc_t = pinned_alloc<b8_t>;
 
 /**
  *  @brief Stream-ordered device allocator for @b heterogeneous shape-varying workloads — the exact
- *      opposite of @ref util::gpu_arena_t : every call may bring a different size, so buffers are
+ *      opposite of @c util::gpu_arena_t : every call may bring a different size, so buffers are
  *      individually allocated and freed.
  *
  *  The data loaders' tier — variable-length blobs and decode scratch that live @b outside captured
@@ -656,7 +656,7 @@ struct gpu_alloc {
 
     /** Stream-ordered allocation from the device's default memory pool; @c nullptr on failure, so
      *  allocation never throws. The pool's own attributes report the usage and high-water marks
-     *  (see @ref util::gpu_memory_report ). */
+     *  (see @ref unum::uform::utilities::gpu_memory_report ). */
     [[nodiscard]] value_type* allocate(std::size_t count) noexcept {
         CUdeviceptr pointer = 0;
         if (cuMemAllocAsync(&pointer, count * sizeof(value_type), stream) != CUDA_SUCCESS) return nullptr;
@@ -676,7 +676,7 @@ struct gpu_alloc {
 using gpu_alloc_t = gpu_alloc<b8_t>;
 
 /** The rank-tagged owning-tensor vocabulary — @c *_tensor_arena_t owns device memory off a
- *  @ref util::gpu_arena_t , @c *_tensor_pinned_t owns page-locked host memory;
+ *  @ref unum::uform::utilities::gpu_arena_t , @c *_tensor_pinned_t owns page-locked host memory;
  *  the non-owning @c *_view_t / @c *_span_t counterparts live in @c types.hpp , the BFloat16 /
  *  E4M3 ones above. */
 using b8r1_tensor_arena_t = nk::tensor<b8_t, gpu_arena_alloc<b8_t>, 1>;

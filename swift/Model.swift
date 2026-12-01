@@ -114,9 +114,10 @@ public final class Model: @unchecked Sendable {
         return try adopted(model, landing)
     }
 
-    /// Copies a checkpoint file onto the named GPUs, replicated on each, an empty list deriving one
-    /// free device, and packs it there. A `gpuClassCeiling` dispatches every device as the best
-    /// class all of them load at or under it; nil sets no ceiling. Calls `uform_model_load_vram`.
+    /// Copies a checkpoint file onto the named GPUs, replicated on each, an empty list taking
+    /// every device of the executor, and packs it there. A `gpuClassCeiling` dispatches every
+    /// device as the best class all of them load at or under it; nil sets no ceiling. Calls
+    /// `uform_model_load_vram`.
     public static func loadVram(
         path: String,
         executor: Executor? = nil,

@@ -6,9 +6,11 @@ Models are tokenizer-free, so the package has no dependencies beyond the C libra
 
 ## Installation
 
+Add the package to the `dependencies` of your `Package.swift`:
+
 ```swift
 dependencies: [
-    .package(url: "https://github.com/unum-cloud/UForm", .upToNextMajor(from: "4.0.0"))
+    .package(url: "https://github.com/unum-cloud/UForm", .upToNextMajor(from: "4.0.0-rc.1"))
 ]
 ```
 

@@ -12,6 +12,8 @@ Every verb is a batch, and every output whose length the call decides lands in a
 
 ## Installation
 
+The SDK's headers call into the compiled library, so build and install it first from a checkout:
+
 ```sh
 cmake -B build_release -D CMAKE_BUILD_TYPE=Release -D UFORM_BUILD_LIBRARIES=ON && cmake --build build_release && cmake --install build_release
 ```
@@ -24,6 +26,8 @@ target_link_libraries(your_target PRIVATE uform::cpp)
 ```
 
 Inside a superbuild, `add_subdirectory` of the repository gives the same `uform::cpp`.
+`-D UFORM_ENCODER_DTYPES=bf16` narrows the block-product dtypes the library compiles from the default `bf16;e4m3`, and a model load in a left-out one answers `status_code_t::unsupported_k`.
+`uform_encoder_dtypes_compiled()` from `c/uform/types.h` answers the kept ones as a mask, bit `n` standing for the `uform_scalar_t` valued `n`.
 `uform::cpp` reaches only `c/uform/*.h` and the standard library, so the compiler refuses any SDK include of the engine.
 `-D UFORM_BUILD_STUB=ON -D UFORM_BUILD_TEST=ON` builds a stand-in that answers every verb over the standard library alone, and the suite against it:
 

@@ -44,6 +44,8 @@ mix      every step, bags shuffle across all GPUs over multimem and InfiniBand
 train    relations → encoder → loss
 ```
 
+Within a fill each GPU holds batches of one dataset, and only the mix spreads every dataset across every GPU:
+
 ```
 loaded   GPU 0 ▣▣▣▣   GPU 1 ▤▤▤▤   GPU 2 ▥▥▥▥   GPU 3 ▦▦▦▦     one dataset per GPU
 mixed    GPU 0 ▣▤▥▦   GPU 1 ▦▣▤▥   GPU 2 ▥▦▣▤   GPU 3 ▤▥▦▣     every dataset on every GPU

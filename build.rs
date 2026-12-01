@@ -59,7 +59,7 @@ const ENGINE: Implementation = Implementation {
     sources: &["src", "cmake"],
 };
 
-/// The engine with the NVIDIA residency, the trainer and the mesh.
+/// The NVIDIA inference engine, built without `UFORM_BUILD_TRAIN`.
 const ENGINE_CUDA: Implementation = Implementation { feature: "cuda", options: &["UFORM_CUDA_ARCH"], ..ENGINE };
 
 /// The engine with the AMD residency.

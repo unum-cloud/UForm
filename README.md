@@ -21,15 +21,17 @@ for Multi-Modal Perception
 Text • Images • Videos • Audio • Code • Graphs
 <br/>
 <a href="https://github.com/unum-cloud/UForm/blob/main/c/README.md">C</a> •
+<a href="https://github.com/unum-cloud/UForm/blob/main/cpp/README.md">C++</a> •
 <a href="https://github.com/unum-cloud/UForm/blob/main/python/README.md">Python</a> •
 <a href="https://github.com/unum-cloud/UForm/blob/main/rust/README.md">Rust</a> •
 <a href="https://github.com/unum-cloud/UForm/blob/main/javascript/README.md">JavaScript</a> •
 <a href="https://github.com/unum-cloud/UForm/blob/main/swift/README.md">Swift</a> •
+<a href="https://github.com/unum-cloud/UForm/blob/main/golang/README.md">Go</a> •
 <a href="https://github.com/unum-cloud/UForm/blob/main/mojo/README.md">Mojo</a>
 <br/>
 Linux • macOS • Windows
 <br/>
-x86 • Arm • POWER • WebAssembly • CUDA • ROCm
+x86 • Arm • RISC-V • POWER • WebAssembly • CUDA • ROCm • Metal
 </p>
 
 ---
@@ -84,7 +86,7 @@ cosines = texts @ image / (np.linalg.norm(texts, axis=1) * np.linalg.norm(image)
 print(f"{captions[cosines.argmax()]!r} describes the photo best")
 ```
 
-The same story opens every binding's page: [C](https://github.com/unum-cloud/UForm/blob/main/c/README.md#quickstart), [Python](https://github.com/unum-cloud/UForm/blob/main/python/README.md#quickstart), [Rust](https://github.com/unum-cloud/UForm/blob/main/rust/README.md#quickstart), [JavaScript](https://github.com/unum-cloud/UForm/blob/main/javascript/README.md#quickstart), [Swift](https://github.com/unum-cloud/UForm/blob/main/swift/README.md#quickstart) and [Mojo](https://github.com/unum-cloud/UForm/blob/main/mojo/README.md#quickstart).
+The same story opens every binding's page: [C](https://github.com/unum-cloud/UForm/blob/main/c/README.md#quickstart), [C++](https://github.com/unum-cloud/UForm/blob/main/cpp/README.md#quickstart), [Python](https://github.com/unum-cloud/UForm/blob/main/python/README.md#quickstart), [Rust](https://github.com/unum-cloud/UForm/blob/main/rust/README.md#quickstart), [JavaScript](https://github.com/unum-cloud/UForm/blob/main/javascript/README.md#quickstart), [Swift](https://github.com/unum-cloud/UForm/blob/main/swift/README.md#quickstart), [Go](https://github.com/unum-cloud/UForm/blob/main/golang/README.md#quickstart) and [Mojo](https://github.com/unum-cloud/UForm/blob/main/mojo/README.md#quickstart).
 
 ## Architecture
 
@@ -295,7 +297,8 @@ Activation memory is one block's intermediates plus one residual stream per bloc
 
 __Inference is BF16 or E4M3 (FP8), fixed per model at load time.__
 The compute mode is the one `quantization` scalar a load names — `bf16` as the checkpoint stores it, or `e4m3` quantized at load — not a per-layer toggle; an E4M3 model runs its transformer blocks in Float8, while the entries, the attention pool and the projection head stay BFloat16.
-Each load packs its weights for one CPU or GPU class, the hardware's own or one the caller pins, so a single binary includes tuned variants from Haswell to Diamond Rapids on x86, from Graviton2 to Vera on Arm, and from Ampere to Blackwell and CDNA3 to CDNA5 on GPUs.
+`UFORM_ENCODER_DTYPES` lists the block-product dtypes a build compiles, `bf16` and `e4m3` by default and in every package, and a load in a left-out one answers `uform_status_unsupported_k`.
+Each load packs its weights for one CPU or GPU class, the hardware's own or one the caller pins, so a single binary includes tuned variants from Haswell to Diamond Rapids on x86, from Graviton2 to Vera on Arm, POWER10 on Power, C930 on RISC-V, and from Ampere to Blackwell and CDNA3 to CDNA5 on GPUs.
 [NumKong](https://github.com/ashvardanian/NumKong) runs every matrix product and every attention, forward and backward — BF16 and E4M3 alike, against weights packed once per step — and [CUB](https://github.com/NVIDIA/cccl) supplies the device-wide scans and reductions inside the custom kernels.
 
 ### Adafactor Optimizer
@@ -428,16 +431,40 @@ NVSHMEM replays correctly but bootstraps one PE per process (`nvshmem_n_pes()` r
 
 ## Compatibility
 
-| Feature                   |  C  | Python | Rust | JavaScript | Swift | Mojo |
-| :------------------------ | :-: | :----: | :--: | :--------: | :---: | :--: |
-| Text, image, video, audio |  ✓  |   ✓    |  ✓   |     ✓      |   ✓   |  ✓   |
-| States and token vectors  |  ✓  |   ✓    |  ✓   |     ✓      |   ✓   |  ✓   |
-| Calibrated choices        |  ✓  |   ✓    |  ✓   |     ✓      |   ✓   |  ✓   |
-| RAM and VRAM models       |  ✓  |   ✓    |  ✓   |     ✓      |   ✓   |  ✓   |
-| Training and meshes       |  ✓  |   ✓    |  ✓   |     ✓      |   ✓   |  ✓   |
-| Deferred calls            |  ✓  |   ✓    |  ✓   |     ✓      |   ✓   |  ✓   |
+The C ABI compiles as C11, and the engine and the C++ SDK need a C++23 compiler: GCC 15, Clang 22 with libstdc++ 15 or libc++ 22, Xcode 26 or VS 2026; CUDA code needs nvcc 13.5.
+Building from source needs CMake 4.3, or 4.4 with CUDA, which `pip install cmake` provides where the system package is older.
 
+| Feature                   |  C  | C++ | Python | Rust | JavaScript | Swift | Go  | Mojo |
+| :------------------------ | :-: | :-: | :----: | :--: | :--------: | :---: | :-: | :--: |
+| Text, image, video, audio |  ✓  |  ✓  |   ✓    |  ✓   |     ✓      |   ✓   |  ✓  |  ✓   |
+| States and token vectors  |  ✓  |  ✓  |   ✓    |  ✓   |     ✓      |   ✓   |  ✓  |  ✓   |
+| Calibrated choices        |  ✓  |  ✓  |   ✓    |  ✓   |     ✓      |   ✓   |  ✓  |  ✓   |
+| RAM and VRAM models       |  ✓  |  ✓  |   ✓    |  ✓   |     ✓      |   ✓   |  ✓  |  ✓   |
+| Trainer and mesh verbs    |  ✓  |  ✓  |   ✓    |  ✓   |     ✓      |   ✓   |  ✓  |  ✓   |
+| Deferred calls            |  ✓  |  ✓  |   ✓    |  ✓   |     ✓      |   ✓   |  ✓  |  ✓   |
+
+Every binding binds the trainer and the mesh, but training runs on NVIDIA GPUs alone, in a library built with `UFORM_BUILD_TRAIN`, which takes `UFORM_CUDA_ARCH` and the codecs.
+The Python wheels and the JavaScript, Swift and Mojo packages build no CUDA, and the Rust crate's `cuda` feature builds no trainer, so their training constructors answer `unsupported`.
+`uform_training_compiled()` reports whether the linked library includes training.
 The browser build of the JavaScript package encodes text and decoded pixels and samples on the calling thread, and answers `unsupported` for encoded media, VRAM, the mesh and the trainer.
+
+## Build Variants
+
+UForm grows with the parts you pull in, and every part left out answers `uform_status_unsupported_k` rather than failing to link.
+
+- __The host library.__
+  `uform_static` and `uform_shared` hold the C ABI, the RAM encoder and the sibling libraries.
+  Each block-product dtype in `UFORM_ENCODER_DTYPES`, `bf16` and `e4m3` by default, adds encoder kernels for every CPU and GPU class built.
+- __Header targets.__
+  `uform::header` installs the templates of `include/uform/`, and `uform::cpp` the C++ SDK over the C ABI.
+- __Codecs.__
+  `UFORM_WITH_CODECS`, on by default, links the system's libjpeg-turbo, libpng, libwebp and FFmpeg for the verbs over encoded files.
+  Off, as the WebAssembly, Android and Windows presets set it, the library needs no system package and takes decoded pixels and samples alone.
+- __GPU inference.__
+  `UFORM_CUDA_ARCH`, `UFORM_ROCM_ARCH` and `UFORM_METAL_ARCH` embed device kernels and load the vendor runtime only when a device is used, growing the binary and the compile time but adding no runtime dependency.
+- __Training.__
+  `UFORM_BUILD_TRAIN` adds the trainer, the mesh and the loaders, by far the heaviest part.
+  It needs `UFORM_CUDA_ARCH` and the codecs, links the CUDA driver, NVML, cuDF, nvJPEG, NPP and NVDEC, and adds InfiniBand where `UFORM_WITH_INFINIBAND` finds it.
 
 ### Multiversioned and Monoversioned Builds
 
@@ -457,7 +484,21 @@ UForm compiles in one of two shapes, picked by `UFORM_MULTIVERSIONED`.
 A monoversioned build compiles the single `monoversioned` CPU class in place of the ladder of named ones.
 It needs no monoversioned GPU class, as a preset's one GPU architecture already matches a named class, and CMake builds only the class units carrying code for it.
 
+## Experimental Parts
+
+Experimental parts work today.
+What we reserve is the right to change them before the final release: their ABI, what the default binaries include, the compilation matrix, and the set of metrics and backends.
+
+- __Training.__
+  The trainer, the mesh and the loaders run on NVIDIA GPUs alone, in builds with `UFORM_BUILD_TRAIN`, and refuse their verbs everywhere else.
+- __Multicast collectives.__
+  The Multicast World needs NVLink multicast on Hopper or Blackwell, and is validated against single-rank references at world sizes 2 and 4.
+- __The browser build.__
+  The WebAssembly module of the JavaScript package encodes on the calling thread, and the verbs it refuses, today encoded media, VRAM, the mesh and the trainer, may change.
+
 ## Repository Layout
+
+The C ABI, the templates behind it, the compiled units and each binding keep a top-level folder of their own:
 
 ```bash
 uform/
@@ -481,10 +522,12 @@ uform/
 │   ├── data/         dataset acquisition, repacking and mining
 │   ├── mixtures/     the dataset mixtures a run trains on
 │   └── slurm/        cluster runners for training, tests and acquisition
+├── cpp/              the header-only C++ SDK over the C ABI
 ├── python/           the CPython extension over the C ABI
 ├── rust/             the Rust crate over the C ABI
 ├── javascript/       the Node-API addon and the WebAssembly module over the C ABI
 ├── swift/            the Swift package over the C ABI
+├── golang/           the cgo package over the C ABI
 ├── mojo/             the Mojo package over the C ABI
 └── docs/             the documentation site
 ```

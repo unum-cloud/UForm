@@ -228,7 +228,7 @@ static char const doc_Model_load_vram[] =                                       
     "Args:\n"                                                                                       //
     "  path (str | bytes | os.PathLike): The checkpoint, read in full and closed.\n"                //
     "  devices (Sequence[int], optional): Positions in `gpu_devices()` to place the weights\n"      //
-    "    on; None derives one free device.\n"                                                       //
+    "    on; None takes every device of the executor.\n"                                            //
     "  gpu_class_ceiling (GPUClass, optional): The newest class every device dispatches as; None\n" //
     "    sets no ceiling.\n"                                                                        //
     "  executor (Executor, optional): The executor the upload runs on, one stream per\n"            //

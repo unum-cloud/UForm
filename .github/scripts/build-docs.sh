@@ -5,10 +5,11 @@
 set -euo pipefail
 version=$(cat VERSION)
 name=uform_docs_$version out=build/uform_docs_$version
-rm -rf "$out" && mkdir -p "$out"/{doxygen,headers,python,rust,swift,javascript,mojo} build/docs-scratch/library
+rm -rf "$out" && mkdir -p "$out"/{doxygen,headers,python,rust,swift,javascript,go,mojo} build/docs-scratch/library
 
 rm -rf build/xml && (cd docs && doxygen conf.dox) && cp -r build/xml/. "$out/doxygen"
-git ls-files ':(glob)c/uform/*.h' | xargs cp --parents -t "$out/headers"
+git ls-files ':(glob)c/uform/*.h' ':(glob)cpp/uform/*.hpp' \
+    ':(glob)include/uform/**/*.hpp' ':(glob)include/uform/**/*.cuh' | xargs cp --parents -t "$out/headers"
 griffe dump uform --search python --no-inspection --docstyle google --full --output "$out/python/uform.json"
 cp python/uform/lib.pyi "$out/python/"
 # Stable 1.100 emits rustdoc's JSON only behind `-Z unstable-options`, so this one step bootstraps it.
@@ -21,6 +22,7 @@ swiftc -emit-module -emit-module-path build/docs-scratch/UForm.swiftmodule -modu
     -package-name UForm -parse-as-library -I build/docs-scratch -I c \
     -emit-symbol-graph -emit-symbol-graph-dir "$out/swift" swift/{Types,Model,Encode,Train}.swift
 cp javascript/*.ts "$out/javascript/"
+cp golang/*.go go.mod "$out/go/" && rm -f "$out"/go/*_test.go
 # `mojo doc` needs only the compiler, not the environment `pixi.toml` builds the library into.
 pixi exec -c conda-forge -c https://conda.modular.com/max --spec 'mojo>=1.2.0,<1.3' \
     mojo doc -o "$out/mojo/uform.json" mojo/uform

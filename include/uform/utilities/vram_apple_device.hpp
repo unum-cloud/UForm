@@ -7,8 +7,8 @@
  *
  *  Metal's API is Objective-C, reached here through @c objc_msgSend cast to each call's exact
  *  prototype, so a plain C++ unit drives it with no SDK header. Nothing links Metal, Foundation,
- *  I/O Kit or the Objective-C runtime: @ref util::metal_api_t::load opens them and resolves the
- *  few C entry points UForm calls into one table, which stays empty where any is absent, so Apple
+ *  I/O Kit or the Objective-C runtime: @c util::metal_api_t::load opens them and resolves the few
+ *  C entry points UForm calls into one table, which stays empty where any is absent, so Apple
  *  then lists no devices and the binary still loads. Kernels travel as MSL source and compile on
  *  the device at first use, so no Metal toolchain is needed to build. Memory is unified and every
  *  buffer is shared, so the host reads and writes it in place. A device context records every
@@ -253,7 +253,7 @@ struct metal_context_t {
 
     fu::fair_mutex_t lock;
 
-    /** Every shared buffer UForm allocated on the device, guarded by @ref lock : a free finds the
+    /** Every shared buffer UForm allocated on the device, guarded by @c lock : a free finds the
      *  buffer its address names, a launch turns each host address it binds into the buffer's GPU
      *  address and makes that buffer resident, and a copy tells device memory from host memory. */
     st::basic_growing_pool<metal_buffer_t> buffers;

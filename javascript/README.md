@@ -6,6 +6,8 @@ The WebAssembly build is how the smallest models sit inside a page, computing on
 
 ## Installation
 
+Install from npm, for Node.js and for browsers alike:
+
 ```bash
 npm install @unum-cloud/uform
 ```

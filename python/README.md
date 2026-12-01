@@ -10,11 +10,15 @@ Every verb is a batch over buffer-protocol inputs, and every output whose length
 
 ## Installation
 
+Install from PyPI, which ships wheels for Linux, macOS and Windows on x86 and Arm:
+
 ```sh
 pip install uform
 ```
 
-The wheels include the CPU library.
+The wheels include the CPU library, with both block-product dtypes, `bf16` and `e4m3`.
+A source build narrows them through `UFORM_ENCODER_DTYPES` in the environment or `-C cmake.define.UFORM_ENCODER_DTYPES=bf16`, and loading a model in a left-out one raises `uform.UnsupportedError`.
+`uform.encoder_dtypes_compiled()` answers the kept ones as a mask, bit `n` standing for the `uform.Scalar` valued `n`.
 A build from source compiles the C library and the extension through `scikit-build-core`, and the suites run against the stub library alone:
 
 ```sh

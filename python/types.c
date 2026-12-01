@@ -1136,7 +1136,7 @@ static char const doc_Executor_for_vram[] =                                     
     "\n"                                                                                           //
     "Args:\n"                                                                                      //
     "  devices (Sequence[int], optional): Positions in `gpu_devices()` to drive; None\n"           //
-    "    derives one free device.\n"                                                               //
+    "    takes every listed device of the first vendor with a known class.\n"                      //
     "  scratch_limit (int, optional): The ceiling on scratch bytes per device; 0 lets\n"           //
     "    scratch grow as batches ask, and a batch larger than the ceiling runs in passes.\n"       //
     "  gpu_class_ceiling (GPUClass, optional): The newest class every device dispatches as, the\n" //

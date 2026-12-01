@@ -13,7 +13,7 @@
  *
  *  Every process builds its collectives and issues its barriers in one order, since rendezvous
  *  IDs and multimem flags count them. The trainer declares its members in that order, so
- *  @ref unum::uform::train::trainer_t::make reads top to bottom and teardown runs in reverse.
+ *  @c make reads top to bottom and teardown runs in reverse.
  */
 #pragma once
 

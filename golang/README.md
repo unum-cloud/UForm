@@ -2,6 +2,7 @@
 
 The Go package binds the stable C ABI in `c/uform/` through cgo and links the precompiled static library, so no tower is compiled in your build.
 It needs Go 1.24 or newer with cgo enabled and a C toolchain, and answers every call as `(T, error)`.
+Building `libuform_static` from a checkout needs a C++23 compiler: GCC 15, Clang 22 with libstdc++ 15 or libc++ 22, Xcode 26 or VS 2026; CUDA code needs nvcc 13.5.
 Every verb is a batch, and every output whose length the call decides lands in an arena you reuse.
 
 - `Model` encodes text, images, video and audio into pooled embeddings, per-token states and token vectors, and scores calibrated choices over text.
@@ -9,6 +10,8 @@ Every verb is a batch, and every output whose length the call decides lands in a
 - `Executor` owns the threads or streams every call runs on, apart from any model.
 
 ## Installation
+
+The Go package is a cgo layer over the C library, fetched as a module:
 
 ```sh
 go get github.com/unum-cloud/uform/golang@main
@@ -22,6 +25,8 @@ export CGO_LDFLAGS="-L$PWD/build_library/src -lturbojpeg -lpng -lwebp -lavformat
 ```
 
 The archive carries UForm and its bundled libraries, while the system image, video and audio codecs its host decoders call stay shared libraries, which cgo links by name as Rust's `build.rs` does; the stand-in needs none of them.
+`-D UFORM_ENCODER_DTYPES=bf16` narrows the block-product dtypes the archive compiles from the default `bf16;e4m3`, and a model load in a left-out one fails with `StatusUnsupported`.
+`EncoderDTypesCompiled()` answers the kept ones as a mask, bit `n` standing for the `Scalar` valued `n`.
 
 The module carries no version suffix, so pin a branch or a commit, `@main` or `@<commit>`, which `go.sum` locks as a pseudo-version.
 The suites run against the stand-in library, which answers every verb over the C++ standard library alone:

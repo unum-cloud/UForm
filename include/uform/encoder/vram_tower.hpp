@@ -28,7 +28,7 @@ struct vram_placer {
 
     [[no_unique_address]] nk::allocator<b8_t> allocator {};
 
-    /** The raw handle of @ref stream_record , which the packs queue on. */
+    /** The raw handle of @c stream_record , which the packs queue on. */
     nk_stream_t stream = nullptr;
     stream_t* stream_record = nullptr;
 

@@ -44,7 +44,7 @@ stringzilla = { version = "6.0.0-rc.1", git = "https://github.com/ashvardanian/S
 # The host engine is deliberately not a feature: Cargo unions features across the dependency graph
 # and never subtracts, so a named default could only be turned off by every consumer at once.
 [features]
-# The engine with the NVIDIA residency, the trainer and the mesh; needs a CUDA toolkit at build time.
+# The NVIDIA inference engine, which needs a CUDA toolkit at build time.
 cuda = []
 # The engine with the AMD residency; needs ROCm at build time.
 rocm = []

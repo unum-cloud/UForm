@@ -64,12 +64,15 @@ inline constexpr fu_memory_domain_id_t no_memory_domain_k = -1;
 inline constexpr char const pool_name_k[] = "uform";
 
 /**
- *  @brief Spawns @p threads threads of a @p threads_type_ pool across the compute domains of
- *      @p topology , or only those local to @p memory_domain unless it is @ref no_memory_domain_k .
- *  @param[in] exclusivity Whether the caller is one of the @p threads or only coordinates them.
+ *  @brief Spawns a pool across the topology's compute domains or those local to one memory domain.
+ *  @param[in] topology The topology whose compute domains supply threads.
+ *  @param[in] threads Number of threads the pool runs.
+ *  @param[in] exclusivity Whether the caller is one of the threads or only coordinates them.
+ *  @param[in] allowed The ForkUnion facilities the pool may use.
+ *  @param[in] memory_domain Placement domain, or @c no_memory_domain_k for all domains.
  *
- *  Uses only the ForkUnion facilities @p allowed names; a build without OS threads, such as
- *  WebAssembly's, runs one thread on the caller and refuses more as unsupported.
+ *  A build without OS threads, such as WebAssembly's, runs one thread on the caller and refuses
+ *  more as unsupported.
  */
 template <typename threads_type_, typename topology_type_>
 [[nodiscard]] expected<threads_type_> spawn_pool(topology_type_ const& topology, std::size_t threads,

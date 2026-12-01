@@ -1,8 +1,8 @@
 PROJECT_NAME           = UForm
 OUTPUT_DIRECTORY       = ../build/
-INPUT                  = ../c/uform
+INPUT                  = ../c/uform ../cpp/uform ../include/uform
 RECURSIVE              = YES
-FILE_PATTERNS          = *.h
+FILE_PATTERNS          = *.h *.hpp *.cuh
 EXTENSION_MAPPING      = cuh=C++
 EXCLUDE_SYMBOLS        = *_
 ENABLE_PREPROCESSING   = YES
