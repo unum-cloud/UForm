@@ -81,7 +81,7 @@ if (UFORM_BUILD_TRAIN)
     FetchContent_Declare(
         ffnvcodec
         GIT_REPOSITORY https://github.com/FFmpeg/nv-codec-headers.git
-        GIT_TAG n13.0.19.0
+        GIT_TAG e844e5b26f46bb77479f063029595293aa8f812d # n13.0.19.0
         SOURCE_SUBDIR include
     )
     FetchContent_MakeAvailable(ffnvcodec)
