@@ -43,6 +43,7 @@
 #include "uform/utilities/safetensors_format.hpp"
 #include "uform/encoder/multimodal_batch.hpp"
 #include "uform/encoder/geometry.hpp"
+#include "uform/encoder/tower.hpp" // `tower_status_of`
 
 #include "uform/uform.h" // `uform_model_load_ram`, `uform_text_encode` - the class cells' path
 
@@ -434,6 +435,20 @@ static case_result_t test_expected_value_and_status() {
     return {};
 }
 
+/** A device or pack failure carries a note naming its cause, while memory and shape failures
+ *  leave the tower's own sentence in place. */
+static case_result_t test_tower_names_device_causes() {
+    for (nk_status_t const device : {nk_missing_gpu_k, nk_device_code_mismatch_k, nk_device_memory_mismatch_k})
+        expect_true(tower_status_of(device).code == status_code_t::internal_k && tower_status_of(device).note,
+                    "a device failure names its cause");
+    expect_true(tower_status_of(nk_pack_mismatch_k).code == status_code_t::unsupported_k &&
+                    tower_status_of(nk_pack_mismatch_k).note,
+                "a pack mismatch names its cause");
+    expect_true(!tower_status_of(nk_bad_alloc_k).note && !tower_status_of(nk_missing_kernel_k).note,
+                "memory and shape failures keep the tower's sentences");
+    return {};
+}
+
 /** An arena hands out only what its owner reserved: an allocation past the reservation answers
  *  null, which every call reports as out of memory, never growing the arena behind its owner. */
 static case_result_t test_arena_refuses_past_reserve() {
@@ -564,6 +579,7 @@ int main(int argc, char** argv) {
                   std::string {argv[1]} + ".round_trip");
     run_test_case("test_arena_refuses_past_reserve", test_arena_refuses_past_reserve);
     run_test_case("test_expected_value_and_status", test_expected_value_and_status);
+    run_test_case("test_tower_names_device_causes", test_tower_names_device_causes);
     auto [geometry, read_status] = geometry_t::from(checkpoint);
     if (!expect_true(read_status, "geometry: {}", read_status.description_)) return finish_test_run();
 

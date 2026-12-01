@@ -182,15 +182,21 @@ inline constexpr std::size_t product_tile_rows_k = 64;
 inline constexpr std::size_t product_qkv_k = 0, product_out_k = 1, product_gate_up_k = 2, product_down_k = 3;
 
 /** The tower's status for a NumKong @p status : memory, a shape no kernel takes, or anything else,
- *  such as a device failing. */
+ *  such as a device failing, which names its cause in UForm's words. */
 [[nodiscard]] inline static util::status_t tower_status_of(nk_status_t status) noexcept {
     switch (status) {
     case nk_success_k: return util::status_code_t::success_k;
     case nk_bad_alloc_k: return util::status_code_t::out_of_memory_k;
     case nk_unexpected_dimensions_k:
     case nk_missing_kernel_k:
-    case nk_misaligned_k:
-    case nk_pack_mismatch_k: return util::status_code_t::unsupported_k;
+    case nk_misaligned_k: return util::status_code_t::unsupported_k;
+    case nk_pack_mismatch_k:
+        return {util::status_code_t::unsupported_k, "A NumKong pack came from another class of kernels"};
+    case nk_missing_gpu_k: return {util::status_code_t::internal_k, "NumKong found no GPU it could use"};
+    case nk_device_code_mismatch_k:
+        return {util::status_code_t::internal_k, "A NumKong kernel did not run on the tower's device"};
+    case nk_device_memory_mismatch_k:
+        return {util::status_code_t::internal_k, "A NumKong call refused memory its device cannot reach"};
     default: return util::status_code_t::internal_k;
     }
 }
