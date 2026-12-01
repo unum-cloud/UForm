@@ -807,7 +807,7 @@ static void test_adafactor_small_steps(device_t& device) {
         return;
     auto const [moments, reduce_status] = nk::reduce_moments<nk::f64_t>(matrix.host_weights);
     if (!expect_true(nk::succeeded(reduce_status), "weights moments: {}", nk::status_name(reduce_status))) return;
-    util::f64_t const mean_step = 1.0 - moments.sum / static_cast<util::f64_t>(rows * columns);
+    util::f64_t const mean_step = 1.0 - moments.sum.raw() / static_cast<util::f64_t>(rows * columns);
     // Each scalar moves by 2^-8 with probability 1/4, so the mean of 16384 has a
     // 1.3e-5 standard error.
     expect_true(std::fabs(mean_step - learning_rate) < 0.1 * learning_rate,

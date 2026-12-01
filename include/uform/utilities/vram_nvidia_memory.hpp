@@ -210,10 +210,8 @@ struct gpu_arena_t {
      *  (present and future) is granted to; nothing appends to it after construction. */
     st::basic_vector<i32_t> visible_to_ {};
 
-  private:
+    /** An empty arena reserving nothing, as a moved-from one is and a failed @ref make binds. */
     gpu_arena_t() noexcept = default;
-
-  public:
     gpu_arena_t(gpu_arena_t const&) = delete;
     gpu_arena_t& operator=(gpu_arena_t const&) = delete;
 

@@ -27,12 +27,13 @@
  */
 #undef NDEBUG // ! A test's oracle must stay live in every build
 
-#include <cmath>   // `std::fabs`, `std::sqrt`
+#include <cmath>   // `std::fabs`, `std::sqrt`, `std::isfinite`, `std::isnan`
 #include <cstdio>  // `std::fopen`, `std::fread`
 #include <cstring> // `std::strlen`, `std::memset`
 
 #include <algorithm>  // `std::equal`
 #include <filesystem> // `std::filesystem::exists`, `std::filesystem::remove` — the round trip's files
+#include <limits>     // `std::numeric_limits` — a mismatched non-finite lane's difference
 #include <span>       // `std::span` — the Rust dumps' destination
 #include <string>     // `std::string` — the round trip's path
 #include <vector>     // `std::vector`
@@ -76,8 +77,14 @@ static agreement_t compare(f32r2_view_t tower, f32r2_view_t reference) {
         double dot = 0, tower_norm = 0, reference_norm = 0;
         for (std::size_t column = 0; column != tower.extent(1); ++column) {
             double const t = tower[row, column], r = reference[row, column];
-            largest_difference = std::fmax(largest_difference, std::fabs(t - r));
-            largest_reference = std::fmax(largest_reference, std::fabs(r));
+            // `fmax` drops NaN, so a non-finite lane is infinitely off unless both match
+            bool const finite = std::isfinite(t) && std::isfinite(r);
+            bool const same_special = t == r || (std::isnan(t) && std::isnan(r));
+            double const difference = finite         ? std::fabs(t - r)
+                                      : same_special ? 0.0
+                                                     : std::numeric_limits<double>::infinity();
+            largest_difference = std::fmax(largest_difference, difference);
+            if (std::isfinite(r)) largest_reference = std::fmax(largest_reference, std::fabs(r));
             dot += t * r, tower_norm += t * t, reference_norm += r * r;
         }
         agreement.cosine = std::fmin(agreement.cosine, dot / std::sqrt(tower_norm * reference_norm));
@@ -431,7 +438,8 @@ static case_result_t test_expected_value_and_status() {
     status_t const passed = refused_status;
     expect_true(passed.code == status_code_t::contended_k, "the bound status passes on as a status_t");
     auto [forwarded, forwarded_status] = forwarded_(passed);
-    expect_true(forwarded_status.failed() && forwarded.held == 0, "a forwarded failure keeps its code");
+    status_t const forwarded_result = forwarded_status;
+    expect_true(forwarded_result.code == passed.code && forwarded.held == 0, "a forwarded failure keeps its code");
     return {};
 }
 

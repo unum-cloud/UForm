@@ -97,6 +97,11 @@ struct fmt::formatter<ashvardanian::stringzilla::string_t> : fmt::formatter<std:
 
 namespace unum::uform::test {
 
+namespace fu = ashvardanian::forkunion;
+namespace nk = ashvardanian::numkong;
+namespace sz = ashvardanian::stringzilla;
+namespace st = ashvardanian::smashtable;
+
 /** The harness's stand-in for the library's GPU runtime, which the training tests cannot reach, as
  *  they link the training stack alone: the CUDA driver table and the kernels the harness's own
  *  executors launch, loaded once by the first test that opens a stream. */

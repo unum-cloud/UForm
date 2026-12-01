@@ -52,10 +52,8 @@ enum class storage_read_path_t : u8_t {
  */
 struct gpu_direct_storage_session_t {
 
-  private:
+    /** An empty session, as a failed @ref make binds. */
     gpu_direct_storage_session_t() noexcept = default;
-
-  public:
     gpu_direct_storage_session_t(gpu_direct_storage_session_t const&) = delete;
     gpu_direct_storage_session_t& operator=(gpu_direct_storage_session_t const&) = delete;
     gpu_direct_storage_session_t(gpu_direct_storage_session_t&&) noexcept = default;

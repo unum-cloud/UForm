@@ -118,10 +118,8 @@ struct nvdec_config_t {
  *  CPU pool per call (for demux) rather than owning one. */
 struct nvdec_session_t {
 
-  private:
+    /** An empty session, as a failed @ref make binds. */
     nvdec_session_t() noexcept;
-
-  public:
     nvdec_session_t(nvdec_session_t const&) = delete;
     nvdec_session_t& operator=(nvdec_session_t const&) = delete;
     nvdec_session_t(nvdec_session_t&&) noexcept;

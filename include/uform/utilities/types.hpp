@@ -21,7 +21,7 @@
 #include <utility>         // `std::move`, `std::tuple_size`, `std::tuple_element`, `std::initializer_list`
 #include <span>            // `std::span` — byte runs and tape offsets
 #include <new>             // placement `new` — the value an `expected` holds
-#include <type_traits>     // `std::type_identity_t`, `std::is_trivially_copyable_v`
+#include <type_traits>     // `std::type_identity_t`, `std::is_trivially_copyable_v`, `std::conditional_t`
 #include <format>          // `std::vformat_to`, `std::make_format_args`, `std::formatter`
 #include <source_location> // `std::source_location`
 
@@ -588,26 +588,6 @@ struct expected {
     [[nodiscard]] value_type_& operator*() noexcept { return value_; }
     [[nodiscard]] value_type_ const& operator*() const noexcept { return value_; }
 
-    /** The tuple protocol behind <tt>auto [value, status] = ...</tt>: the value by value, built
-     *  empty on failure so no name binds storage that was never constructed, then the status
-     *  record, which reads as @c true on success. */
-    template <std::size_t index_>
-        requires std::is_nothrow_default_constructible_v<value_type_>
-    [[nodiscard]] auto get() && noexcept {
-        if constexpr (index_ == 0) {
-            if (status_ != status_code_t::success_k) return value_type_();
-            return value_type_(std::move(value_));
-        }
-        else {
-            expected_t status;
-            status.status_ = status_;
-            status.cu_error_ = cu_error_;
-            status.description_ = std::move(description_);
-            status.location_ = location_;
-            return status;
-        }
-    }
-
     /** Failure tagged with a @ref status_t : materializes @p format + @p args into the description
      *  and records the failure site @ref format_at_t captured. */
     template <typename... arg_types_>
@@ -650,6 +630,27 @@ struct expected {
     expected(failure_t, status_t status) noexcept
         : status_(status.succeeded() ? status_t {status_code_t::internal_k, "An expected value is missing"} : status) {}
 };
+
+/** The tuple protocol behind <tt>auto [value, status] = ...</tt>: the value by value, built empty on
+ *  failure so no name binds storage that was never constructed, then the status record, which reads
+ *  as @c true on success. A free function, as nvcc's front end crashes on a member @c get returning
+ *  a class with a destructor. */
+template <std::size_t index_, typename value_type_>
+    requires(index_ < 2 && std::is_nothrow_default_constructible_v<value_type_>)
+[[nodiscard]] std::conditional_t<index_ == 0, value_type_, expected_t> get(expected<value_type_>&& result) noexcept {
+    if constexpr (index_ == 0) {
+        if (result.status_ != status_code_t::success_k) return value_type_();
+        return value_type_(std::move(result.value_));
+    }
+    else {
+        expected_t status;
+        status.status_ = result.status_;
+        status.cu_error_ = result.cu_error_;
+        status.description_ = std::move(result.description_);
+        status.location_ = result.location_;
+        return status;
+    }
+}
 
 } // namespace unum::uform::utilities
 

@@ -42,7 +42,8 @@
 
 #include <forkunion/forkunion.hpp> // `fu::pool_t`, `fu::topology_t` - the decode threads
 
-#include "uform/train/datasets.hpp" // `mixture_t`, `dataset_source_t`, and the trainer
+#include "uform/train/datasets.hpp"        // `mixture_t`, `dataset_source_t`, and the trainer
+#include "uform/utilities/vram_device.hpp" // `kernel_tables` - the executor's kernels
 
 #include "train/numerics.hpp" // `gpu_numerics_of`
 
@@ -57,6 +58,7 @@ struct fmt::formatter<ashvardanian::stringzilla::string_view_t> : fmt::formatter
 };
 
 namespace ue = unum::uform::encoder;
+namespace util = unum::uform::utilities;
 namespace ul = unum::uform::loaders;
 namespace tools = unum::uform::tools;
 using namespace unum::uform::train;
@@ -107,15 +109,24 @@ using namespace unum::uform::train;
     if (!config.checkpoint.empty())
         if (expected_t saved = checkpoint(); !saved) return fail_out_(saved.description_.view());
     if (expected_t drained = trainer.synchronize(); !drained) return fail_out_(drained.description_.view());
-    {
-        switch_to_gpu_t gpu_scope {trainer.streams[0]};
-        if (expected_t reported = trainer.ledger.report(trainer.streams[0]); !reported)
-            fmt::println(stderr, "uform_base: {}", reported.description_);
-    }
+    util::executor_stream_t& lead = trainer.streams->stream(0);
+    if (lead.bind().failed()) return fail_out_("Context entry failed for the telemetry report");
+    if (expected_t reported = trainer.ledger.report(lead); !reported)
+        fmt::println(stderr, "uform_base: {}", reported.description_);
     if (tools::stop_requested) return tools::exit_stopped_k;
     fmt::println("uform_base: done");
     return 0;
 }
+
+/** The GPU runtime the library hides, which this tool stands in for as it links the training stack
+ *  alone: the CUDA driver table and the kernels its executor launches. */
+struct base_gpu_t {
+    util::cuda_api_t cuda = util::cuda_api_t::load();
+    util::kernel_tables<util::cuda_module_t> cuda_kernels;
+
+    /** The ceiling the executor's scratch grows to, zero for none. */
+    std::size_t scratch_limit = 0;
+};
 
 /** Bootstrap the mesh over every visible device, make the trainer and the source @p mixture
  *  names, and step. */
@@ -130,6 +141,10 @@ using namespace unum::uform::train;
     if (nk_capabilities_enabled_cuda(0, &options.capabilities) != nk_success_k)
         return fail_out_("NumKong cannot query device 0");
 
+    // The executor outlives the mesh and the trainer, which queue on its streams
+    base_gpu_t gpu;
+    auto [executor, spawn_status] = util::cuda_executor_t::spawn(gpu.cuda, devices, {}, gpu, gpu.scratch_limit);
+    if (!spawn_status) return fail_out_(spawn_status.description_.view());
     mesh_t mesh;
     if (expected_t joined = mesh_t::make(mesh, options, devices); !joined) return fail_out_(joined.description_.view());
     fmt::println("uform_base: tokens{}{}{} mixture, {} GPU(s), host_domain {} of {}",
@@ -181,7 +196,8 @@ using namespace unum::uform::train;
     }
 
     trainer_t trainer;
-    if (expected_t built = trainer_t::make(trainer, mesh, config, devices, gpu_numerics_of(options.capabilities));
+    if (expected_t built = trainer_t::make(trainer, mesh, executor, config, devices,
+                                           gpu_numerics_of(options.capabilities));
         !built)
         return fail_out_(built.description_.view());
     envelope_t const& envelope = trainer.envelope;

@@ -426,7 +426,7 @@ extern "C" int CUDAAPI on_picture_display(void* user_data, CUVIDPARSERDISPINFO* 
     proc_params.second_field = display_info->repeat_first_field + 1;
     proc_params.top_field_first = display_info->top_field_first;
     proc_params.unpaired_field = display_info->repeat_first_field < 0;
-    proc_params.output_stream = context->stream->get();
+    proc_params.output_stream = util::native_stream(*context->stream);
 
     unsigned long long nv12_pointer = 0;
     unsigned int nv12_pitch = 0;

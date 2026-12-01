@@ -228,10 +228,10 @@ inline constexpr char tar_length_column_k[] = "tar_byte_length";
         st::failed(row_runs.resize(rows)))
         return result_t::fail(util::status_code_t::out_of_memory_k, "tar index allocation failed ({} rows)", rows);
     if (cuMemcpyDtoHAsync(offsets.data(), util::device_address(byte_offsets.data<util::i64_t>()),
-                          rows * sizeof(util::i64_t), util::native_stream(stream)) != CUDA_SUCCESS ||
+                          rows * sizeof(util::i64_t), stream.get()) != CUDA_SUCCESS ||
         cuMemcpyDtoHAsync(lengths.data(), util::device_address(byte_lengths.data<util::i64_t>()),
-                          rows * sizeof(util::i64_t), util::native_stream(stream)) != CUDA_SUCCESS ||
-        cuStreamSynchronize(util::native_stream(stream)) != CUDA_SUCCESS)
+                          rows * sizeof(util::i64_t), stream.get()) != CUDA_SUCCESS ||
+        cuStreamSynchronize(stream.get()) != CUDA_SUCCESS)
         return result_t::fail(util::status_code_t::device_k, "tar index landing failed ({} rows)", rows);
 
     // The members land back to back in row order, so each one starts at the running sum of lengths.
@@ -313,9 +313,8 @@ inline constexpr char tar_length_column_k[] = "tar_byte_length";
         // before the staging they read is freed for it.
         if ((row_end != row_begin &&
              cuMemcpyBatchAsync(destinations.data() + row_begin, sources.data() + row_begin, sizes.data() + row_begin,
-                                row_end - row_begin, &attributes, &attribute_index, 1,
-                                util::native_stream(stream)) != CUDA_SUCCESS) ||
-            cuStreamSynchronize(util::native_stream(stream)) != CUDA_SUCCESS)
+                                row_end - row_begin, &attributes, &attribute_index, 1, stream.get()) != CUDA_SUCCESS) ||
+            cuStreamSynchronize(stream.get()) != CUDA_SUCCESS)
             return result_t::fail(util::status_code_t::device_k, "tar member gather failed for {}", paths[shard]);
         row_begin = row_end;
     }
