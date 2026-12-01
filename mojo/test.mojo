@@ -307,8 +307,8 @@ def test_a_device_executor_needs_a_device() raises:
 
 
 def test_training_verbs_refuse_a_host_executor() raises:
-    """Every training constructor needs a device executor, and a RAM one is refused with `DEVICE`; a
-    verb on a null trainer or mesh is refused with `UNINITIALIZED` before anything else."""
+    """Training constructors refuse a RAM executor with `DEVICE` when training is compiled and
+    `UNSUPPORTED` otherwise. Calls on null handles answer `UNINITIALIZED`."""
     if not _library_is_present():
         _skipped(library_missing_k)
         return
@@ -345,10 +345,11 @@ def test_training_verbs_refuse_a_host_executor() raises:
         _ = call.wait()
     except error:
         statuses.append(error.status)
+    var training_refusal = Status.DEVICE if library.training_compiled() else Status.UNSUPPORTED
     assert_equal(len(statuses), 6, "every training verb must be refused")
     for position in range(len(statuses)):
         if position < 2:
-            assert_true(statuses[position] == Status.DEVICE, "a RAM executor is refused as the wrong device")
+            assert_true(statuses[position] == training_refusal, "a training constructor refuses a RAM executor")
         else:
             assert_true(statuses[position] == Status.UNINITIALIZED, "a null trainer is refused before its executor")
     var refused = Status.SUCCESS

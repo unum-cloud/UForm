@@ -6,8 +6,8 @@
  *      mesh or trainer is ever created.
  *
  *  Every verb is submitted and deferred like any call. A @c NULL trainer or mesh is refused with
- *  @c uform_status_uninitialized_k , a RAM executor with @c uform_status_device_k , as the NVIDIA
- *  build refuses it, and any other with @c uform_status_unsupported_k ; the frees stay callable.
+ *  @c uform_status_uninitialized_k, and all other calls with @c uform_status_unsupported_k.
+ *  The frees stay callable.
  */
 #include "lib.hpp"
 
@@ -26,17 +26,19 @@ template <auto verb_, typename arguments_type_>
 static void refuse(arguments_type_* arguments) noexcept {
     if (submitted<verb_>(arguments)) return;
     call_outcome_t outcome(*arguments);
-    if constexpr (a_mesh_creating_call<arguments_type_>) *arguments->mesh = nullptr;
-    if constexpr (a_trainer_creating_call<arguments_type_>) *arguments->trainer = nullptr;
+    if constexpr (a_mesh_creating_call<arguments_type_>)
+        if (arguments->mesh) *arguments->mesh = nullptr;
+    if constexpr (a_trainer_creating_call<arguments_type_>)
+        if (arguments->trainer) *arguments->trainer = nullptr;
     if constexpr (a_trainer_stepping_call<arguments_type_>)
         if (!arguments->trainer)
             return propagate_error(uform_status_uninitialized_k, outcome, "The trainer must not be null"), void();
-    if (!arguments->executor || std::holds_alternative<std::monostate>(arguments->executor->device))
-        return propagate_error(uform_status_device_k, outcome, "The verb needs a VRAM executor"), void();
     propagate_error(uform_status_unsupported_k, outcome, "This build trains on no GPU");
 }
 
 extern "C" {
+
+UFORM_EXPORT int uform_training_compiled(void) { return 0; }
 
 UFORM_EXPORT void uform_mesh_bootstrap(uform_mesh_bootstrap_t* arguments) { refuse<uform_mesh_bootstrap>(arguments); }
 

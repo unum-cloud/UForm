@@ -3213,6 +3213,12 @@ char const doc_capabilities_compiled[] =                                        
     "The hardware capabilities this binary was compiled with, comma-separated.\n" //
     "Calls `uform_capabilities_compiled`.";
 
+char const doc_training_compiled[] =                        //
+    "training_compiled() -> bool\n"                         //
+    "\n"                                                    //
+    "Whether the linked library was built with training.\n" //
+    "Calls `uform_training_compiled`.";
+
 char const doc_encoder_dtypes_compiled[] =                                                       //
     "encoder_dtypes_compiled() -> int\n"                                                         //
     "\n"                                                                                         //
@@ -3230,6 +3236,8 @@ PyObject* api_version(PyObject* self, PyObject* unused) { return PyUnicode_FromS
 PyObject* api_capabilities_compiled(PyObject* self, PyObject* unused) {
     return PyUnicode_FromString(uform_capabilities_compiled());
 }
+
+PyObject* api_training_compiled(PyObject* self, PyObject* unused) { return PyBool_FromLong(uform_training_compiled()); }
 
 PyObject* api_encoder_dtypes_compiled(PyObject* self, PyObject* unused) {
     return PyLong_FromUnsignedLongLong(uform_encoder_dtypes_compiled());

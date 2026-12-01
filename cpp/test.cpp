@@ -363,11 +363,13 @@ static void test_awaiter(fixture_t& fixture) {
 }
 
 static void test_training_refusals(fixture_t& fixture) {
+    uf::status_code_t const training_refusal = uf::training_compiled() ? uf::status_code_t::device_k
+                                                                       : uf::status_code_t::unsupported_k;
     auto [mesh, mesh_status] = uf::mesh_t::bootstrap({.executor = fixture.executor.handle()});
-    expect_true(mesh_status == uf::status_code_t::device_k && !mesh.handle());
+    expect_true(mesh_status == training_refusal && !mesh.handle());
     auto [trainer, trainer_status] = uf::trainer_t::init_vram(
         {.executor = fixture.executor.handle(), .depth = 2, .hidden = 256, .schedule = {.steps = 1}});
-    expect_true(trainer_status == uf::status_code_t::device_k && !trainer.handle());
+    expect_true(trainer_status == training_refusal && !trainer.handle());
 
     uform_modality_t const modalities[] = {uform_modality_text_k};
     std::uint8_t const contents[] = {'h', 'i'};

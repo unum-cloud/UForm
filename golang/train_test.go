@@ -15,10 +15,14 @@ import (
 
 func TestTrainingRefusals(t *testing.T) {
 	executor, _, _ := newFixture(t)
-	if _, err := uform.MeshBootstrap(executor, nil); !errors.Is(err, uform.StatusDevice) {
+	trainingRefusal := uform.StatusUnsupported
+	if uform.TrainingCompiled() {
+		trainingRefusal = uform.StatusDevice
+	}
+	if _, err := uform.MeshBootstrap(executor, nil); !errors.Is(err, trainingRefusal) {
 		t.Fatalf("a mesh over a RAM executor answers %v", err)
 	}
-	if _, err := uform.TrainerInitVram(executor, &uform.TrainerInitVramConfig{Depth: 2, Hidden: 256, Schedule: uform.Schedule{Steps: 1}}); !errors.Is(err, uform.StatusDevice) {
+	if _, err := uform.TrainerInitVram(executor, &uform.TrainerInitVramConfig{Depth: 2, Hidden: 256, Schedule: uform.Schedule{Steps: 1}}); !errors.Is(err, trainingRefusal) {
 		t.Fatalf("a trainer over a RAM executor answers %v", err)
 	}
 	if _, err := (*uform.Mesh)(nil).Describe(); !errors.Is(err, uform.StatusUninitialized) {

@@ -59,6 +59,7 @@ export interface WasmModule {
   _uform_gpu_class_name(gpuClass: number): number;
   _uform_version_name(): number;
   _uform_capabilities_compiled(): number;
+  _uform_training_compiled(): number;
   _uform_encoder_dtypes_compiled(): number | bigint;
   _uform_capabilities_available(): number;
   _uform_model_load_ram_buffer(arguments_: number): void;
@@ -740,6 +741,7 @@ function wasmBackend(module: WasmModule): Compiled {
     negatives: names(negativesCodes, module._uform_negatives_name),
     version: () => text(module._uform_version_name()),
     capabilitiesCompiled: () => text(module._uform_capabilities_compiled()),
+    trainingCompiled: () => module._uform_training_compiled() !== 0,
     encoderDTypesCompiled: () => Number(module._uform_encoder_dtypes_compiled()),
     capabilitiesAvailable: () => text(module._uform_capabilities_available()),
     gpuDevices: () => [],
@@ -793,6 +795,11 @@ export { Model, ModelDeferredOn, ModelOn } from "./model.js";
 export type { ModelDescription, ModelLoadRamConfig, ModelLoadVramConfig } from "./model.js";
 export { Mesh, Trainer, TrainerDeferredOn } from "./train.js";
 export type { Offsets, ProgressCallback } from "./library.js";
+
+/** Whether the linked library was built with training. Calls `uform_training_compiled`. */
+export function trainingCompiled(): boolean {
+  return backend().trainingCompiled();
+}
 
 /** The library's version, as the release tooling stamped it. Calls `uform_version_name`. */
 export function version(): string {

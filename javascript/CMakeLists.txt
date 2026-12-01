@@ -28,6 +28,7 @@ if (EMSCRIPTEN)
         _uform_gpu_class_name
         _uform_version_name
         _uform_capabilities_compiled
+        _uform_training_compiled
         _uform_encoder_dtypes_compiled
         _uform_capabilities_available
         _uform_model_load_ram_buffer

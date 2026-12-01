@@ -1402,20 +1402,20 @@ mod tests {
         assert!("all".parse::<Negatives>().is_err());
     }
 
-    /// Training is GPU-only, so a build without GPUs refuses both constructors as
-    /// the device's fault.
+    /// Training constructors refuse a RAM executor, with the status depending on the build.
     #[test]
-    fn a_build_without_gpus_refuses_to_train() {
+    fn training_constructors_refuse_a_ram_executor() {
         let executor = testing::executor();
+        let training_refusal = if crate::training_compiled() { Status::Device } else { Status::Unsupported };
         let options = MeshOptions { directory: Path::new("/tmp"), job: "uform-rust", ..MeshOptions::default() };
-        assert_eq!(status_of(Mesh::bootstrap(&executor, &options)), Some(Status::Device));
+        assert_eq!(status_of(Mesh::bootstrap(&executor, &options)), Some(training_refusal));
         #[cfg(unix)]
         {
             use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
 
             let options = MeshOptions { directory: Path::new(OsStr::from_bytes(b"/tmp/\xff")), ..options };
             let refused = status_of(Mesh::bootstrap(&executor, &options));
-            assert_eq!(refused, Some(Status::Device), "a path crosses as the OS's bytes");
+            assert_eq!(refused, Some(training_refusal), "a path crosses as the OS's bytes");
         }
         let config = TrainerInitVramConfig {
             depth: 2,
@@ -1424,7 +1424,7 @@ mod tests {
             contrastive: Contrastive { matryoshka_dimensions: &[64, 128], ..Contrastive::default() },
             ..TrainerInitVramConfig::default()
         };
-        assert_eq!(status_of(Trainer::init_vram(&executor, config)), Some(Status::Device));
+        assert_eq!(status_of(Trainer::init_vram(&executor, config)), Some(training_refusal));
     }
 
     /// The library reads every list a step names for its count of items, so a list of another

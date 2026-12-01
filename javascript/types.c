@@ -1186,6 +1186,13 @@ napi_value uform_js_capabilities_compiled(napi_env env, napi_callback_info info)
     return uform_js_static_string(env, uform_capabilities_compiled());
 }
 
+napi_value uform_js_training_compiled(napi_env env, napi_callback_info info) {
+    napi_value compiled = NULL;
+    if (napi_get_cb_info(env, info, NULL, NULL, NULL, NULL) == napi_ok)
+        napi_get_boolean(env, uform_training_compiled() != 0, &compiled);
+    return compiled;
+}
+
 napi_value uform_js_encoder_dtypes_compiled(napi_env env, napi_callback_info info) {
     napi_value mask = NULL;
     if (napi_get_cb_info(env, info, NULL, NULL, NULL, NULL) == napi_ok)

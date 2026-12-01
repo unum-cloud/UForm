@@ -615,6 +615,8 @@ static void trainer_save_(uform_trainer_save_t* arguments) noexcept {
 
 extern "C" {
 
+UFORM_EXPORT int uform_training_compiled(void) { return 1; }
+
 UFORM_EXPORT void uform_mesh_bootstrap(uform_mesh_bootstrap_t* arguments) {
     if (submitted<uform_mesh_bootstrap>(arguments)) return;
     // The caller's context comes back before the call ends, whichever device the body selected

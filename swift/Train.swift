@@ -9,6 +9,9 @@
 
 import UFormC
 
+/// Whether the linked library was built with training. Calls `uform_training_compiled`.
+public func trainingCompiled() -> Bool { uform_training_compiled() != 0 }
+
 // MARK: - Closed Sets
 
 /// What the bytes of one training item hold, carrying the C enumerator.

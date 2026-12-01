@@ -28,6 +28,10 @@ def capabilities_compiled() -> str:
     """The hardware capabilities this binary was compiled with. Calls `uform_capabilities_compiled`."""
     ...
 
+def training_compiled() -> bool:
+    """Whether the linked library was built with training. Calls `uform_training_compiled`."""
+    ...
+
 def encoder_dtypes_compiled() -> int:
     """The block-product dtypes this build's encoder compiles, bit n standing for the Scalar n. Calls `uform_encoder_dtypes_compiled`."""
     ...

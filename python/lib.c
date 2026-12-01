@@ -75,6 +75,7 @@ static void methods_merge(PyMethodDef* merged, PyMethodDef const* const* tables,
 static PyMethodDef module_methods[] = {
     {"version", (PyCFunction)api_version, METH_NOARGS, doc_version},
     {"capabilities_compiled", (PyCFunction)api_capabilities_compiled, METH_NOARGS, doc_capabilities_compiled},
+    {"training_compiled", (PyCFunction)api_training_compiled, METH_NOARGS, doc_training_compiled},
     {"encoder_dtypes_compiled", (PyCFunction)api_encoder_dtypes_compiled, METH_NOARGS, doc_encoder_dtypes_compiled},
     {"capabilities_available", (PyCFunction)api_capabilities_available, METH_NOARGS, doc_capabilities_available},
     {"gpu_devices", (PyCFunction)api_gpu_devices, METH_NOARGS, doc_gpu_devices},

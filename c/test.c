@@ -1570,9 +1570,11 @@ static void test_refusals(void) {
     expect_(load_forged(executor, header, full_vocabulary * 16 + 288).status == uform_status_malformed_k);
 #endif
 
+    uform_status_t const training_refusal = uform_training_compiled() ? uform_status_device_k
+                                                                      : uform_status_unsupported_k;
     uform_mesh_t mesh = NULL;
     uform_mesh_bootstrap(&(uform_mesh_bootstrap_t) {.mesh = &mesh, .executor = executor, .outcome = &outcome});
-    expect_(outcome.status == uform_status_device_k);
+    expect_(outcome.status == training_refusal);
     expect_(mesh == NULL);
     uform_trainer_t trainer = NULL;
     uform_trainer_init_vram(&(uform_trainer_init_vram_t) {.trainer = &trainer,
@@ -1581,7 +1583,7 @@ static void test_refusals(void) {
                                                           .depth = 2,
                                                           .hidden = 256,
                                                           .schedule = {.steps = 1}});
-    expect_(outcome.status == uform_status_device_k);
+    expect_(outcome.status == training_refusal);
     expect_(trainer == NULL);
     uform_trainer_step(&(uform_trainer_step_t) {.trainer = NULL, .executor = executor, .outcome = &outcome});
     expect_(outcome.status == uform_status_uninitialized_k);

@@ -60,6 +60,11 @@ export type {
 } from "./train.js";
 export type { Offsets, ProgressCallback } from "./library.js";
 
+/** Whether the linked library was built with training. Calls `uform_training_compiled`. */
+export function trainingCompiled(): boolean {
+  return backend().trainingCompiled();
+}
+
 /** The library's version, as the release tooling stamped it. Calls `uform_version_name`. */
 export function version(): string {
   return backend().version();

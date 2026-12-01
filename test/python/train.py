@@ -1,7 +1,6 @@
 """Training: the keyword-built configuration structures, the mesh, the trainer and its step report.
 
-Training is GPU-only, so on a build without GPUs the constructors raise `DeviceError`, and these suites
-check everything the binding validates before that.
+Training constructors refuse a RAM executor, and the exception depends on whether training was compiled.
 
 Run:
     uv run pytest test/python/train.py
@@ -15,7 +14,6 @@ from array import array
 from pathlib import Path
 
 import pytest
-from base import requires_cpu_only_build
 
 import uform
 
@@ -101,15 +99,15 @@ def test_training_enums_spell_the_header():
     assert [member.name for member in uform.LateInteractionSide] == ["NONE", "QUERY", "DOCUMENT", "QUERY_AND_DOCUMENT"]
 
 
-@requires_cpu_only_build
 def test_mesh_and_trainer_need_a_gpu(executor: uform.Executor, tmp_path: Path, wait_limit: int, seed: int):
-    """On a build without GPUs, the bootstrap and the trainer report `DeviceError`."""
+    """A build with training raises DeviceError for RAM, and a build without it raises UnsupportedError."""
+    training_refusal = uform.DeviceError if uform.training_compiled() else uform.UnsupportedError
     # A path crosses as the OS's bytes, so one that is not UTF-8 reaches the library too.
     for directory in (tmp_path, bytes(tmp_path) + b"/\xff"):
         options = uform.MeshOptions(host_domain_count=1, directory=directory, job="run-17", timeout_seconds=wait_limit)
-        with pytest.raises(uform.DeviceError):
+        with pytest.raises(training_refusal):
             uform.Mesh.bootstrap(executor, options)
-    with pytest.raises(uform.DeviceError):
+    with pytest.raises(training_refusal):
         uform.Trainer.init_vram(
             executor,
             depth=2,

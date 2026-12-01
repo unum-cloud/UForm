@@ -5,15 +5,16 @@
  *  @brief A stand-in for the @c uform_mesh_* and @c uform_trainer_* C ABI, where training needs a
  *      GPU this library never drives.
  *
- *  The constructors refuse with @c uform_status_device_k, as the engine does on a machine without
- *  NVIDIA devices, so no mesh or trainer handle ever exists here; the verbs taking one refuse a
- *  null handle, and the frees stay callable. The names answer as the engine's do.
+ *  The verbs answer @c uform_status_unsupported_k as in an engine built without training.
+ *  Calls on a null handle answer @c uform_status_uninitialized_k, and the frees stay callable.
  */
 #include "lib.hpp"
 
 using namespace unum::uform;
 
 extern "C" {
+
+int uform_training_compiled(void) { return 0; }
 
 char const* uform_modality_name(uform_modality_t modality) {
     switch (modality) {
@@ -111,14 +112,14 @@ void uform_mesh_bootstrap(uform_mesh_bootstrap_t* arguments) {
     if (through_executor<uform_mesh_bootstrap>(arguments)) return;
     deferred_outcome_t outcome(arguments->outcome);
     if (arguments->mesh) *arguments->mesh = nullptr;
-    propagate_error(uform_status_device_k, outcome, "This build has no GPU backends");
+    propagate_error(uform_status_unsupported_k, outcome, "This build trains on no GPU");
 }
 
 void uform_mesh_describe(uform_mesh_describe_t* arguments) {
     deferred_outcome_t outcome(arguments->outcome);
     if (arguments->description) *arguments->description = {};
     if (reject_if(!arguments->mesh, uform_status_uninitialized_k, "The mesh must not be null", outcome)) return;
-    reject_if(!arguments->description, uform_status_invalid_argument_k, "The description must not be null", outcome);
+    propagate_error(uform_status_unsupported_k, outcome, "This build trains on no GPU");
 }
 
 void uform_mesh_free(uform_mesh_t mesh) {
@@ -130,7 +131,7 @@ void uform_trainer_init_vram(uform_trainer_init_vram_t* arguments) {
     if (through_executor<uform_trainer_init_vram>(arguments)) return;
     deferred_outcome_t outcome(arguments->outcome);
     if (arguments->trainer) *arguments->trainer = nullptr;
-    propagate_error(uform_status_device_k, outcome, "This build has no GPU backends");
+    propagate_error(uform_status_unsupported_k, outcome, "This build trains on no GPU");
 }
 
 void uform_trainer_step(uform_trainer_step_t* arguments) {
@@ -139,14 +140,14 @@ void uform_trainer_step(uform_trainer_step_t* arguments) {
     if (arguments->embeddings) *arguments->embeddings = {};
     if (arguments->stats) *arguments->stats = {};
     if (reject_if(!arguments->trainer, uform_status_uninitialized_k, "The trainer must not be null", outcome)) return;
-    propagate_error(uform_status_device_k, outcome, "This build has no GPU backends");
+    propagate_error(uform_status_unsupported_k, outcome, "This build trains on no GPU");
 }
 
 void uform_trainer_save(uform_trainer_save_t* arguments) {
     if (through_executor<uform_trainer_save>(arguments)) return;
     deferred_outcome_t outcome(arguments->outcome);
     if (reject_if(!arguments->trainer, uform_status_uninitialized_k, "The trainer must not be null", outcome)) return;
-    propagate_error(uform_status_device_k, outcome, "This build has no GPU backends");
+    propagate_error(uform_status_unsupported_k, outcome, "This build trains on no GPU");
 }
 
 void uform_trainer_free(uform_trainer_t trainer) {

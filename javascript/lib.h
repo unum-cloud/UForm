@@ -473,6 +473,7 @@ napi_value uform_js_capabilities_compiled(napi_env env, napi_callback_info info)
 
 /** Answers with the mask of block-product dtypes the encoder compiles, bit @c n for scalar
  *  @c n . */
+napi_value uform_js_training_compiled(napi_env env, napi_callback_info info);
 napi_value uform_js_encoder_dtypes_compiled(napi_env env, napi_callback_info info);
 
 /** Answers with the kernel families this machine can run, and dispatch picks from. */

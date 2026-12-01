@@ -392,18 +392,19 @@ test("the README's Quickstart runs as written and names a caption", { skip: need
   fs.rmSync(directory, { recursive: true });
 });
 
-test("training reports device on a build without GPUs", () => {
+test("training constructors refuse a RAM executor", () => {
   using executor = Executor.forRam();
-  throwsStatus(() => uform.Mesh.bootstrap(executor), Status.Device);
+  const trainingRefusal = uform.trainingCompiled() ? Status.Device : Status.Unsupported;
+  throwsStatus(() => uform.Mesh.bootstrap(executor), trainingRefusal);
   const config = { depth: 2, hidden: 128, batch: { maxRowsPerDevice: 4 }, objective: uform.Objective.Masked, schedule: { steps: 1 } };
-  throwsStatus(() => uform.Trainer.initVram(executor, config), Status.Device);
+  throwsStatus(() => uform.Trainer.initVram(executor, config), trainingRefusal);
   const heads = {
     ...config,
     batch: { maxRowsPerDevice: 4, maxChoicesPerItem: 16 },
     lateInteraction: { weight: 1, pairLoss: uform.PairLossForm.Ranked },
     choices: { weight: 1, brierWeight: 0.5 },
   };
-  throwsStatus(() => uform.Trainer.initVram(executor, heads), Status.Device);
+  throwsStatus(() => uform.Trainer.initVram(executor, heads), trainingRefusal);
   throwsStatus(() => uform.Trainer.initVram(executor, { ...heads, choices: { weight: "heavy" } }), Status.InvalidArgument);
   const steep = { ...heads, lateInteraction: { weight: 1, pairLoss: "steep" } };
   throwsStatus(() => uform.Trainer.initVram(executor, steep), Status.InvalidArgument);

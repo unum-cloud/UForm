@@ -1268,6 +1268,9 @@ func CapabilitiesCompiled() string { return C.GoString(C.uform_capabilities_comp
 // standing for the Scalar valued n.
 func EncoderDTypesCompiled() uint64 { return uint64(C.uform_encoder_dtypes_compiled()) }
 
+// TrainingCompiled reports whether the linked library was built with training.
+func TrainingCompiled() bool { return C.uform_training_compiled() != 0 }
+
 // CapabilitiesAvailable lists the hardware capabilities the current machine offers at
 // runtime, comma separated.
 func CapabilitiesAvailable() string { return C.GoString(C.uform_capabilities_available()) }

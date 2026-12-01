@@ -78,6 +78,11 @@
 extern "C" {
 #endif
 
+/** Whether this library was built with training, returned as 1 or 0.
+ *  Without training, mesh and trainer operations answer @c uform_status_unsupported_k.
+ *  Operations on a null handle still answer @c uform_status_uninitialized_k. */
+UFORM_EXPORT int uform_training_compiled(void);
+
 /** What the bytes of one training item hold, in the order the engine packs a batch. */
 typedef enum uform_modality_t {
 

@@ -27,10 +27,13 @@
 
 #include <span> // `std::span`
 
-#include "uform/train.h"   // `uform_mesh_*` and `uform_trainer_*` verbs and their argument structs
+#include "uform/train.h" // `uform_training_compiled`, `uform_mesh_*` and `uform_trainer_*` verbs and their argument structs
 #include "uform/types.hpp" // `deferrable`, `answered_`, `opened_`, `owner`, `executor_t`, `arena_t`
 
 namespace unum::uform {
+
+/** Whether the linked library was built with training. */
+inline bool training_compiled() noexcept { return uform_training_compiled() != 0; }
 
 /** Owns one process's place among the processes of a run; each trainer made over it holds it, so
  *  either may be freed first. */

@@ -257,6 +257,7 @@ unsafe extern "C" {
 
     pub fn uform_version_name() -> *const c_char;
     pub fn uform_capabilities_compiled() -> *const c_char;
+    pub fn uform_training_compiled() -> c_int;
     pub fn uform_encoder_dtypes_compiled() -> u64;
     pub fn uform_capabilities_available() -> *const c_char;
 }
@@ -547,6 +548,11 @@ pub fn capabilities_compiled() -> &'static str {
 /// Calls `uform_encoder_dtypes_compiled`.
 pub fn encoder_dtypes_compiled() -> u64 {
     unsafe { uform_encoder_dtypes_compiled() }
+}
+
+/// Whether the linked library was built with training. Calls `uform_training_compiled`.
+pub fn training_compiled() -> bool {
+    unsafe { uform_training_compiled() != 0 }
 }
 
 /// Comma-separated hardware capabilities this machine offers at runtime.

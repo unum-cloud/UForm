@@ -550,10 +550,11 @@ struct DeferredTests {
 @Suite("Training")
 struct TrainTests {
 
-    /// Training is GPU-only, so a build without GPU backends refuses every constructor.
-    @Test func constructorsRefuseWithoutDevices() throws {
+    /// Training constructors refuse a RAM executor, with the status depending on the build.
+    @Test func constructorsRefuseRamExecutor() throws {
         let executor = try Executor.forRam()
-        #expect(failureStatus(of: try Mesh.bootstrap(executor: executor)) == .device)
+        let trainingRefusal: UForm.Status = trainingCompiled() ? .device : .unsupported
+        #expect(failureStatus(of: try Mesh.bootstrap(executor: executor)) == trainingRefusal)
         let refused = failureStatus(
             of: try Trainer.initVram(
                 executor: executor,
@@ -563,7 +564,7 @@ struct TrainTests {
                 schedule: Schedule(steps: 10)
             )
         )
-        #expect(refused == .device)
+        #expect(refused == trainingRefusal)
     }
 
     /// The receivers expose the trainer's own verbs, blocking or deferred; without a GPU no trainer

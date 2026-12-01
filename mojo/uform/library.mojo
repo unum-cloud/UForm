@@ -88,6 +88,9 @@ comptime BINDING_MAJOR = 4
 comptime StaticText = def() thin abi("C") -> CString
 """`uform_version_name` and both capability getters: a static C string returned by value."""
 
+comptime TrainingCompiled = def() thin abi("C") -> c_int
+"""`uform_training_compiled`: 1 when training is compiled, 0 otherwise."""
+
 comptime StaticMask = def() thin abi("C") -> UInt64
 """`uform_encoder_dtypes_compiled`: a mask returned by value."""
 
@@ -141,6 +144,8 @@ struct Symbols:
     """`uform_capabilities_compiled`."""
     var capabilities_available: StaticText
     """`uform_capabilities_available`."""
+    var training_compiled: TrainingCompiled
+    """`uform_training_compiled`."""
     var encoder_dtypes_compiled: StaticMask
     """`uform_encoder_dtypes_compiled`."""
 
@@ -276,6 +281,7 @@ struct Symbols:
         self.version_name = _resolve[StaticText](handle, "uform_version_name")
         self.capabilities_compiled = _resolve[StaticText](handle, "uform_capabilities_compiled")
         self.capabilities_available = _resolve[StaticText](handle, "uform_capabilities_available")
+        self.training_compiled = _resolve[TrainingCompiled](handle, "uform_training_compiled")
         self.encoder_dtypes_compiled = _resolve[StaticMask](handle, "uform_encoder_dtypes_compiled")
 
         self.outcome_wait = _resolve[OutcomeStatus](handle, "uform_outcome_wait")
@@ -402,6 +408,11 @@ struct Library(ImplicitlyCopyable):
         """The hardware capabilities this build of the engine was compiled with, comma-separated.
         Calls `uform_capabilities_compiled`."""
         return text_at(self.symbols().capabilities_compiled())
+
+    def training_compiled(self) -> Bool:
+        """Whether the loaded library was built with training.
+        Calls `uform_training_compiled`."""
+        return self.symbols().training_compiled() != 0
 
     def encoder_dtypes_compiled(self) -> UInt64:
         """The block-product dtypes this build's encoder compiles, bit `n` standing for the scalar valued `n`.
