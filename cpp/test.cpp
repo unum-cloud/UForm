@@ -5,9 +5,9 @@
  *  @brief The test of the C++ SDK: every handle it owns, every encode verb's refusals, blocking,
  *      deferred and awaited calls, and the training refusals, against the engine and the stub.
  *
- *  The engine's run takes the seeded checkpoint as its positional argument, else the model loads
- *  from arbitrary bytes that only the stub accepts. Every check reads the model's geometry from
- *  @c describe, so the engine and the stub pass the same assertions.
+ *  The engine's run takes the seeded checkpoint through @c --checkpoint or
+ *  @c UFORM_TEST_CHECKPOINT, else the model loads from arbitrary bytes that only the stub accepts.
+ *  Every check reads the model's geometry from @c describe, so engine and stub pass alike.
  */
 #undef NDEBUG // ! A test's oracle must stay live in every build
 
@@ -15,6 +15,7 @@
 #include <cstddef> // `std::size_t`
 #include <cstdint> // `std::uint8_t`, `std::uint32_t`
 #include <cstdlib> // `std::abort`, `std::getenv`, `EXIT_SUCCESS`, `EXIT_FAILURE`
+#include <cstring> // `std::strcmp`, `std::strncmp`
 
 #include <array>           // `std::array` - the test loop's ring
 #include <coroutine>       // `std::suspend_never`
@@ -37,6 +38,29 @@ static void expect_true(bool is_satisfied, std::source_location where = std::sou
     if (is_satisfied) return;
     ++failed_checks;
     fmt::println(stderr, "Failed the check at {}:{}", where.file_name(), where.line());
+}
+
+/** The text of a setting: its @p flag when given, else its environment @p variable , else null. */
+inline char const* setting_text(int argc, char** argv, char const* variable, std::string_view flag) noexcept {
+    for (int index = 1; index < argc; ++index) {
+        std::string_view const argument {argv[index]};
+        if (argument == flag)
+            return index + 1 < argc && std::strncmp(argv[index + 1], "--", 2) != 0 ? argv[index + 1] : "1";
+        if (argument.size() > flag.size() && argument.starts_with(flag) && argument[flag.size()] == '=')
+            return argv[index] + flag.size() + 1;
+    }
+    char const* text = std::getenv(variable);
+    return text && *text ? text : nullptr;
+}
+
+/** A switch, @p fallback when unset: 0, false, off and no turn it off, anything else on. */
+inline bool read_flag_setting(int argc, char** argv, char const* variable, std::string_view flag,
+                              bool fallback = false) noexcept {
+    char const* text = setting_text(argc, argv, variable, flag);
+    if (!text) return fallback;
+    for (char const* off : {"0", "false", "off", "no"})
+        if (std::strcmp(text, off) == 0) return false;
+    return true;
 }
 
 /** The scheduler every awaited call posts its polls to: a fixed ring, allocating nothing. */
@@ -372,29 +396,8 @@ int main(int argc, char* argv[]) {
     test_training_refusals(fixture);
 
     // `--no-skips` or `UFORM_NO_SKIPS` turns a skip into exit code 3, read as in the C suites.
-    char const* checkpoint = nullptr;
-    // A following argument is the flag's value only as a switch word, never a checkpoint path.
-    char const* no_skips = nullptr;
-    for (int index = 1; index < argc; ++index) {
-        std::string_view const argument = argv[index];
-        if (argument == "--no-skips") {
-            std::string_view const next = index + 1 < argc ? argv[index + 1] : "";
-            bool const is_switch = next == "0" || next == "1" || next == "true" || next == "false" || next == "on" ||
-                                   next == "off" || next == "yes" || next == "no";
-            char const* const value = is_switch ? argv[++index] : "1";
-            if (!no_skips) no_skips = value;
-        }
-        else if (argument.starts_with("--no-skips=")) {
-            if (!no_skips) no_skips = argv[index] + std::string_view("--no-skips=").size();
-        }
-        else if (!checkpoint) checkpoint = argv[index];
-    }
-    if (!no_skips) {
-        char const* const variable = std::getenv("UFORM_NO_SKIPS");
-        no_skips = variable && *variable ? variable : "0";
-    }
-    std::string_view const setting = no_skips;
-    bool const refuse_skips = setting != "0" && setting != "false" && setting != "off" && setting != "no";
+    char const* const checkpoint = setting_text(argc, argv, "UFORM_TEST_CHECKPOINT", "--checkpoint");
+    bool const refuse_skips = read_flag_setting(argc, argv, "UFORM_NO_SKIPS", "--no-skips");
 
     // The stub loads any bytes, while the engine reads only the seeded checkpoint it is handed.
     std::uint8_t const arbitrary[] = {'u', 'f', 'o', 'r', 'm'};

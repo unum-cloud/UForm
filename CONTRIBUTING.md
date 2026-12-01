@@ -492,7 +492,9 @@ The suites and benchmarks read these variables, and a C++ test or bench binary a
 | `UFORM_TRAP_ON_FAILURE` | `--trap-on-failure` | unset              | C++ only: raises `SIGTRAP` at the first failed check, to stop there under a debugger     |
 | `UFORM_NO_SKIPS`        | `--no-skips`        | unset              | C++ only: a run in which a case skipped exits with 3                                     |
 | `UFORM_DEVICES`         | `--devices`         | one of each vendor | C++ only: comma-separated UForm device ordinals the GPU cases run on                     |
-| `UFORM_TEST_CHECKPOINT` | none                | unset              | The tiny checkpoint `c/test.c` and every binding's suite load when no argument names one |
+| `UFORM_TEST_CHECKPOINT` | `--checkpoint`      | unset              | The tiny checkpoint the C and C++ suites and every binding's suite load                  |
+| `UFORM_TEST_STATES`     | `--states`          | unset              | `uform_test_inference` only: the Rust crate's BFloat16 states dump to match              |
+| `UFORM_TEST_EMBEDDINGS` | `--embeddings`      | unset              | `uform_test_inference` only: the Rust crate's BFloat16 embeddings dump to match          |
 | `UFORM_WARMUP`          | `--warmup`          | `1s`               | Benchmarks only: the untimed run per benchmark, like `200ms` or `1s`                     |
 | `UFORM_TIME_LIMIT`      | `--time-limit`      | `10s`              | Benchmarks only: the timed run per benchmark, like `200ms` or `10s`                      |
 

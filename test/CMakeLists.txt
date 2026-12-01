@@ -9,7 +9,7 @@ add_test(NAME uform_tiny_checkpoint COMMAND uform_tiny_checkpoint "${PROJECT_BIN
 set_tests_properties(uform_tiny_checkpoint PROPERTIES FIXTURES_SETUP uform_tiny_checkpoint LABELS host)
 add_executable(uform_test_inference inference.cpp)
 target_link_libraries(uform_test_inference PRIVATE uform_host ${uform_encoder_variants_} numkong::cpp fmt::fmt)
-add_test(NAME uform_test_inference COMMAND uform_test_inference "${PROJECT_BINARY_DIR}/tiny.safetensors")
+add_test(NAME uform_test_inference COMMAND uform_test_inference --checkpoint "${PROJECT_BINARY_DIR}/tiny.safetensors")
 set_tests_properties(uform_test_inference PROPERTIES FIXTURES_REQUIRED uform_tiny_checkpoint LABELS host)
 # The entries bundles hold UForm's kernels alone: no NumKong or StringZilla kernel or device table rides along.
 if (UFORM_CUDA_ARCH OR UFORM_ROCM_ARCH)

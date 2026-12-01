@@ -12,9 +12,9 @@
  *
  *  The same file runs against the engine and against the synchronous stand-in of @c src_stub/, so
  *  it asserts contracts rather than numbers: widths come from @c uform_model_describe, and only
- *  text, where every byte is a token, pins exact token counts. The checkpoint comes from @c argv[1]
- *  or @c UFORM_TEST_CHECKPOINT, as written by @c test/tiny_checkpoint.cpp; without either, a small
- *  file is written to the temporary directory, which only the stand-in loads.
+ *  text, where every byte is a token, pins exact token counts. The checkpoint comes from
+ *  @c --checkpoint or @c UFORM_TEST_CHECKPOINT, as written by @c test/tiny_checkpoint.cpp; without
+ *  either, a small file is written to the temporary directory, which only the stand-in loads.
  */
 #undef NDEBUG // ! A test's oracle must stay live in every build
 #ifndef UFORM_TEST_STUB
@@ -1708,11 +1708,9 @@ int main(int argc, char* argv[]) {
     if (summary) print_machine(summary), fclose(summary);
     start_test_run(argc, argv);
 
-    char const* const environment_checkpoint = getenv("UFORM_TEST_CHECKPOINT");
     char const* scratch = NULL;
-    if (argc > 1) checkpoint_path = argv[1];
-    else if (environment_checkpoint && *environment_checkpoint) checkpoint_path = environment_checkpoint;
-    else checkpoint_path = scratch = write_scratch_checkpoint();
+    checkpoint_path = setting_text(argc, argv, "UFORM_TEST_CHECKPOINT", "--checkpoint");
+    if (!checkpoint_path) checkpoint_path = scratch = write_scratch_checkpoint();
     printf("- Checkpoint: %s\n", checkpoint_path);
 
     uint64_t const compiled = uform_encoder_dtypes_compiled();

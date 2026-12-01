@@ -9,7 +9,8 @@
  *  The token head's vectors and the byte decoder's choices over the same texts land within it too.
  *  A one-process mesh over every visible GPU must report the class they dispatch as. The outputs of
  *  a VRAM call stay on the device, so only this test copies them back, with the CUDA driver API.
- *  The checkpoint comes from @c argv[1], as written by @c test/tiny_checkpoint.cpp.
+ *  The checkpoint comes from @c --checkpoint or @c UFORM_TEST_CHECKPOINT, as written by
+ *  @c test/tiny_checkpoint.cpp.
  */
 #undef NDEBUG // ! A test's oracle must stay live in every build
 
@@ -622,8 +623,9 @@ int main(int argc, char* argv[]) {
     printf("UForm %s\n- Compiled for: %s\n- This machine: %s\n", uform_version_name(), uform_capabilities_compiled(),
            uform_capabilities_available());
     start_test_run(argc, argv);
-    if (!expect_(argc > 1)) return finish_test_run();
-    uform_bytes_view_t const path = {(uint8_t const*)argv[1], strlen(argv[1])};
+    char const* const checkpoint = setting_text(argc, argv, "UFORM_TEST_CHECKPOINT", "--checkpoint");
+    if (!expect_(checkpoint != NULL)) return finish_test_run();
+    uform_bytes_view_t const path = {(uint8_t const*)checkpoint, strlen(checkpoint)};
     int32_t const device = 0;
     uform_outcome_t outcome = {0};
 

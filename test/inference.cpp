@@ -23,7 +23,8 @@
  *  The checkpoint also round-trips: every tensor and metadata pair is saved twice beside it, the
  *  second save replacing the first, and must read back byte for byte with no staging file left.
  *
- *  Usage: `uform_test_inference <tiny.safetensors> [<rust_states.f32> <rust_embeddings.f32>]`.
+ *  Usage: <tt>uform_test_inference --checkpoint tiny.safetensors</tt>, adding
+ *  <tt>--states rust_states.f32 --embeddings rust_embeddings.f32</tt> for the Rust parity case.
  */
 #undef NDEBUG // ! A test's oracle must stay live in every build
 
@@ -259,8 +260,9 @@ static char const* cpu_class_spelling(uform_cpu_class_t value) {
  *  @c uform_text_encode and compares with the serial floor's @p reference . A ceiling the load
  *  resolves lower, as one the machine cannot run or whose kits match its parent's, would only
  *  repeat that lower class. */
-static case_result_t test_class_parity(char const* path, uform_cpu_class_t class_, precision_t precision,
-                                       encoded_t const& reference, double tolerance) {
+[[maybe_unused]] static case_result_t test_class_parity(char const* path, uform_cpu_class_t class_,
+                                                        precision_t precision, encoded_t const& reference,
+                                                        double tolerance) {
     uform_outcome_t outcome {};
     uform_model_t model = nullptr;
     uform_model_load_ram_t load {
@@ -485,7 +487,7 @@ static case_result_t test_arena_refuses_past_reserve() {
 static case_result_t test_rust_parity(char const* states_path, char const* embeddings_path, encoded_t const& reference,
                                       std::size_t hidden) {
     if (states_path == nullptr || embeddings_path == nullptr)
-        return case_result_t::skipped("needs the states and embeddings dumps in argv");
+        return case_result_t::skipped("needs the states and embeddings dumps, through --states and --embeddings");
     if (!precision_compiled(precision_t::bf16_k)) return case_result_t::skipped(left_out_k);
     encoded_t rust;
     rust.states.resize(reference.states.size()), rust.embeddings.resize(reference.embeddings.size());
@@ -577,14 +579,14 @@ static void run_class_parity(cpu_ladder<classes_...>, char const* path, encoded_
 }
 
 int main(int argc, char** argv) {
-    if (argc != 2 && argc != 4)
-        return fmt::println(stderr, "Usage: {} <tiny.safetensors> [<states.f32> <embeddings.f32>]", argv[0]), 1;
+    char const* const path = setting_text(argc, argv, "UFORM_TEST_CHECKPOINT", "--checkpoint");
+    if (!path) return fmt::println(stderr, "{} needs --checkpoint <tiny.safetensors>", argv[0]), 1;
     start_test_run(argc, argv);
-    auto [checkpoint, make_checkpoint_status] = checkpoint_to_load_t::make({argv[1], std::strlen(argv[1])});
+    auto [checkpoint, make_checkpoint_status] = checkpoint_to_load_t::make({path, std::strlen(path)});
     if (!expect_true(make_checkpoint_status, "checkpoint: {}", make_checkpoint_status.description_))
         return finish_test_run();
     run_test_case("test_checkpoint_round_trip", test_checkpoint_round_trip, checkpoint,
-                  std::string {argv[1]} + ".round_trip");
+                  std::string {path} + ".round_trip");
     run_test_case("test_arena_refuses_past_reserve", test_arena_refuses_past_reserve);
     run_test_case("test_expected_value_and_status", test_expected_value_and_status);
     run_test_case("test_tower_names_device_causes", test_tower_names_device_causes);
@@ -602,25 +604,33 @@ int main(int argc, char** argv) {
     nk_allocator_t heap {};
     [[maybe_unused]] nk_status_t const heaped = nk_allocator_init_heap(&heap, nk_default_alignment_k);
     auto const landed = [] { return true; }; // a host tower is done when its call returns
-    encode(reference, checkpoint, geometry, precision_t::bf16_k, pool, nullptr, heap, landed, bf16_reference);
-    encode(reference, checkpoint, geometry, precision_t::e4m3_k, pool, nullptr, heap, landed, e4m3_reference);
-    if (!expect_true((!precision_compiled(precision_t::bf16_k) || !bf16_reference.states.empty()) &&
-                         (!precision_compiled(precision_t::e4m3_k) || !e4m3_reference.states.empty()),
-                     "the serial floor encodes in every compiled precision"))
+    // A skip, like a monoversioned class without E4M3 products, leaves its reference empty
+    case_result_t const bf16_encoded = encode(reference, checkpoint, geometry, precision_t::bf16_k, pool, nullptr, heap,
+                                              landed, bf16_reference);
+    case_result_t const e4m3_encoded = encode(reference, checkpoint, geometry, precision_t::e4m3_k, pool, nullptr, heap,
+                                              landed, e4m3_reference);
+    if (!expect_true((bf16_encoded.skip_reason || !bf16_reference.states.empty()) &&
+                         (e4m3_encoded.skip_reason || !e4m3_reference.states.empty()),
+                     "the floor encodes in every precision it does not skip"))
         return finish_test_run();
     run_test_case("test_token_vectors_unit_length", test_token_vectors_unit_length, bf16_reference,
                   geometry.token_width);
-    run_class_parity(cpu_ladder_t {}, argv[1], bf16_reference, e4m3_reference);
+    run_class_parity(cpu_ladder_t {}, path, bf16_reference, e4m3_reference);
     per_gpu_array<uform_gpu_device_t> const listed = listed_gpu_devices();
     for (i32_t const device : test_run.settings.devices) {
         run_test_case(fmt::format("test_device_parity({}, precision_t::bf16_k)", device).c_str(), test_device_parity,
                       checkpoint, geometry, listed[device], precision_t::bf16_k, bf16_reference, 5e-2);
-        run_test_case(fmt::format("test_device_parity({}, precision_t::e4m3_k)", device).c_str(), test_device_parity,
-                      checkpoint, geometry, listed[device], precision_t::e4m3_k, e4m3_reference, 1e-1);
+        if (e4m3_encoded.skip_reason)
+            run_test_case(fmt::format("test_device_parity({}, precision_t::e4m3_k)", device).c_str(),
+                          [&] { return case_result_t::skipped(e4m3_encoded.skip_reason); });
+        else
+            run_test_case(fmt::format("test_device_parity({}, precision_t::e4m3_k)", device).c_str(),
+                          test_device_parity, checkpoint, geometry, listed[device], precision_t::e4m3_k, e4m3_reference,
+                          1e-1);
     }
     if (test_run.settings.devices.size() == 0)
         run_test_case("test_device_parity", [] { return case_result_t::skipped(no_gpu_device_k); });
-    run_test_case("test_rust_parity", test_rust_parity, argc == 4 ? argv[2] : nullptr, argc == 4 ? argv[3] : nullptr,
-                  bf16_reference, geometry.hidden);
+    run_test_case("test_rust_parity", test_rust_parity, setting_text(argc, argv, "UFORM_TEST_STATES", "--states"),
+                  setting_text(argc, argv, "UFORM_TEST_EMBEDDINGS", "--embeddings"), bf16_reference, geometry.hidden);
     return finish_test_run();
 }
