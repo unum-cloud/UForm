@@ -417,11 +417,9 @@ static __global__ void transformer_token_rescale_kernel_(util::f32r2_view_t prod
                          static_cast<std::size_t>(gridDim.x) * blockDim.x, tower_scalars_t {});
 }
 
-util::expected<transformer_scratch_t> transformer_scratch_t::make(util::gpu_arena_t& arena,
-                                                                  transformer_block_config_t const& config,
-                                                                  std::span<util::u32_t const> entry_inputs,
-                                                                  util::u32_t token_width,
-                                                                  util::gpu_numerics_t const& numerics) noexcept {
+util::expected<transformer_scratch_t> transformer_scratch_t::make(
+    util::gpu_arena_t& arena, transformer_block_config_t const& config, std::span<util::u32_t const> entry_inputs,
+    util::u32_t token_width, util::gpu_numerics_t const& numerics, util::executor_stream_t const& stream) noexcept {
     using result_t = util::expected<transformer_scratch_t>;
     if (config.hidden == 0 || config.max_tokens == 0)
         return result_t::fail(util::status_code_t::invalid_argument_k,
@@ -466,7 +464,7 @@ util::expected<transformer_scratch_t> transformer_scratch_t::make(util::gpu_aren
         std::size_t const depth = fixed ? weight_shapes[shape][2] : tokens;
         if (outputs == 0 || weight_inputs == 0) continue;
         auto [shape_bytes, measure_status] = util::weight_gradient_workspace_bytes_bf16(outputs, weight_inputs, depth,
-                                                                                        numerics);
+                                                                                        numerics, stream);
         if (!measure_status) return result_t::fail(std::move(measure_status));
         workspace_bytes = fu::max_of(workspace_bytes, shape_bytes);
     }

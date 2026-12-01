@@ -143,7 +143,7 @@ inline constexpr util::f64_t finite_difference_tolerance_k = 0x1.0p-4;
 [[nodiscard]] static util::expected<base_replica_t> make_replica_(util::gpu_arena_t& arena, device_t& device,
                                                                   trainer_config_t const& config,
                                                                   util::data_epoch_t epoch) noexcept {
-    auto [replica, status] = base_replica_t::make(arena, config, 0, device.numerics);
+    auto [replica, status] = base_replica_t::make(arena, config, 0, device.numerics, device.stream);
     util::expected_t staged = status ? seed_weights(replica.weights, device.stream)
                                      : util::expected_t::fail(std::move(status));
     if (staged) staged = replica.draw(config, 0, epoch, device.stream);
@@ -332,7 +332,7 @@ static void test_token_head_finite_differences(device_t& device) {
     auto [arena, make_arena_status] = util::gpu_arena_t::make(0, case_arena_bytes_k);
     if (!expect_true(make_arena_status, "arena: {}", make_arena_status.description_)) return;
     auto [replica, make_replica_status] = base_replica_t::make(arena, config, config.batch.max_segments_per_gpu,
-                                                               device.numerics);
+                                                               device.numerics, device.stream);
     util::expected_t staged = make_replica_status ? seed_weights(replica.weights, device.stream)
                                                   : util::expected_t::fail(std::move(make_replica_status));
     if (staged) staged = replica.draw(config, 0, util::data_epoch_t {0}, device.stream);
@@ -1087,7 +1087,8 @@ static void test_block_host_replay(device_t& device) {
     config.max_tokens = tokens;
     config.max_segments = segments;
     config.max_segment_tokens = sequence;
-    auto [scratch, make_scratch_status] = transformer_scratch_t::make(arena, config, {}, 0, device.numerics);
+    auto [scratch, make_scratch_status] = transformer_scratch_t::make(arena, config, {}, 0, device.numerics,
+                                                                      device.stream);
     if (!expect_true(make_scratch_status, "scratch: {}", make_scratch_status.description_)) return;
     auto [block, make_block_status] = transformer_block_bf16_t::make(arena, scratch, config, device.numerics);
     if (!expect_true(make_block_status, "block: {}", make_block_status.description_)) return;
@@ -1318,7 +1319,8 @@ static void test_block_recompute_replays(device_t& device) {
     config.max_tokens = tokens;
     config.max_segments = segments;
     config.max_segment_tokens = sequence;
-    auto [scratch, make_scratch_status] = transformer_scratch_t::make(arena, config, {}, 0, device.numerics);
+    auto [scratch, make_scratch_status] = transformer_scratch_t::make(arena, config, {}, 0, device.numerics,
+                                                                      device.stream);
     if (!expect_true(make_scratch_status, "scratch: {}", make_scratch_status.description_)) return;
     auto [block, make_block_status] = transformer_block_bf16_t::make(arena, scratch, config, device.numerics);
     if (!expect_true(make_block_status, "block: {}", make_block_status.description_)) return;

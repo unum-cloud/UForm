@@ -241,11 +241,12 @@ struct transformer_scratch_t {
     /** Allocate every transient off @p arena for @p config 's capacities, wide enough for the
      *  weight gradients of every entry projecting one of @p entry_inputs scalars per token, of the
      *  tower head over the segments, and of a token head of @p token_width outputs when nonzero;
-     *  the NumKong pack and workspace sizes come from @p numerics . */
+     *  the NumKong pack and workspace sizes come from @p numerics on @p stream 's device. */
     [[nodiscard]] static expected<transformer_scratch_t> make(gpu_arena_t& arena,
                                                               transformer_block_config_t const& config,
                                                               std::span<u32_t const> entry_inputs, u32_t token_width,
-                                                              gpu_numerics_t const& numerics) noexcept;
+                                                              gpu_numerics_t const& numerics,
+                                                              executor_stream_t const& stream) noexcept;
 
     /** Float32 @b [tokens·ffn] the SwiGLU output before its cast, then each data gradient before
      *  the house kernel or cast consuming it. */

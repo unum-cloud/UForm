@@ -1091,7 +1091,7 @@ static case_result_t test_pool_parity() {
     config.block.max_segment_tokens = columns_k;
     config.rope_max_positions = columns_k;
     multimodal_batch_shape_t shape {rows_k, segments_k, columns_k};
-    auto [tower, make_tower_status] = encoder_tower_bf16_t::make(arena, config, shape, numerics);
+    auto [tower, make_tower_status] = encoder_tower_bf16_t::make(arena, config, shape, numerics, stream);
     if (!make_tower_status) {
         expect_true(false, "pool-parity tower make: {}", make_tower_status.description_);
         return {};

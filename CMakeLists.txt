@@ -93,7 +93,8 @@ set(UFORM_ROCM_ARCH
 )
 set(UFORM_METAL_ARCH
     ""
-    CACHE STRING "Apple GPU family the residency serves: empty for none, all, or one of apple7, apple9 and apple10"
+    CACHE STRING
+          "Apple GPU family the residency serves: empty for none, all when multiversioned, or apple7, apple9 or apple10"
 )
 option(UFORM_BUILD_TRAIN "Add the NVIDIA trainer, the mesh and the loaders, which link the CUDA libraries" OFF)
 option(UFORM_BUILD_LIBRARIES "Compile uform_static and uform_shared in the default build and install them" OFF)

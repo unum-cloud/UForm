@@ -301,10 +301,12 @@ struct encoder_tower_bf16_t {
 
     /** Allocate and plan the whole tower off @p arena — token / media entries, @c depth blocks,
      *  the attention pool, and the head — validating each present modality's patch count against
-     *  @p shape 's @c max_columns_per_row . Every part calls the kernels of @p numerics . */
+     *  @p shape 's @c max_columns_per_row . Every part calls the kernels of @p numerics , sized for
+     *  @p stream 's device. */
     [[nodiscard]] static expected<encoder_tower_bf16_t> make(gpu_arena_t& arena, encoder_tower_config_t config,
                                                              multimodal_batch_shape_t shape,
-                                                             gpu_numerics_t const& numerics) noexcept;
+                                                             gpu_numerics_t const& numerics,
+                                                             executor_stream_t const& stream) noexcept;
 
     /** One tower forward over @p batch — pure enqueue; every stash the backward reads is written
      *  along the way, including the per-token rotary @b (t,h,w) coordinates @ref coords_ derives fresh

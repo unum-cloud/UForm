@@ -68,7 +68,7 @@ static util::gpu_numerics_t gpu_numerics_of() noexcept {
     numerics.pack_size_bf16 = products_kit_t::pack_size_bf16;
     numerics.pack_bf16 = products_kit_t::pack_bf16;
     numerics.multiply_bf16 = products_kit_t::multiply_bf16;
-    numerics.multiply_workspace_size_bf16 = products_kit_t::multiply_workspace_size_bf16;
+    numerics.multiply_workspace_bf16 = products_kit_t::multiply_workspace_bf16;
     numerics.symmetric_bf16 = products_kit_t::symmetric_bf16;
     numerics.pack_size_e4m3 = products_kit_t::pack_size_e4m3;
     numerics.pack_e4m3 = products_kit_t::pack_e4m3;
@@ -612,8 +612,8 @@ struct device_budget_t {
     for (std::size_t member = 0; member != gpus; ++member) {
         [[maybe_unused]] util::status_t const gpu_scope = (placed.streams->stream(member)).bind();
         if (gpu_scope.failed()) return util::expected_t::fail(util::status_code_t::device_k, "Context entry failed");
-        auto [replica, status] = base_replica_t::make(placed.arenas[member], config, vertices_per_mesh,
-                                                      placed.numerics);
+        auto [replica, status] = base_replica_t::make(placed.arenas[member], config, vertices_per_mesh, placed.numerics,
+                                                      placed.streams->stream(member));
         if (!status) return util::expected_t::fail(std::move(status));
         if (placed.replicas.push_back(std::move(replica)) != util::status_code_t::success_k)
             return util::expected_t::fail(util::status_code_t::out_of_memory_k, "Replica table full");

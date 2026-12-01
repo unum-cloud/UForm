@@ -164,14 +164,16 @@ util::expected_t util::pack_weight_bf16(util::bf16r2_view_t weight, util::bf16r1
 
 util::expected<std::size_t> util::weight_gradient_workspace_bytes_bf16(std::size_t outputs, std::size_t inputs,
                                                                        std::size_t tokens,
-                                                                       util::gpu_numerics_t const& numerics) noexcept {
-    nk_size_t bytes = 0;
-    if (nk_status_t const status = numerics.multiply_workspace_size_bf16(outputs, inputs, tokens, &bytes);
+                                                                       util::gpu_numerics_t const& numerics,
+                                                                       util::executor_stream_t const& stream) noexcept {
+    nk_workspace_t workspace {};
+    if (nk_status_t const status = numerics.multiply_workspace_bf16(outputs, inputs, tokens, &workspace,
+                                                                    util::numkong_stream(stream));
         status != nk_success_k)
         return util::expected<std::size_t>::fail(util::status_code_t::device_k,
                                                  "weight gradient workspace sizing [{}x{}x{}] failed: {}", outputs,
                                                  inputs, tokens, nk_status_name(status));
-    return util::expected<std::size_t> {static_cast<std::size_t>(bytes)};
+    return util::expected<std::size_t> {static_cast<std::size_t>(workspace.fastest_bytes)};
 }
 
 util::expected_t util::weight_gradient_bf16(util::bf16r2_view_t output_grad, util::bf16r2_view_t input,

@@ -392,11 +392,11 @@ struct base_replica_t {
 
     /** Build the replica over the world-owned @p arena , publishing its parameter matrices into
      *  @ref weights in the same order on every replica. @p vertices_per_mesh sizes the contrastive
-     *  to-vertex column, and every component calls the kernels of @p numerics . Constructs no
-     *  stream or arena, and seeds nothing. */
+     *  to-vertex column, and every component calls the kernels of @p numerics , sized for
+     *  @p stream 's device. Constructs no stream or arena, and seeds nothing. */
     [[nodiscard]] static expected<base_replica_t> make(gpu_arena_t& arena, trainer_config_t const& config,
-                                                       std::size_t vertices_per_mesh,
-                                                       gpu_numerics_t const& numerics) noexcept;
+                                                       std::size_t vertices_per_mesh, gpu_numerics_t const& numerics,
+                                                       executor_stream_t const& stream) noexcept;
 
     /** Draw the keyed synthetic mixture into @ref batch — row partition and contents, pure
      *  functions of @c config.seed , @p data_epoch , and @p gpu_index_in_colocated_domain ,

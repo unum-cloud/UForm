@@ -86,11 +86,6 @@ static char const apple10_source_k[] = {
 #pragma clang diagnostic pop
 #endif
 
-/** @c MTLLanguageVersion3_1 , the first with @c bfloat , and @c MTLLanguageVersion4_0 , the first
- *  with tensor operations, which only the Apple10 library takes. */
-static constexpr util::metal_language_t language_3_1_k = util::metal_language_t::msl_3_1_k,
-                                        language_4_0_k = util::metal_language_t::msl_4_0_k;
-
 /** UForm's own kernels, in the order of @ref kernel_names_k . */
 enum class kernel_t : std::size_t {
     fill_layout_k,
@@ -402,15 +397,14 @@ struct metal_call_t {
     metal_context_t* context = nullptr;
     metal_launch_t launch;
 
-    /** Opens the call on @p stream 's queue for kernel @p name of @p source under @p language ,
-     *  whose pipeline the stream's kernel tables build on first use. */
-    [[nodiscard]] nk_status_t open(nk_stream_t stream, char const* source, char const* name,
-                                   util::metal_language_t language) noexcept {
+    /** Opens the call on @p stream 's queue for kernel @p name of @p source , whose pipeline the
+     *  stream's kernel tables build on first use. */
+    [[nodiscard]] nk_status_t open(nk_stream_t stream, char const* source, char const* name) noexcept {
         record = record_of_(stream);
         context = context_of_(stream);
         if (!context || !record->kernels) return nk_missing_gpu_k;
         metal_pipeline_state_t state;
-        if (record->kernels->pipeline(*context, record->ordinal, source, name, language, state).failed())
+        if (record->kernels->pipeline(*context, record->ordinal, source, name, state).failed())
             return nk_device_code_mismatch_k;
         launch = metal_launch_t {*context->api, queue_of_(*context, stream), state.pipeline};
         return launch ? nk_success_k : nk_device_code_mismatch_k;
@@ -438,12 +432,10 @@ struct metal_call_t {
         metal_send<void>(*launch.api, launch.encoder, "memoryBarrierWithScope:", buffers_scope_k);
     }
 
-    /** Switches the encoder to kernel @p name of @p source under @p language . */
-    [[nodiscard]] nk_status_t select(
-        char const* source, char const* name,
-        util::metal_language_t language) noexcept { // vendor-boundary: NumKong's C signature
+    /** Switches the encoder to kernel @p name of @p source . */
+    [[nodiscard]] nk_status_t select(char const* source, char const* name) noexcept {
         metal_pipeline_state_t state;
-        if (record->kernels->pipeline(*context, record->ordinal, source, name, language, state).failed())
+        if (record->kernels->pipeline(*context, record->ordinal, source, name, state).failed())
             return nk_device_code_mismatch_k;
         metal_send<void>(*launch.api, launch.encoder, "setComputePipelineState:", state.pipeline);
         return nk_success_k;
@@ -476,8 +468,7 @@ template <typename arguments_type_, std::size_t count_>
     static_assert(sizeof(arguments.addresses) / sizeof(u64_t) == count_, "Every operand has an address");
     if (groups == 0) return nk_success_k;
     metal_call_t call;
-    if (nk_status_t const opened = call.open(stream, metal_source_k, kernel_names_k[std::size_t(kernel)],
-                                             language_3_1_k);
+    if (nk_status_t const opened = call.open(stream, metal_source_k, kernel_names_k[std::size_t(kernel)]);
         opened != nk_success_k)
         return opened;
     for (std::size_t index = 0; index != count_; ++index)
@@ -519,8 +510,7 @@ template <typename arguments_type_, std::size_t count_>
  *  and B without bytes to read take C's address, as the record needs one.
  */
 [[nodiscard]] static nk_status_t cross_(char const* source,
-                                        util::metal_language_t language, // vendor-boundary: NumKong's C signature
-                                        std::size_t threads,             // vendor-boundary: NumKong's C signature
+                                        std::size_t threads, // vendor-boundary: NumKong's C signature
                                         char const* kernel, void const* a, void const* b,
                                         std::size_t b_offset, // vendor-boundary: NumKong's C signature
                                         f32_t* c, std::size_t rows_begin, std::size_t rows_end,
@@ -534,7 +524,7 @@ template <typename arguments_type_, std::size_t count_>
     if (rows_end <= rows_begin || column_count == 0) return nk_success_k;
     if (rows_end > 0xFFFFFFFFu || column_count > 0xFFFFFFFFu || depth > 0xFFFFFFFFu) return nk_unexpected_dimensions_k;
     metal_call_t call;
-    if (nk_status_t const opened = call.open(stream, source, kernel, language); opened != nk_success_k) return opened;
+    if (nk_status_t const opened = call.open(stream, source, kernel); opened != nk_success_k) return opened;
     nk_cross_arguments_metal_t arguments;
     if (!call.address(c, arguments.c)) return nk_device_memory_mismatch_k;
     arguments.a = arguments.b = arguments.c;
@@ -568,8 +558,7 @@ template <typename arguments_type_, std::size_t count_>
     std::size_t const values = padded_values_(depth, width, value_bytes);
     std::size_t const window = columns_end > columns_begin ? columns_end - columns_begin : 0;
     metal_call_t call;
-    if (nk_status_t const opened = call.open(stream, metal_source_k, kernel, language_3_1_k); opened != nk_success_k)
-        return opened;
+    if (nk_status_t const opened = call.open(stream, metal_source_k, kernel); opened != nk_success_k) return opened;
     nk_cross_pack_arguments_metal_t arguments;
     if (!call.address(packed, arguments.b_packed)) return nk_device_memory_mismatch_k;
     // An empty window reads no B, so B takes the pack's address
@@ -595,7 +584,6 @@ struct metal_products_launches;
 template <>
 struct metal_products_launches<metal_products_kit_t> {
     static constexpr char const* source_k = metal_source_k;
-    static constexpr util::metal_language_t language_k = language_3_1_k;
     static constexpr std::size_t threads_k = 256, bf16_width_k = 16, e4m3_width_k = 16;
     static constexpr char const* bf16_kernel_k = "nk_dots_bf16_metal_kernel_";
     static constexpr char const* e4m3_kernel_k = "nk_dots_e4m3_metal_kernel_";
@@ -605,7 +593,6 @@ struct metal_products_launches<metal_products_kit_t> {
 template <>
 struct metal_products_launches<apple9_products_kit_t> {
     static constexpr char const* source_k = apple9_source_k;
-    static constexpr util::metal_language_t language_k = language_3_1_k;
     static constexpr std::size_t threads_k = 128, bf16_width_k = 16, e4m3_width_k = 16;
     static constexpr char const* bf16_kernel_k = "nk_dots_bf16_apple9_kernel_";
     static constexpr char const* e4m3_kernel_k = "nk_dots_e4m3_apple9_kernel_";
@@ -615,7 +602,6 @@ struct metal_products_launches<apple9_products_kit_t> {
 template <>
 struct metal_products_launches<apple10_products_kit_t> {
     static constexpr char const* source_k = apple10_source_k;
-    static constexpr util::metal_language_t language_k = language_4_0_k;
     static constexpr std::size_t threads_k = 128, bf16_width_k = 32, e4m3_width_k = 64;
     static constexpr char const* bf16_kernel_k = "nk_dots_bf16_apple10_kernel_";
     static constexpr char const* e4m3_kernel_k = "nk_dots_e4m3_apple10_kernel_";
@@ -638,7 +624,7 @@ template <typename kit_type_, typename value_type_>
     std::size_t const row_bytes = padded_values_(depth, bf16_k ? launches_t::bf16_width_k : launches_t::e4m3_width_k,
                                                  sizeof(value_type_)) *
                                   sizeof(value_type_);
-    return cross_(launches_t::source_k, launches_t::language_k, launches_t::threads_k,
+    return cross_(launches_t::source_k, launches_t::threads_k,
                   bf16_k ? launches_t::bf16_kernel_k : launches_t::e4m3_kernel_k, a, packed, packed_header_bytes_k, c,
                   0, rows, columns, depth, depth * sizeof(value_type_), a_stride, row_bytes, c_stride, 0, stream);
 }
@@ -668,9 +654,9 @@ template <typename kit_type_>
                                             std::size_t result_stride, // vendor-boundary: NumKong's C signature
                                             std::size_t rows_begin, std::size_t rows_end, nk_stream_t stream) noexcept {
     using launches_t = metal_products_launches<kit_type_>;
-    return cross_(launches_t::source_k, launches_t::language_k, launches_t::threads_k, launches_t::bf16_kernel_k,
-                  vectors, vectors, 0, result, rows_begin, lesser_(rows_end, count), count, depth,
-                  depth * sizeof(nk_bf16_t), stride, stride, result_stride, 1, stream);
+    return cross_(launches_t::source_k, launches_t::threads_k, launches_t::bf16_kernel_k, vectors, vectors, 0, result,
+                  rows_begin, lesser_(rows_end, count), count, depth, depth * sizeof(nk_bf16_t), stride, stride,
+                  result_stride, 1, stream);
 }
 
 /** Defines the products kit @p kit_ through the launches above. */
@@ -729,7 +715,6 @@ uform_define_metal_products_(metal_products_kit_t)
 template <>
 struct metal_attention_launches<metal_attention_kit_t> {
     static constexpr char const* source_k = metal_source_k;
-    static constexpr util::metal_language_t language_k = language_3_1_k;
     static constexpr std::size_t backward_tile_k = 8, backward_threads_k = 256;
     static constexpr char const* bf16_kernel_k = "nk_attention_packed_bf16_metal_kernel_";
     static constexpr char const* e4m3_kernel_k = "nk_attention_packed_e4m3_metal_kernel_";
@@ -741,7 +726,6 @@ struct metal_attention_launches<metal_attention_kit_t> {
 template <>
 struct metal_attention_launches<apple9_attention_kit_t> {
     static constexpr char const* source_k = apple9_source_k;
-    static constexpr util::metal_language_t language_k = language_3_1_k;
     static constexpr std::size_t backward_tile_k = 32, backward_threads_k = 128;
     static constexpr char const* bf16_kernel_k = "nk_attention_packed_bf16_apple9_kernel_";
     static constexpr char const* e4m3_kernel_k = "nk_attention_packed_e4m3_apple9_kernel_";
@@ -753,7 +737,6 @@ struct metal_attention_launches<apple9_attention_kit_t> {
 template <>
 struct metal_attention_launches<apple10_attention_kit_t> {
     static constexpr char const* source_k = apple10_source_k;
-    static constexpr util::metal_language_t language_k = language_4_0_k;
     static constexpr std::size_t backward_tile_k = 32, backward_threads_k = 128;
     static constexpr char const* bf16_kernel_k = "nk_attention_packed_bf16_apple10_kernel_";
     static constexpr char const* e4m3_kernel_k = "nk_attention_packed_e4m3_apple10_kernel_";
@@ -785,8 +768,7 @@ struct metal_attention_launches<apple10_attention_kit_t> {
     metal_call_t call;
     char const* const first_kernel = tasks_begin == 0 ? "nk_attention_directory_metal_kernel_"
                                                       : "nk_attention_pack_metal_kernel_";
-    if (nk_status_t const opened = call.open(stream, metal_source_k, first_kernel, language_3_1_k);
-        opened != nk_success_k)
+    if (nk_status_t const opened = call.open(stream, metal_source_k, first_kernel); opened != nk_success_k)
         return opened;
     nk_attention_pack_arguments_metal_t arguments;
     std::size_t packed_bytes = 0, lengths_bytes = 0, key_bytes = 0, value_bytes = 0;
@@ -809,7 +791,7 @@ struct metal_attention_launches<apple10_attention_kit_t> {
     if (tasks_begin == 0) {
         if (!payload) return call.submit({1}, {32});
         call.then({1}, {32});
-        if (nk_status_t const selected = call.select(metal_source_k, "nk_attention_pack_metal_kernel_", language_3_1_k);
+        if (nk_status_t const selected = call.select(metal_source_k, "nk_attention_pack_metal_kernel_");
             selected != nk_success_k)
             return selected;
     }
@@ -851,8 +833,7 @@ template <typename kit_type_>
     tasks_end = lesser_(tasks_end, tasks);
     if (tasks_begin >= tasks_end || !depth) return nk_success_k;
     metal_call_t call;
-    if (nk_status_t const opened = call.open(stream, launches_t::source_k, kernel, launches_t::language_k);
-        opened != nk_success_k)
+    if (nk_status_t const opened = call.open(stream, launches_t::source_k, kernel); opened != nk_success_k)
         return opened;
     nk_attention_arguments_metal_t arguments;
     std::size_t packed_bytes = 0, offsets_bytes = 0;
@@ -877,14 +858,12 @@ template <typename kit_type_>
     std::size_t const key_value_bytes = depth * kv_heads * element_bytes * 2;
     if (workspace_bytes != 0 && split_bytes != 0 && packed_bytes / key_value_bytes >= 512) {
         if (!call.address(workspace, arguments.split)) return nk_device_memory_mismatch_k;
-        if (nk_status_t const selected = call.select(launches_t::source_k, split_kernel, launches_t::language_k);
-            selected != nk_success_k)
+        if (nk_status_t const selected = call.select(launches_t::source_k, split_kernel); selected != nk_success_k)
             return selected;
         call.bind(arguments);
         std::size_t const groups = lesser_(pairs, grid_axis_max_k / rows);
         call.then({groups, rows, 16}, {128});
-        if (nk_status_t const selected = call.select(launches_t::source_k, merge_kernel, launches_t::language_k);
-            selected != nk_success_k)
+        if (nk_status_t const selected = call.select(launches_t::source_k, merge_kernel); selected != nk_success_k)
             return selected;
         return call.submit({groups, rows, 1}, {32});
     }
@@ -923,8 +902,7 @@ template <typename kit_type_>
     if (tasks_begin >= tasks_end || !depth) return nk_success_k;
     std::size_t const rows = query_tokens * heads, gradient_row_bytes = kv_heads * depth * sizeof(f32_t);
     metal_call_t call;
-    if (nk_status_t const opened = call.open(stream, launches_t::source_k, launches_t::keys_kernel_k,
-                                             launches_t::language_k);
+    if (nk_status_t const opened = call.open(stream, launches_t::source_k, launches_t::keys_kernel_k);
         opened != nk_success_k)
         return opened;
     nk_attention_backward_arguments_metal_t arguments;
@@ -962,8 +940,7 @@ template <typename kit_type_>
     std::size_t const query_groups = lesser_(64, divide_round_up(rows / kv_heads, tile));
     std::size_t const keys_groups = key_groups ? key_groups : 1, queries_groups = query_groups ? query_groups : 1;
     call.then({lesser_(window, grid_axis_max_k / keys_groups), keys_groups, 1}, {launches_t::backward_threads_k});
-    if (nk_status_t const selected = call.select(launches_t::source_k, launches_t::queries_kernel_k,
-                                                 launches_t::language_k);
+    if (nk_status_t const selected = call.select(launches_t::source_k, launches_t::queries_kernel_k);
         selected != nk_success_k)
         return selected;
     return call.submit({lesser_(window, grid_axis_max_k / queries_groups), queries_groups, 1},
@@ -1074,8 +1051,7 @@ uform_define_metal_attention_(metal_attention_kit_t)
     if (rows == 0 || columns == 0) return nk_success_k;
     if (rows > 0xFFFFFFFFu || columns > 0xFFFFFFFFu) return nk_unexpected_dimensions_k;
     metal_call_t call;
-    if (nk_status_t const opened = call.open(stream, metal_source_k, up ? gated_kernel : ungated_kernel,
-                                             language_3_1_k);
+    if (nk_status_t const opened = call.open(stream, metal_source_k, up ? gated_kernel : ungated_kernel);
         opened != nk_success_k)
         return opened;
     nk_each_swiglu_arguments_metal_t arguments;
@@ -1107,8 +1083,7 @@ uform_define_metal_attention_(metal_attention_kit_t)
     if (rows > 0xFFFFFFFFu || groups > 0xFFFFFFFFu / elementwise_threads_k || columns > 0xFFFFFFFFu)
         return nk_unexpected_dimensions_k;
     metal_call_t call;
-    if (nk_status_t const opened = call.open(stream, metal_source_k, gamma ? scaled_kernel : unscaled_kernel,
-                                             language_3_1_k);
+    if (nk_status_t const opened = call.open(stream, metal_source_k, gamma ? scaled_kernel : unscaled_kernel);
         opened != nk_success_k)
         return opened;
     nk_each_rmsnorm_arguments_metal_t arguments;
@@ -1186,8 +1161,7 @@ nk_status_t ue::metal_elementwise_kit_t::cast( // vendor-boundary: NumKong's C s
                     reinterpret_cast<std::size_t>(from) | reinterpret_cast<std::size_t>(to), arguments))
         return nk_success_k;
     metal_call_t call;
-    if (nk_status_t const opened = call.open(stream, metal_source_k, "nk_cast_metal_kernel_", language_3_1_k);
-        opened != nk_success_k)
+    if (nk_status_t const opened = call.open(stream, metal_source_k, "nk_cast_metal_kernel_"); opened != nk_success_k)
         return opened;
     if (!call.address(from, arguments.from) || !call.address(to, arguments.to)) return nk_device_memory_mismatch_k;
     call.bind(arguments);
@@ -1208,7 +1182,7 @@ nk_status_t ue::metal_elementwise_kit_t::sum_f32( // vendor-boundary: NumKong's 
     std::size_t const chunks = divide_round_up(n, 16 / sizeof(f32_t));
     if (chunks > 0xFFFFFFFFu) return nk_unexpected_dimensions_k;
     metal_call_t call;
-    if (nk_status_t const opened = call.open(stream, metal_source_k, "nk_each_sum_f32_metal_kernel_", language_3_1_k);
+    if (nk_status_t const opened = call.open(stream, metal_source_k, "nk_each_sum_f32_metal_kernel_");
         opened != nk_success_k)
         return opened;
     nk_each_sum_arguments_metal_t arguments;
@@ -1276,8 +1250,7 @@ ue::metal_elementwise_kit_t::rope_bf16( // vendor-boundary: NumKong's C signatur
     if (!rows || !head_count || !depth) return nk_success_k;
     if (depth > 0xFFFFFFFFu) return nk_unexpected_dimensions_k;
     metal_call_t call;
-    if (nk_status_t const opened = call.open(stream, metal_source_k, "nk_attention_rope_bf16_metal_kernel_",
-                                             language_3_1_k);
+    if (nk_status_t const opened = call.open(stream, metal_source_k, "nk_attention_rope_bf16_metal_kernel_");
         opened != nk_success_k)
         return opened;
     nk_attention_rope_arguments_metal_t arguments;

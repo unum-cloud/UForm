@@ -13,7 +13,8 @@
  *    against 256 documents of 1024 tokens at width 128, each query attracting one document
  *    under ranked BCE.
  */
-#include <chrono> // `std::chrono::duration` — the CUDA-event windows
+#include <chrono>  // `std::chrono::duration` — the CUDA-event windows
+#include <utility> // `std::move`
 
 #include <cuda.h> // `cuInit`, `cuMemcpyHtoD`, `cuEventRecord`, `cuEventElapsedTime`
 
@@ -21,6 +22,7 @@
 #include "uform/train/contrastive_tokens.cuh"   // `contrastive_tokens_t`
 #include "uform/train/encoder_tower.hpp"        // `encoder_tower_bf16_t`
 #include "uform/utilities/types.hpp"            // `st::basic_vector`
+#include "uform/utilities/vram_device.hpp"      // `kernel_tables`
 
 #include "train/numerics.hpp" // `gpu_numerics_of`
 
@@ -48,6 +50,22 @@ inline constexpr util::u32_t rows_k = 8, columns_k = 256, segments_per_row_k = 2
 
 /** Segments of the batch, which are also the vertices of the contrastive row. */
 inline constexpr util::u32_t segments_k = rows_k * segments_per_row_k;
+
+/** The bench's stand-in for the library's GPU runtime, as the training tests' harness keeps one:
+ *  the CUDA driver table and the kernels its executors launch. */
+struct bench_gpu_t {
+    util::cuda_api_t cuda = util::cuda_api_t::load();
+    util::kernel_tables<util::cuda_module_t> cuda_kernels;
+
+    /** The ceiling a bench executor's scratch grows to, zero for none. */
+    std::size_t scratch_limit = 0;
+};
+
+/** An executor with one stream on GPU 0 over @p gpu , which a case binds before queuing on it. */
+[[nodiscard]] static util::expected<util::cuda_executor_t> spawn_bench_executor_(bench_gpu_t& gpu) noexcept {
+    int const devices[] = {0};
+    return util::cuda_executor_t::spawn(gpu.cuda, devices, {}, gpu, gpu.scratch_limit);
+}
 
 /** Uploads BFloat16 values in @b [-0.05,0.05) over @p device , keyed by @p salt . */
 [[nodiscard]] static util::expected_t upload_keyed_(std::span<util::bf16_t> device, util::u64_t seed,
@@ -105,13 +123,16 @@ static void time_windows(loop_t& loop, CUstream stream, launch_type_&& launch) n
 }
 
 /** One text-only tower forward to the pooled vertices and its backward from a keyed force. */
-static void tower_forward_backward(loop_t& loop, util::u64_t seed) {
-    auto [stream, make_stream_status] = util::gpu_stream_t::make(0);
-    if (!make_stream_status) return loop.fail(make_stream_status.description_.view());
-    util::switch_to_gpu_t gpu_scope {stream};
-    if (!gpu_scope.ok()) return loop.fail("context entry failed");
-    auto [arena, make_arena_status] = util::gpu_arena_t::make(0, 1ull << 30);
+static void tower_forward_backward(loop_t& loop, bench_gpu_t& gpu, util::u64_t seed) {
+    // The arena outlives the executor, whose destructor drains the stream that writes into it
+    util::gpu_arena_t arena;
+    auto [executor, spawn_status] = spawn_bench_executor_(gpu);
+    if (!spawn_status) return loop.fail(spawn_status.description_.view());
+    util::executor_stream_t& stream = executor.stream(0);
+    if (stream.bind().failed()) return loop.fail("context entry failed");
+    auto [made_arena, make_arena_status] = util::gpu_arena_t::make(0, 1ull << 30);
     if (!make_arena_status) return loop.fail(make_arena_status.description_.view());
+    arena = std::move(made_arena);
 
     encoder_tower_config_t config;
     config.vocabulary = 258;
@@ -125,7 +146,7 @@ static void tower_forward_backward(loop_t& loop, util::u64_t seed) {
     nk_capability_t capabilities = 0;
     if (nk_capabilities_enabled_cuda(0, &capabilities) != nk_success_k) return loop.fail("capability query failed");
     auto [tower, make_tower_status] = encoder_tower_bf16_t::make(arena, config, shape,
-                                                                 ut::gpu_numerics_of(capabilities));
+                                                                 ut::gpu_numerics_of(capabilities), stream);
     if (!make_tower_status) return loop.fail(make_tower_status.description_.view());
     st::basic_vector<util::differentiable_weights_t> weights;
     if (util::expected_t filled = tower.fill(weights); !filled) return loop.fail(filled.description_.view());
@@ -166,7 +187,7 @@ static void tower_forward_backward(loop_t& loop, util::u64_t seed) {
         return loop.fail(seeded.description_.view());
     if (util::expected_t packed = tower.pack_weights(stream); !packed) return loop.fail(packed.description_.view());
 
-    time_windows(loop, stream.get(), [&]() noexcept -> expected_t {
+    time_windows(loop, util::native_stream(stream), [&]() noexcept -> expected_t {
         util::expected_t ran = tower.forward(batch, util::bf16r2_span_t {vertices, segments_k, hidden_k}, stream);
         if (ran) ran = tower.backward(util::bf16r2_view_t {vertices_grad, segments_k, hidden_k}, {}, batch, stream);
         return ran;
@@ -174,13 +195,16 @@ static void tower_forward_backward(loop_t& loop, util::u64_t seed) {
 }
 
 /** One rank-local contrastive loss and its forces over self-edge relations. */
-static void contrastive_loss(loop_t& loop, util::u64_t seed) {
-    auto [stream, make_stream_status] = util::gpu_stream_t::make(0);
-    if (!make_stream_status) return loop.fail(make_stream_status.description_.view());
-    util::switch_to_gpu_t gpu_scope {stream};
-    if (!gpu_scope.ok()) return loop.fail("context entry failed");
-    auto [arena, make_arena_status] = util::gpu_arena_t::make(0, 1ull << 30);
+static void contrastive_loss(loop_t& loop, bench_gpu_t& gpu, util::u64_t seed) {
+    // The arena outlives the executor, whose destructor drains the stream that writes into it
+    util::gpu_arena_t arena;
+    auto [executor, spawn_status] = spawn_bench_executor_(gpu);
+    if (!spawn_status) return loop.fail(spawn_status.description_.view());
+    util::executor_stream_t& stream = executor.stream(0);
+    if (stream.bind().failed()) return loop.fail("context entry failed");
+    auto [made_arena, make_arena_status] = util::gpu_arena_t::make(0, 1ull << 30);
     if (!make_arena_status) return loop.fail(make_arena_status.description_.view());
+    arena = std::move(made_arena);
 
     contrastive_segments_config_t config;
     config.from_vertices_per_gpu = segments_k;
@@ -211,7 +235,7 @@ static void contrastive_loss(loop_t& loop, util::u64_t seed) {
     subgraph.to_vertices = util::bf16r2_view_t {tower, segments_k, hidden_k};
     subgraph.to_vertices_grad = util::f32r2_span_t {column_grad, segments_k, hidden_k};
 
-    time_windows(loop, stream.get(), [&]() noexcept -> expected_t {
+    time_windows(loop, util::native_stream(stream), [&]() noexcept -> expected_t {
         return loss(util::bf16r2_view_t {tower, segments_k, hidden_k}, {&subgraph, 1}, relations.view(),
                     contrastive_recipe_t {}, util::f32r1_span_t {loss_out, 1},
                     util::bf16r2_span_t {grad, segments_k, hidden_k}, stream);
@@ -219,17 +243,20 @@ static void contrastive_loss(loop_t& loop, util::u64_t seed) {
 }
 
 /** One single-GPU late-interaction loss and its forces at the reranker shape of the plan. */
-static void contrastive_tokens(loop_t& loop, util::u64_t seed) {
+static void contrastive_tokens(loop_t& loop, bench_gpu_t& gpu, util::u64_t seed) {
     constexpr util::u32_t queries_k = 256, query_tokens_k = 64, documents_k = 256, document_tokens_k = 1024,
                           width_k = 128;
     constexpr util::u32_t segments = queries_k + documents_k;
     constexpr util::u32_t head_rows = queries_k * query_tokens_k + documents_k * document_tokens_k;
-    auto [stream, make_stream_status] = util::gpu_stream_t::make(0);
-    if (!make_stream_status) return loop.fail(make_stream_status.description_.view());
-    util::switch_to_gpu_t gpu_scope {stream};
-    if (!gpu_scope.ok()) return loop.fail("context entry failed");
-    auto [arena, make_arena_status] = util::gpu_arena_t::make(0, 4ull << 30);
+    // The arena outlives the executor, whose destructor drains the stream that writes into it
+    util::gpu_arena_t arena;
+    auto [executor, spawn_status] = spawn_bench_executor_(gpu);
+    if (!spawn_status) return loop.fail(spawn_status.description_.view());
+    util::executor_stream_t& stream = executor.stream(0);
+    if (stream.bind().failed()) return loop.fail("context entry failed");
+    auto [made_arena, make_arena_status] = util::gpu_arena_t::make(0, 4ull << 30);
     if (!make_arena_status) return loop.fail(make_arena_status.description_.view());
+    arena = std::move(made_arena);
 
     contrastive_tokens_config_t config;
     config.segments_per_gpu = segments;
@@ -287,7 +314,7 @@ static void contrastive_tokens(loop_t& loop, util::u64_t seed) {
     contrastive_recipe_t recipe;
     recipe.inverse_temperature = 10.0f;
 
-    time_windows(loop, stream.get(), [&]() noexcept -> expected_t {
+    time_windows(loop, util::native_stream(stream), [&]() noexcept -> expected_t {
         return loss(util::bf16r2_view_t {vectors, head_rows, width_k},
                     util::u32r1_view_t {offsets_device, segments + 1u}, batch, relations.view(), recipe,
                     util::f32r1_span_t {loss_out, 1}, util::bf16r2_span_t {grad, head_rows, width_k}, stream);
@@ -301,8 +328,9 @@ int main(int argc, char** argv) {
     int device_count = 0;
     if (cuInit(0) != CUDA_SUCCESS || cuDeviceGetCount(&device_count) != CUDA_SUCCESS || device_count == 0)
         return fmt::println(stderr, "no GPU device"), 1;
-    bool const tower_failed = run(settings, "core.tower.forward_backward", tower_forward_backward, settings.seed);
-    bool const loss_failed = run(settings, "core.contrastive.loss", contrastive_loss, settings.seed);
-    bool const tokens_failed = run(settings, "core.contrastive.tokens", contrastive_tokens, settings.seed);
+    bench_gpu_t gpu;
+    bool const tower_failed = run(settings, "core.tower.forward_backward", tower_forward_backward, gpu, settings.seed);
+    bool const loss_failed = run(settings, "core.contrastive.loss", contrastive_loss, gpu, settings.seed);
+    bool const tokens_failed = run(settings, "core.contrastive.tokens", contrastive_tokens, gpu, settings.seed);
     return tower_failed || loss_failed || tokens_failed ? 1 : 0;
 }

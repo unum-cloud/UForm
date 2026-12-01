@@ -471,8 +471,8 @@ util::expected_t ut::save_weights(util::checkpoint_to_save_t& checkpoint, traine
 }
 
 util::expected<base_replica_t> base_replica_t::make(util::gpu_arena_t& arena, trainer_config_t const& config,
-                                                    std::size_t vertices_per_mesh,
-                                                    util::gpu_numerics_t const& numerics) noexcept {
+                                                    std::size_t vertices_per_mesh, util::gpu_numerics_t const& numerics,
+                                                    util::executor_stream_t const& stream) noexcept {
     using result_t = util::expected<base_replica_t>;
     multimodal_batch_shape_t const& shape = config.batch;
     util::u32_t const max_tokens = shape.max_rows_per_gpu * shape.max_columns_per_row;
@@ -486,7 +486,7 @@ util::expected<base_replica_t> base_replica_t::make(util::gpu_arena_t& arena, tr
             shape.video.tube_frames, shape.video.frame_stride);
 
     base_replica_t replica;
-    auto [tower, make_tower_status] = encoder_tower_bf16_t::make(arena, tower_config, shape, numerics);
+    auto [tower, make_tower_status] = encoder_tower_bf16_t::make(arena, tower_config, shape, numerics, stream);
     if (!make_tower_status) return result_t::fail(std::move(make_tower_status));
     replica.tower = std::move(tower);
     auto [batch, make_batch_status] = multimodal_batch_on_gpu_t::make(util::gpu_arena_alloc_t {arena}, shape);

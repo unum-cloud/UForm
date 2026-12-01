@@ -107,16 +107,14 @@ struct kernel_tables<metal_module_t> {
     struct pipeline_t {
         std::size_t device = 0;
         char const* source = nullptr; // vendor-boundary: the MSL source compiled
-        metal_language_t language = metal_language_t::msl_3_1_k;
-        char const* name = nullptr; // vendor-boundary: the literal the launch spelled, compared whole
+        char const* name = nullptr;   // vendor-boundary: the literal the launch spelled, compared whole
         metal_pipeline_state_t state;
     };
 
-    /** One compiled library: the device, the source and the version it was built under. */
+    /** One compiled library: the device and the source it was built from. */
     struct library_t {
         std::size_t device = 0;
         char const* source = nullptr; // vendor-boundary: the MSL source compiled
-        metal_language_t language = metal_language_t::msl_3_1_k;
         metal_module_t module;
     };
 
@@ -124,8 +122,8 @@ struct kernel_tables<metal_module_t> {
     inline static constexpr std::size_t pipelines_capacity_k = 1024, libraries_capacity_k = 64;
 
     /**
-     *  @brief Kernel @p name 's pipeline on device @p device of @p context from @p source under
-     *      @p language into @p into , built on first use.
+     *  @brief Kernel @p name 's pipeline on device @p device of @p context from @p source into
+     *      @p into , built on first use.
      *
      *  @par Statuses:
      *  - @c out_of_memory_k The tables are full.
@@ -135,26 +133,25 @@ struct kernel_tables<metal_module_t> {
     status_t pipeline(metal_context_t const& context, std::size_t device,
                       char const* source, // vendor-boundary: Metal reads C strings
                       char const* name,   // vendor-boundary: Metal reads C strings
-                      metal_language_t language, metal_pipeline_state_t& into) noexcept {
-        if (find_(device, source, name, language, into)) return {};
+                      metal_pipeline_state_t& into) noexcept {
+        if (find_(device, source, name, into)) return {};
         st::unique_lock<fu::fair_mutex_t> guard {compiling_};
-        if (find_(device, source, name, language, into)) return {};
+        if (find_(device, source, name, into)) return {};
         std::size_t const published = pipelines_count_;
         if (published == pipelines_capacity_k) return {status_code_t::out_of_memory_k, "The Metal pipelines are full"};
         metal_module_t const* library = nullptr;
         for (std::size_t index = 0; index != libraries_count_ && !library; ++index)
-            if (libraries_[index].device == device && libraries_[index].source == source &&
-                libraries_[index].language == language)
+            if (libraries_[index].device == device && libraries_[index].source == source)
                 library = &libraries_[index].module;
         if (!library) {
             if (libraries_count_ == libraries_capacity_k)
                 return {status_code_t::out_of_memory_k, "The Metal libraries are full"};
             library_t& built = libraries_[libraries_count_];
             bytes_view_t const text {reinterpret_cast<b8_t const*>(source), std::strlen(source) + 1};
-            auto [module, load_status] = metal_module_t::load(*context.api, context.device, text, language);
+            auto [module, load_status] = metal_module_t::load(*context.api, context.device, text);
             if (load_status.failed()) return load_status;
             built.module = std::move(module);
-            built.device = device, built.source = source, built.language = language;
+            built.device = device, built.source = source;
             library = &built.module;
             ++libraries_count_;
         }
@@ -164,7 +161,7 @@ struct kernel_tables<metal_module_t> {
         if (!built && context.family) return {status_code_t::device_k, "The device has no such Metal kernel"};
         if (!built) return {status_code_t::unsupported_k, "The device's simdgroups are not 32 lanes wide"};
         pipeline_t& entry = pipelines_[published];
-        entry.device = device, entry.source = source, entry.language = language, entry.name = name;
+        entry.device = device, entry.source = source, entry.name = name;
         entry.state = {
             built, static_cast<u32_t>(metal_send<std::size_t>(*context.api, built, "maxTotalThreadsPerThreadgroup"))};
         fu::standard_atomic_ref<std::size_t> {pipelines_count_}.store(published + 1, std::memory_order_release);
@@ -175,13 +172,12 @@ struct kernel_tables<metal_module_t> {
   private:
     /** Whether a published pipeline matches, which it then writes to @p into . */
     bool find_(std::size_t device, char const* source, char const* name, // vendor-boundary: C strings
-               metal_language_t language, metal_pipeline_state_t& into) const noexcept {
+               metal_pipeline_state_t& into) const noexcept {
         std::size_t const published = fu::standard_atomic_ref<std::size_t const> {pipelines_count_}.load(
             std::memory_order_acquire);
         for (std::size_t index = 0; index != published; ++index) {
             pipeline_t const& entry = pipelines_[index];
-            if (entry.device == device && entry.source == source && entry.language == language &&
-                std::strcmp(entry.name, name) == 0)
+            if (entry.device == device && entry.source == source && std::strcmp(entry.name, name) == 0)
                 return into = entry.state, true;
         }
         return false;

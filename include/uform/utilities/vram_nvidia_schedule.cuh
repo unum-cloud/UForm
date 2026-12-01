@@ -278,7 +278,7 @@ struct gpu_numerics_t {
     nk_dots_pack_size_punned_t pack_size_bf16 = nullptr;
     dots_pack_bf16_kernel_t pack_bf16 = nullptr;
     dots_packed_bf16_kernel_t multiply_bf16 = nullptr;
-    nk_dots_packed_workspace_size_punned_t multiply_workspace_size_bf16 = nullptr;
+    nk_dots_packed_workspace_punned_t multiply_workspace_bf16 = nullptr;
     dots_symmetric_bf16_kernel_t symmetric_bf16 = nullptr;
     nk_dots_pack_size_punned_t pack_size_e4m3 = nullptr;
     dots_pack_e4m3_kernel_t pack_e4m3 = nullptr;
@@ -438,12 +438,13 @@ __global__ void transpose_bf16_kernel(bf16r2_view_t source, bf16r2_span_t destin
                                           b8r1_span_t packed_transposed, gpu_numerics_t const& numerics,
                                           executor_stream_t& stream) noexcept;
 
-/** The workspace bytes @ref weight_gradient_bf16 takes for a @b [outputs,inputs] weight over
- *  @p tokens under @p numerics , where NumKong splits the token depth into slices it sums in
- *  a fixed order. */
+/** The workspace bytes @ref weight_gradient_bf16 runs fastest with for a @b [outputs,inputs] weight
+ *  over @p tokens under @p numerics on @p stream 's device, where NumKong splits the token depth
+ *  into slices it sums in a fixed order. */
 [[nodiscard]] expected<std::size_t> weight_gradient_workspace_bytes_bf16(std::size_t outputs, std::size_t inputs,
                                                                          std::size_t tokens,
-                                                                         gpu_numerics_t const& numerics) noexcept;
+                                                                         gpu_numerics_t const& numerics,
+                                                                         executor_stream_t const& stream) noexcept;
 
 /**
  *  @brief One weight gradient @c dW=dYᵀ · X : transposes @p output_grad and @p input with token

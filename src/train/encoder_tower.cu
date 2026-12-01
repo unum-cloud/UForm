@@ -456,7 +456,8 @@ static util::expected_t project_media_weight_grads(
 
 util::expected<encoder_tower_bf16_t> encoder_tower_bf16_t::make(util::gpu_arena_t& arena, encoder_tower_config_t config,
                                                                 multimodal_batch_shape_t shape,
-                                                                util::gpu_numerics_t const& numerics) noexcept {
+                                                                util::gpu_numerics_t const& numerics,
+                                                                util::executor_stream_t const& stream) noexcept {
     using result_t = util::expected<encoder_tower_bf16_t>;
     if (config.depth == 0)
         return result_t::fail(util::status_code_t::invalid_argument_k, "A tower needs at least one block");
@@ -653,7 +654,7 @@ util::expected<encoder_tower_bf16_t> encoder_tower_bf16_t::make(util::gpu_arena_
         return result_t::fail(util::status_code_t::out_of_memory_k, "block table allocation failed ({})", config.depth);
     util::u32_t const entry_scalars[3] = {image_patch_scalars, video_tube_scalars, audio_frame_scalars};
     auto [scratch, make_scratch_status] = transformer_scratch_t::make(arena, config.block, entry_scalars,
-                                                                      config.token_width, numerics);
+                                                                      config.token_width, numerics, stream);
     if (!make_scratch_status) return result_t::fail(std::move(make_scratch_status));
     tower.scratch_ = std::make_unique<transformer_scratch_t>(std::move(scratch));
     for (util::u32_t layer_index = 0; layer_index != config.depth; ++layer_index) {

@@ -28,6 +28,10 @@ endif ()
 if (UFORM_METAL_ARCH AND NOT UFORM_METAL_ARCH MATCHES "^(all|apple7|apple9|apple10)$")
     message(FATAL_ERROR "UFORM_METAL_ARCH takes all or one family like apple9, not `${UFORM_METAL_ARCH}`")
 endif ()
+# NumKong embeds one Apple family's kernels in a monoversioned build, so `all` needs every class kept.
+if (UFORM_METAL_ARCH STREQUAL "all" AND NOT UFORM_MULTIVERSIONED)
+    message(FATAL_ERROR "UFORM_METAL_ARCH=all requires UFORM_MULTIVERSIONED=ON; name one family like apple9")
+endif ()
 # NumKong's Metal objects read the Apple SDK, so only an Apple platform builds the residency.
 if (UFORM_METAL_ARCH AND NOT APPLE)
     message(FATAL_ERROR "UFORM_METAL_ARCH builds the Apple residency, which needs an Apple platform")
