@@ -18,6 +18,10 @@
  */
 #pragma once
 
+#if defined(UFORM_HEADER_ONLY) && UFORM_HEADER_ONLY
+#error "The UForm C++ SDK links the library; link uform::cpp, not uform::header"
+#endif
+
 #include <cstddef> // `std::size_t`
 #include <cstdint> // `std::uint8_t`, `std::uint32_t`
 

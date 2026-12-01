@@ -83,6 +83,7 @@ if (PROJECT_IS_TOP_LEVEL AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/.git")
 endif ()
 
 option(UFORM_INSTALL "Install the C headers, libraries and CMake package" ${PROJECT_IS_TOP_LEVEL})
+option(UFORM_INSTALL_HEADER "Install include/uform/ and export uform::header" OFF)
 set(UFORM_CUDA_ARCH
     ""
     CACHE STRING "NVIDIA code the residency and every CUDA unit build for: empty for none, all, native or one"
@@ -248,7 +249,21 @@ if (UFORM_BUILD_STUB)
     add_subdirectory(src_stub)
 endif ()
 add_subdirectory(c)
-# The header-only C++ SDK over the C headers, with the suites that test it against the engine and the stand-in.
+# The header-only engine in `include/uform/`, whose installed target leaves the siblings' headers to the consumer.
+add_library(uform_engine_ INTERFACE)
+target_include_directories(
+    uform_engine_ INTERFACE $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>
+                            $<BUILD_INTERFACE:${PROJECT_BINARY_DIR}/generated>
+)
+target_link_libraries(uform_engine_ INTERFACE numkong::header forkunion::header stringzilla::header smashtable::header)
+add_library(uform_header INTERFACE)
+add_library(uform::header ALIAS uform_header)
+set_target_properties(uform_header PROPERTIES EXPORT_NAME header)
+target_include_directories(uform_header INTERFACE $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
+target_link_libraries(uform_header INTERFACE uform_abi $<BUILD_INTERFACE:uform_engine_>)
+target_compile_definitions(uform_header INTERFACE UFORM_HEADER_ONLY=1)
+target_compile_features(uform_header INTERFACE cxx_std_23)
+# The C++ SDK over the C headers and the libraries, with the suites that test it against the engine and the stand-in.
 add_subdirectory(cpp)
 # The C library as SwiftPM links it: an XCFramework on Apple platforms and an SE-0482 artifact bundle elsewhere, packed
 # by NumKong's script beside the C headers and a module map over their umbrella. Each build adds its target to the
@@ -304,11 +319,11 @@ if (UFORM_BUILD_NODE)
     add_subdirectory(javascript)
 endif ()
 
-# The C headers and the header-only engine always install, and the libraries only where the default build compiles
-# them, with the C++ SDK that links the archive.
+# The C headers always install, and the libraries only where the default build compiles them, with the C++ SDK that
+# links the archive.
 if (UFORM_BUILD_LIBRARIES)
-    set(uform_install_sdk_targets_ uform_abi uform_header uform_cpp ${uform_libraries_})
+    set(uform_install_sdk_targets_ uform_abi uform_cpp ${uform_libraries_})
 else ()
-    set(uform_install_sdk_targets_ uform_abi uform_header)
+    set(uform_install_sdk_targets_ uform_abi)
 endif ()
 include(cmake/uform_install.cmake)

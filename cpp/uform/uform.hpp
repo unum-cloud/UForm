@@ -11,6 +11,10 @@
  */
 #pragma once
 
+#if defined(UFORM_HEADER_ONLY) && UFORM_HEADER_ONLY
+#error "The UForm C++ SDK links the library; link uform::cpp, not uform::header"
+#endif
+
 #include "uform/types.hpp" // `status_t`, `expected`, `deferred`, `awaiter`, `executor_t`, `arena_t`, `gathered`
 
 #include "uform/encode.hpp" // `encoded_t`, `encode_outputs_t`, `text_encode_config_t`, `text_choose_config_t`

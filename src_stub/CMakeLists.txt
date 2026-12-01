@@ -4,7 +4,7 @@
 # references, and nothing else - no NumKong, no CUDA - so it sets by hand the few properties consumers depend on. The
 # one runtime it resolves is the platform's threads, since a caller may wait on another thread's deferred call.
 #
-# The file names match what `c/` produces - `libuform_shared` and `libuform_static` - and land in a directory of their
+# The file names match what `src/` produces - `libuform_shared` and `libuform_static` - and land in a directory of their
 # own, so a suite chooses an implementation with one `-L` and the two libraries can never shadow one another.
 set(uform_stub_sources_ types.cpp model.cpp encode.cpp train.cpp)
 

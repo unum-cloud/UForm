@@ -52,7 +52,7 @@ const ENGINE: Implementation = Implementation {
     feature: "static",
     options: &[],
     target: "uform_static",
-    directory: "c",
+    directory: "src",
     library: "uform_static",
     dependencies: &["turbojpeg", "png", "webp", "avformat", "avcodec", "avutil", "swresample", "swscale"],
     frameworks: &[],

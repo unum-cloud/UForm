@@ -57,16 +57,23 @@ if (UFORM_INSTALL)
         DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
         COMPONENT sdk
     )
-    install(
-        DIRECTORY "${PROJECT_SOURCE_DIR}/include/uform"
-        DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
-        COMPONENT sdk
-    )
-    install(
-        FILES "${PROJECT_BINARY_DIR}/generated/uform_features.h"
-        DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
-        COMPONENT sdk
-    )
+    if (UFORM_INSTALL_HEADER)
+        install(
+            DIRECTORY "${PROJECT_SOURCE_DIR}/include/uform"
+            DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
+            COMPONENT sdk
+        )
+        install(
+            FILES "${PROJECT_BINARY_DIR}/generated/uform_features.h"
+            DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
+            COMPONENT sdk
+        )
+        install(
+            TARGETS uform_header
+            EXPORT uformTargets
+            COMPONENT sdk
+        )
+    endif ()
     if (IS_DIRECTORY "${PROJECT_SOURCE_DIR}/cpp/uform")
         install(
             DIRECTORY "${PROJECT_SOURCE_DIR}/cpp/uform"

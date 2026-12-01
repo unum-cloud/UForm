@@ -18,7 +18,7 @@ The package includes the headers of its own module's `c/` folder and links `libu
 
 ```sh
 cmake --preset library && cmake --build --preset library --target uform_static
-export CGO_LDFLAGS="-L$PWD/build_library/c -lturbojpeg -lpng -lwebp -lavformat -lavcodec -lavutil -lswresample -lswscale"
+export CGO_LDFLAGS="-L$PWD/build_library/src -lturbojpeg -lpng -lwebp -lavformat -lavcodec -lavutil -lswresample -lswscale"
 ```
 
 The archive carries UForm and its bundled libraries, while the system image, video and audio codecs its host decoders call stay shared libraries, which cgo links by name as Rust's `build.rs` does; the stand-in needs none of them.

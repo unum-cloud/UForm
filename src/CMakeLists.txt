@@ -1,4 +1,4 @@
-# `uform_host` → the verbs and handles every build carries, compiled once into objects that `c/` assembles into
+# `uform_host` → the verbs and handles every build carries, compiled once into objects this file assembles into
 # `uform_static` and `uform_shared`. `src/`, `include/` and `c/` are its include roots, so sources include
 # `"uform/utilities/vram_nvidia_schedule.cuh"`, `"uform/types.h"` and the flat `"lib.hpp"`. Only `UFORM_EXPORT` symbols leave the shared
 # library.
@@ -560,7 +560,7 @@ if (UFORM_BUILD_TRAIN)
     # objects name the encoder's variants, so the archive carries them too.
     target_link_libraries(uform_train PRIVATE uform_host ${uform_encoder_variants_})
 
-    # `train.cpp` → the training verbs, which `c/` links into both library flavors. They hold the composition by
+    # `train.cpp` → the training verbs, which join both library flavors below. They hold the composition by
     # value, so they compile as CUDA like the composition itself.
     add_library(uform_nvidia_train OBJECT train.cpp)
     set_source_files_properties(train.cpp PROPERTIES LANGUAGE CUDA)
@@ -623,5 +623,123 @@ if (UFORM_BUILD_TRAIN)
     target_link_libraries(uform_datasets PUBLIC uform::train uform::loaders)
 endif ()
 
+
+# Both library flavors take the objects compiled above rather than compiling a boundary of their own.
+#
+# The shared flavor links the object libraries and inherits their dependencies; the archive takes the objects
+# themselves, since an archive links nothing - and linking a library instead would drop every symbol nothing inside
+# referenced, which is the entire C interface. For the same reason the archive carries its dependencies' objects, so
+# no consumer hunts yyjson, NumKong or StringZilla archives out of the dependency tree to link one of ours.
+# Without `UFORM_BUILD_LIBRARIES`, the libraries build only for the targets that link them
+if (NOT UFORM_BUILD_LIBRARIES)
+    set(uform_library_exclusion_ EXCLUDE_FROM_ALL)
+endif ()
+# WASI SDK's `libc++.a` is not position-independent, so WASI builds the static flavor alone.
+if (CMAKE_SYSTEM_NAME STREQUAL "WASI")
+    set(uform_libraries_ uform_static)
+else ()
+    add_library(uform_shared SHARED ${uform_library_exclusion_})
+    add_library(uform::shared ALIAS uform_shared)
+    set_target_properties(uform_shared PROPERTIES EXPORT_NAME shared)
+    # The encoder's variants follow `uform_host`, so the baseline's copy of an inline function they share comes first.
+    target_link_libraries(uform_shared PRIVATE uform_host ${uform_encoder_variants_})
+    target_link_libraries(uform_shared PUBLIC uform_abi PRIVATE $<BUILD_INTERFACE:uform_engine_>)
+    if (TARGET uform_nvidia_train)
+        target_link_libraries(uform_shared PRIVATE uform_nvidia_train uform::train)
+    endif ()
+    # A consumer of the shared library imports its symbols on Windows, where the archive needs no such marking.
+    target_compile_definitions(uform_shared INTERFACE UFORM_SHARED=1)
+    # The archives it links, NumKong's, ForkUnion's and yyjson's among them, were compiled with default visibility, and
+    # the standard library headers declare their templates visible, so only the linker can keep those symbols in.
+    if (APPLE)
+        target_link_options(uform_shared PRIVATE "LINKER:-exported_symbol,_uform_*")
+    elseif (CMAKE_SYSTEM_NAME MATCHES "^(Linux|Android|FreeBSD)$")
+        file(WRITE "${PROJECT_BINARY_DIR}/uform_shared.map" "{\n  global: uform_*;\n  local: *;\n};\n")
+        target_link_options(uform_shared PRIVATE "LINKER:--version-script=${PROJECT_BINARY_DIR}/uform_shared.map")
+    endif ()
+    # `SOVERSION` carries the major alone, the only break the C ABI admits.
+    set_target_properties(uform_shared PROPERTIES VERSION ${PROJECT_VERSION} SOVERSION ${PROJECT_VERSION_MAJOR})
+    set(uform_libraries_ uform_static uform_shared)
+endif ()
+set(uform_variant_objects_)
+foreach (library_ IN LISTS uform_encoder_variants_)
+    list(APPEND uform_variant_objects_ $<TARGET_OBJECTS:${library_}>)
+endforeach ()
+add_library(
+    uform_static STATIC
+    ${uform_library_exclusion_}
+    $<TARGET_OBJECTS:uform_host>
+    ${uform_variant_objects_}
+    $<TARGET_OBJECTS:yyjson>
+    $<TARGET_OBJECTS:numkong_static>
+    $<TARGET_OBJECTS:stringzilla_static>
+    $<TARGET_OBJECTS:forkunion_static>
+)
+add_library(uform::static ALIAS uform_static)
+set_target_properties(uform_static PROPERTIES EXPORT_NAME static)
+target_link_libraries(uform_static PUBLIC uform_abi PRIVATE $<BUILD_INTERFACE:uform_engine_>)
+# The system codecs the host decoders call stay shared libraries, which an archive can only name to its consumers.
+if (UFORM_WITH_CODECS)
+    target_link_libraries(
+        uform_static
+        INTERFACE "${UFORM_TURBOJPEG_LIBRARY}"
+                  PNG::PNG
+                  "${UFORM_WEBP_LIBRARY}"
+                  "${UFORM_AVFORMAT_LIBRARY}"
+                  "${UFORM_AVCODEC_LIBRARY}"
+                  "${UFORM_AVUTIL_LIBRARY}"
+                  "${UFORM_SWRESAMPLE_LIBRARY}"
+                  "${UFORM_SWSCALE_LIBRARY}"
+    )
+endif ()
+# NumKong compiles each GPU generation into an object library of its own beside its archive's objects, which the
+# archive therefore takes one by one, naming to its consumers the vendor runtime those units launch through.
+foreach (
+    numkong_unit_ IN
+    ITEMS cuda
+          ampere
+          ada
+          hopper
+          blackwell
+          blackwellrtx
+          blackwellultra
+          rocm
+          cdna3
+          cdna4
+          cdna5
+          metal
+)
+    if (TARGET numkong_${numkong_unit_}_)
+        target_sources(uform_static PRIVATE $<TARGET_OBJECTS:numkong_${numkong_unit_}_>)
+    endif ()
+endforeach ()
+if (TARGET numkong_cuda_)
+    target_link_libraries(uform_static INTERFACE CUDA::cudart)
+endif ()
+if (TARGET numkong_rocm_)
+    target_link_libraries(uform_static INTERFACE hip::host)
+endif ()
+if (TARGET numkong_metal_)
+    target_link_libraries(uform_static INTERFACE "-framework Metal" "-framework Foundation")
+endif ()
+# Each GPU vendor's variants join both flavors above and open that vendor's driver at first use, linking none.
+if (TARGET uform_encoder_vram_nvidia_variants OR TARGET uform_encoder_vram_amd_variants)
+    target_link_libraries(uform_static INTERFACE ${CMAKE_DL_LIBS})
+endif ()
+# The training verbs join both flavors with UFORM_BUILD_TRAIN, and the archive names the training stack to its
+# consumers.
+if (TARGET uform_nvidia_train)
+    target_sources(uform_static PRIVATE $<TARGET_OBJECTS:uform_nvidia_train>)
+    target_link_libraries(uform_static INTERFACE $<BUILD_INTERFACE:uform::train>)
+endif ()
+set_target_properties(
+    ${uform_libraries_}
+    PROPERTIES LINKER_LANGUAGE CXX
+               C_VISIBILITY_PRESET hidden
+               CXX_VISIBILITY_PRESET hidden
+               VISIBILITY_INLINES_HIDDEN ON
+)
+
+
 # Objects never travel through another object library, so every consumer of `uform_host` names the variants too.
-return(PROPAGATE uform_encoder_variants_)
+return(PROPAGATE uform_encoder_variants_ uform_libraries_)

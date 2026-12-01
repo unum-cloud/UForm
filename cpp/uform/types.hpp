@@ -13,6 +13,10 @@
  */
 #pragma once
 
+#if defined(UFORM_HEADER_ONLY) && UFORM_HEADER_ONLY
+#error "The UForm C++ SDK links the library; link uform::cpp, not uform::header"
+#endif
+
 #if !(__cplusplus >= 202302L || (defined(_MSVC_LANG) && _MSVC_LANG > 202002L))
 #error "UForm requires C++23 or later"
 #endif

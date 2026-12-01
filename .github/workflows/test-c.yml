@@ -178,8 +178,8 @@ jobs:
           cmake --build --preset linux_cuda_rocm
       - name: Check Its Direct Dependencies
         run: |
-          readelf -d build_linux_cuda_rocm/c/libuform_shared.so
-          ! readelf -d build_linux_cuda_rocm/c/libuform_shared.so |
+          readelf -d build_linux_cuda_rocm/src/libuform_shared.so
+          ! readelf -d build_linux_cuda_rocm/src/libuform_shared.so |
             grep -E 'NEEDED.*\[(libcuda|libcublas|libcublasLt|libcufile|libnccl|libnvjpeg|libnppc)\.'
 
   # Compile-only: each machine profile builds the C library for one CPU class and one GPU code, the Arm ones on Arm

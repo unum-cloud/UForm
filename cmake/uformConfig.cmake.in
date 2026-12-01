@@ -7,3 +7,25 @@ if (@UFORM_WITH_CODECS@ AND @UFORM_BUILD_LIBRARIES@)
     find_dependency(PNG)
 endif ()
 include("${CMAKE_CURRENT_LIST_DIR}/uformTargets.cmake")
+
+# An installed `uform::header` compiles the engine inline, so asking for it brings the siblings' header trees it includes.
+if (TARGET uform::header AND "header" IN_LIST uform_FIND_COMPONENTS)
+    find_dependency(numkong COMPONENTS header)
+    find_dependency(forkunion COMPONENTS header)
+    find_dependency(stringzilla COMPONENTS header)
+    find_dependency(smashtable)
+    set_property(
+        TARGET uform::header APPEND PROPERTY INTERFACE_LINK_LIBRARIES numkong::header forkunion::header stringzilla::header
+                                             smashtable::header
+    )
+endif ()
+
+# Flavors as components, so `COMPONENTS header` fails at configure time where the install left `include/uform/` out.
+foreach (uform_flavor_ abi cpp header static shared)
+    if (TARGET uform::${uform_flavor_})
+        set(uform_${uform_flavor_}_FOUND TRUE)
+    endif ()
+endforeach ()
+unset(uform_flavor_)
+
+check_required_components(uform)
