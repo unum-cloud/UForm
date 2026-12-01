@@ -5,16 +5,15 @@
 set -euo pipefail
 version=$(cat VERSION)
 name=uform_docs_$version out=build/uform_docs_$version
-# Rustdoc's JSON is unstable, and `rust-version` needs 1.100, which reaches stable on 2026-11-12.
-toolchain=${UFORM_RUST_TOOLCHAIN:-beta-2026-10-18}
 rm -rf "$out" && mkdir -p "$out"/{doxygen,headers,python,rust,swift,javascript,mojo} build/docs-scratch/library
 
 rm -rf build/xml && (cd docs && doxygen conf.dox) && cp -r build/xml/. "$out/doxygen"
 git ls-files ':(glob)c/uform/*.h' | xargs cp --parents -t "$out/headers"
 griffe dump uform --search python --no-inspection --docstyle google --full --output "$out/python/uform.json"
 cp python/uform/lib.pyi "$out/python/"
+# Stable 1.100 emits rustdoc's JSON only behind `-Z unstable-options`, so this one step bootstraps it.
 UFORM_LIBRARY_DIR=$PWD/build/docs-scratch/library RUSTC_BOOTSTRAP=1 \
-    cargo +"$toolchain" rustdoc --lib -- -Z unstable-options --output-format json
+    cargo rustdoc --lib -- -Z unstable-options --output-format json
 cp "${CARGO_TARGET_DIR:-target}/doc/uform.json" "$out/rust/"
 # CMake writes this module map only into a Swift artifact; here it points at the checkout's headers instead.
 printf 'module UFormC {\n    header "../../c/uform/uform.h"\n    export *\n}\n' > build/docs-scratch/module.modulemap
