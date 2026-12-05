@@ -8,6 +8,7 @@
 #include <cstring> // `std::memcpy` — the length prefix and the tensor bytes
 
 #include <charconv> // `std::from_chars` — the step metadata parse
+#include <limits>   // `std::numeric_limits` — the stride and size bounds
 #include <utility>  // `std::move`
 
 #include <yyjson.h> // the safetensors JSON header — exceptions-free C
@@ -147,13 +148,26 @@ namespace util = unum::uform::utilities;
         if (rank == 0 || rank > 2)
             return util::expected_t::fail(util::status_code_t::unsupported_k,
                                           "{} is rank-{} — this cell stores rank-1/2", key_text, rank);
-        util::u64_t const cols = yyjson_get_uint(yyjson_arr_get(shape, rank - 1));
-        util::u64_t const rows = rank == 2 ? yyjson_get_uint(yyjson_arr_get(shape, 0)) : 1;
+        yyjson_val* const cols_value = yyjson_arr_get(shape, rank - 1);
+        yyjson_val* const rows_value = rank == 2 ? yyjson_arr_get(shape, 0) : nullptr;
+        if (!yyjson_is_uint(cols_value) || (rank == 2 && !yyjson_is_uint(rows_value)))
+            return util::expected_t::fail(util::status_code_t::invalid_argument_k,
+                                          "{} has a negative or non-integer shape axis", key_text);
+        util::u64_t const cols = yyjson_get_uint(cols_value);
+        util::u64_t const rows = rank == 2 ? yyjson_get_uint(rows_value) : 1;
 
         yyjson_val* offsets = yyjson_obj_get(value, "data_offsets");
-        util::u64_t const begin = yyjson_get_uint(yyjson_arr_get(offsets, 0));
-        util::u64_t const end = yyjson_get_uint(yyjson_arr_get(offsets, 1));
-        bool const in_bounds = begin <= end && end <= payload_bytes && begin % scalar_size == 0;
+        yyjson_val* const begin_value = yyjson_arr_get(offsets, 0);
+        yyjson_val* const end_value = yyjson_arr_get(offsets, 1);
+        if (yyjson_arr_size(offsets) != 2 || !yyjson_is_uint(begin_value) || !yyjson_is_uint(end_value))
+            return util::expected_t::fail(util::status_code_t::invalid_argument_k, "{} misses valid data_offsets",
+                                          key_text);
+        util::u64_t const begin = yyjson_get_uint(begin_value);
+        util::u64_t const end = yyjson_get_uint(end_value);
+        // A view's row stride must fit `std::ptrdiff_t` even when the tensor holds no bytes.
+        util::u64_t const ptrdiff_max = static_cast<util::u64_t>((std::numeric_limits<std::ptrdiff_t>::max)());
+        bool const in_bounds = begin <= end && end <= payload_bytes && begin % scalar_size == 0 &&
+                               end - begin <= ptrdiff_max && rows <= ptrdiff_max && cols <= ptrdiff_max / scalar_size;
         util::u64_t const scalars = (end - begin) / scalar_size;
         bool const shaped = (end - begin) % scalar_size == 0 &&
                             (cols ? scalars % cols == 0 && scalars / cols == rows : scalars == 0);
@@ -165,7 +179,7 @@ namespace util = unum::uform::utilities;
         util::checkpoint_entry_t entry;
         if (util::expected_t owned = own_text_(entry.name, key_text); !owned) return owned;
         entry.dtype = scalar_type;
-        entry.rows = static_cast<std::size_t>(rows); // In bounds of a mapped payload, so 32-bit wasm fits it too.
+        entry.rows = static_cast<std::size_t>(rows);
         entry.cols = static_cast<std::size_t>(cols);
         entry.byte_offset = static_cast<std::size_t>(begin);
         if (st::failed(entries.push_back(std::move(entry))))
@@ -332,16 +346,18 @@ util::expected<util::checkpoint_to_load_t> util::checkpoint_to_load_t::view(util
     // The parse scratch holds a copy of the header up front and the yyjson pool behind it — one
     // allocation, released once the tables are indexed.
     st::basic_vector<char> scratch;
-    std::size_t const pool_bytes = yyjson_read_max_memory_usage(header_length, 0);
-    if (st::failed(scratch.resize(st::assume_uninitialized, header_length + pool_bytes)))
+    std::size_t const header_size = static_cast<std::size_t>(header_length);
+    std::size_t const pool_bytes = yyjson_read_max_memory_usage(header_size, 0);
+    if (pool_bytes > (std::numeric_limits<std::size_t>::max)() - header_size ||
+        st::failed(scratch.resize(st::assume_uninitialized, header_size + pool_bytes)))
         return loaded_t::fail(util::status_code_t::out_of_memory_k, "header staging failed ({} bytes)",
                               header_length + pool_bytes);
-    std::memcpy(scratch.data(), buffer.data() + sizeof(header_length), header_length);
+    std::memcpy(scratch.data(), buffer.data() + sizeof(header_length), header_size);
     yyjson_alc pool;
-    if (!yyjson_alc_pool_init(&pool, scratch.data() + header_length, pool_bytes))
+    if (!yyjson_alc_pool_init(&pool, scratch.data() + header_size, pool_bytes))
         return loaded_t::fail(util::status_code_t::out_of_memory_k, "parse pool setup failed ({} bytes)", pool_bytes);
     util::checkpoint_to_load_t loaded;
-    std::span<char> const header {scratch.data(), static_cast<std::size_t>(header_length)};
+    std::span<char> const header {scratch.data(), header_size};
     if (util::expected_t parsed = read_header_(header, &pool, payload_bytes, loaded.entries_, loaded.metadata_);
         !parsed)
         return loaded_t::fail(std::move(parsed));
@@ -355,7 +371,7 @@ util::expected<util::checkpoint_to_load_t> util::checkpoint_to_load_t::view(util
                 loaded.index_.upsert(st::mapping<util::u64_t, util::u32_t> {key, static_cast<util::u32_t>(position)})))
             return loaded_t::fail(util::status_code_t::out_of_memory_k, "No room to grow the entry index");
     }
-    loaded.payload_ = buffer.subspan(sizeof(header_length) + header_length);
+    loaded.payload_ = buffer.subspan(sizeof(header_length) + header_size);
     return loaded_t {std::move(loaded)};
 }
 

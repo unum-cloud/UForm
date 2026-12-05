@@ -33,6 +33,7 @@
 #include <cstring> // `std::strlen`, `std::memset`
 
 #include <algorithm>  // `std::equal`
+#include <array>      // `std::array`
 #include <filesystem> // `std::filesystem::exists`, `std::filesystem::remove` — the round trip's files
 #include <limits>     // `std::numeric_limits` — a mismatched non-finite lane's difference
 #include <span>       // `std::span` — the Rust dumps' destination
@@ -560,6 +561,25 @@ static void test_checkpoint_round_trip(checkpoint_to_load_t const& checkpoint, s
     std::filesystem::remove(path, ignored);
 }
 
+/** Rejects safetensors headers whose shape axes or data offsets are negative, non-integer or
+ *  missing, or whose row stride overflows, including tensors that hold no bytes. */
+static void test_checkpoint_rejects_malformed_headers() {
+    for (std::string_view const json : {
+             std::string_view {R"({"t":{"dtype":"BF16","shape":[-1,0],"data_offsets":[0,0]}})"},
+             std::string_view {R"({"t":{"dtype":"BF16","shape":[0,1],"data_offsets":[0]}})"},
+             std::string_view {R"({"t":{"dtype":"BF16","shape":[0,1],"data_offsets":[0,"0"]}})"},
+             std::string_view {R"({"t":{"dtype":"BF16","shape":[9223372036854775808,0],"data_offsets":[0,0]}})"},
+             std::string_view {R"({"t":{"dtype":"BF16","shape":[0,4611686018427387904],"data_offsets":[0,0]}})"},
+         }) {
+        std::array<b8_t, 128> image {};
+        u64_t const header_length = json.size();
+        std::memcpy(image.data(), &header_length, sizeof(header_length));
+        std::memcpy(image.data() + sizeof(header_length), json.data(), json.size());
+        auto [loaded, status] = checkpoint_to_load_t::view(std::span {image}.first(sizeof(u64_t) + json.size()));
+        expect_true(!status && status.status_ == status_code_t::invalid_argument_k, "{} must be rejected", json);
+    }
+}
+
 /** Runs @ref test_class_parity under a ceiling naming each class of the ladder this build compiled,
  *  in both precisions. */
 template <cpu_class_t... classes_>
@@ -587,6 +607,7 @@ int main(int argc, char** argv) {
         return finish_test_run();
     run_test_case("test_checkpoint_round_trip", test_checkpoint_round_trip, checkpoint,
                   std::string {path} + ".round_trip");
+    run_test_case("test_checkpoint_rejects_malformed_headers", test_checkpoint_rejects_malformed_headers);
     run_test_case("test_arena_refuses_past_reserve", test_arena_refuses_past_reserve);
     run_test_case("test_expected_value_and_status", test_expected_value_and_status);
     run_test_case("test_tower_names_device_causes", test_tower_names_device_causes);
