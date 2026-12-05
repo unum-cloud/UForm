@@ -333,7 +333,9 @@ function (uform_variants modality_ residency_ backend_)
     target_include_directories(
         ${library_} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}" "${PROJECT_SOURCE_DIR}/include" "${PROJECT_SOURCE_DIR}/c"
     )
-    target_compile_definitions(${library_} PRIVATE ${uform_cpu_gates_} ${uform_gpu_gates_})
+    target_compile_definitions(
+        ${library_} PRIVATE ${uform_cpu_gates_} ${uform_gpu_gates_} ${uform_large_file_definitions_}
+    )
     target_link_libraries(
         ${library_}
         PRIVATE numkong::types
@@ -469,6 +471,7 @@ else ()
 endif ()
 target_compile_features(uform_host PUBLIC cxx_std_23)
 target_compile_definitions(uform_host PRIVATE UFORM_EXPORTING=1 UFORM_VERSION_NAME="${uform_version_name_}")
+target_compile_definitions(uform_host PUBLIC ${uform_large_file_definitions_})
 set_target_properties(
     uform_host
     PROPERTIES C_VISIBILITY_PRESET hidden

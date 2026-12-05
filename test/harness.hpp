@@ -71,7 +71,7 @@
 #include <intrin.h>  // `__debugbreak`
 #include <io.h>      // `_write`
 #include <windows.h> // `SetUnhandledExceptionFilter`
-#elif !UFORM_OS_WASI_
+#elif UFORM_OS_POSIX_
 #include <csignal>  // `std::signal`, `std::raise`, `SIGTRAP`
 #include <unistd.h> // `write`, `mkdtemp`
 #endif              // UFORM_OS_WINDOWS_
@@ -130,10 +130,10 @@ inline util::expected<util::cuda_executor_t> spawn_test_executor(std::span<int c
 inline void trap_into_debugger() noexcept {
 #if UFORM_OS_WINDOWS_
     __debugbreak();
-#elif UFORM_OS_WASI_
-    __builtin_trap();
-#else
+#elif UFORM_OS_POSIX_
     std::raise(SIGTRAP);
+#else
+    __builtin_trap();
 #endif
 }
 
@@ -638,7 +638,7 @@ struct scratch_directory_t {
 
 #endif // UFORM_OS_POSIX_
 
-#if !UFORM_OS_WASI_
+#if UFORM_OS_POSIX_ || UFORM_OS_WINDOWS_
 
 /** Writes @p text to stderr in one @c write , which a crash handler may call, unlike @c fprintf. */
 inline void write_to_stderr_(char const* text) noexcept {
@@ -659,7 +659,7 @@ inline void write_crash_notice_(char const* name) noexcept {
     write_to_stderr_("' - backtrace follows ***\n");
 }
 
-#endif // !UFORM_OS_WASI_
+#endif // UFORM_OS_POSIX_ || UFORM_OS_WINDOWS_
 
 #if UFORM_OS_WINDOWS_
 
@@ -669,7 +669,7 @@ inline LONG WINAPI report_unhandled_exception_(EXCEPTION_POINTERS*) noexcept {
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
-#elif !UFORM_OS_WASI_
+#elif UFORM_OS_POSIX_
 
 /** Names the case @p signal_number ends and prints a backtrace, then re-raises it, so the shell
  *  still sees the signal and a core dump still lands. */
@@ -698,7 +698,7 @@ inline void report_fatal_signal_(int signal_number) noexcept {
 inline void install_test_signal_handlers() noexcept {
 #if UFORM_OS_WINDOWS_
     SetUnhandledExceptionFilter(report_unhandled_exception_);
-#elif !UFORM_OS_WASI_
+#elif UFORM_OS_POSIX_
     for (int const signal_number : {SIGSEGV, SIGABRT, SIGILL, SIGFPE}) std::signal(signal_number, report_fatal_signal_);
 #if defined(SIGBUS)
     std::signal(SIGBUS, report_fatal_signal_);

@@ -115,7 +115,9 @@ struct checkpoint_to_save_t {
     /** Write the accumulated entries and metadata to @p path in the safetensors layout — the JSON
      *  header space-padded to an 8-byte boundary like Hugging Face's own writer, then the whole
      *  contiguous payload in one shot. The file is written beside @p path as a @c .tmp sibling,
-     *  flushed, renamed over it and its directory synced, so a crash keeps one whole checkpoint. */
+     *  flushed, renamed over it and its directory synced, so a crash keeps one whole checkpoint.
+     *  On WASI, where directory sync is unavailable, returns @c status_code_t::unsupported_k before
+     *  touching @p path . */
     [[nodiscard]] expected_t save(sz::string_view_t path) noexcept;
 
     /** Drop the entries and metadata, keep every buffer's backing — the next cadence re-inserts and

@@ -1149,9 +1149,9 @@ struct holding_call_t {
      *  lowered at its end. */
     std::array<util::u32_t*, 4> named_calls {};
 
-    /** The kernel ID of the thread running the body: an eager call's caller, or a delegated one's
+    /** The identity of the thread running the body: an eager call's caller, or a delegated one's
      *  pool thread 0; zero outside the body. */
-    util::u64_t body_thread = 0;
+    alignas(sizeof(util::u64_t)) util::u64_t body_thread = 0;
 };
 
 /** Lets go of @p arena when the call whose published outcome is @p call holds it. */

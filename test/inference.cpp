@@ -43,6 +43,7 @@
 #include <numkong/capabilities.h>
 #include <numkong/memory.hpp> // `nk::allocator`
 
+#include "uform/utilities/blocking_files.hpp"
 #include "uform/utilities/safetensors_format.hpp"
 #include "uform/encoder/multimodal_batch.hpp"
 #include "uform/encoder/geometry.hpp"
@@ -534,6 +535,14 @@ static void test_checkpoint_round_trip(checkpoint_to_load_t const& checkpoint, s
                                                                      : saved.insert(name, checkpoint[name]);
             expect_true(inserted, "insert {}: {}", name, inserted.description_);
         }
+    if constexpr (UFORM_OS_WASI_) {
+        expected_t const refused = saved.save(sz::string_view_t {path});
+        expect_true(!refused && refused.status_ == status_code_t::unsupported_k,
+                    "WASI refuses durable replacement without directory sync");
+        expect_true(!std::filesystem::exists(path + ".tmp"), "{}.tmp must not be created on refusal", path);
+        expect_true(!std::filesystem::exists(path), "{} must not be created on refusal", path);
+        return;
+    }
     for (std::size_t round = 0; round != 2; ++round) {
         expected_t written = saved.save(sz::string_view_t {path});
         expect_true(written, "save {}: {}", round, written.description_);
@@ -619,6 +628,59 @@ static void test_checkpoint_bounds() {
     }
 }
 
+/** Verifies 64-bit native file offsets, sparse I/O past 2 GiB, and rejection of out-of-range
+ *  offsets and unrepresentable mappings. */
+static void test_large_file_offsets(std::string const& path) {
+#if !UFORM_OS_WINDOWS_
+    static_assert(sizeof(off_t) == 8, "Native file offsets must stay 64-bit");
+    auto [file, open_status] = util::open_native_file(sz::string_view_t {path},
+                                                      util::file_access_t::truncate_read_write_k);
+    if (!expect_true(open_status, "open sparse file: {}", open_status.description_)) return;
+
+    std::array<b8_t, 8> const written {
+        b8_t {0x55}, b8_t {0x46}, b8_t {0x4f}, b8_t {0x52}, b8_t {0x4d}, b8_t {0x36}, b8_t {0x34}, b8_t {0x21},
+    };
+    std::array<b8_t, 8> read_back {};
+    constexpr u64_t max_offset_k = static_cast<u64_t>((std::numeric_limits<off_t>::max)());
+    constexpr u64_t overflow_offset_k = (std::numeric_limits<u64_t>::max)();
+
+    auto [ignored_read, read_overflow_status] = util::read_native_file(file, overflow_offset_k, read_back);
+    expect_true(!read_overflow_status && read_overflow_status.status_ == status_code_t::invalid_argument_k,
+                "read past off_t limit rejected");
+    auto [ignored_write, write_overflow_status] = util::write_native_file(file, overflow_offset_k, written);
+    expect_true(!write_overflow_status && write_overflow_status.status_ == status_code_t::invalid_argument_k,
+                "write past off_t limit rejected");
+    auto [ignored_straddle, straddle_status] = util::write_native_file(file, max_offset_k - 3, written);
+    expect_true(!straddle_status && straddle_status.status_ == status_code_t::invalid_argument_k,
+                "write straddling off_t limit rejected");
+
+    constexpr u64_t high_offset_k = (u64_t {1} << 31) + 4096;
+    auto [landed, write_status] = util::write_native_file(file, high_offset_k, written);
+    expect_true(write_status && landed == written.size(), "write past 2 GiB: {}", write_status.description_);
+    auto [arrived, read_status] = util::read_native_file(file, high_offset_k, read_back);
+    expect_true(read_status && arrived == read_back.size() &&
+                    std::equal(written.begin(), written.end(), read_back.begin(), read_back.end()),
+                "read back past 2 GiB");
+
+    if constexpr (sizeof(std::size_t) < sizeof(u64_t)) {
+        constexpr u64_t over_size_max_k = (u64_t {1} << 32) + 4096;
+        auto [tail_landed, tail_status] = util::write_native_file(file, over_size_max_k, std::span {written}.first(1));
+        expect_true(tail_status && tail_landed == 1, "write past 4 GiB: {}", tail_status.description_);
+    }
+
+    expect_true(util::close_native_file(file), "close sparse file");
+
+    if constexpr (sizeof(std::size_t) < sizeof(u64_t)) {
+        auto [mapped, map_status] = util::mapped_file_t::map(sz::string_view_t {path});
+        expect_true(!map_status && map_status.status_ == status_code_t::out_of_memory_k,
+                    "mapping file past 4 GiB rejected");
+    }
+
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+#endif // !UFORM_OS_WINDOWS_
+}
+
 /** Runs @ref test_class_parity under a ceiling naming each class of the ladder this build compiled,
  *  in both precisions. */
 template <cpu_class_t... classes_>
@@ -648,6 +710,7 @@ int main(int argc, char** argv) {
                   std::string {path} + ".round_trip");
     run_test_case("test_checkpoint_rejects_malformed_headers", test_checkpoint_rejects_malformed_headers);
     run_test_case("test_checkpoint_bounds", test_checkpoint_bounds);
+    run_test_case("test_large_file_offsets", test_large_file_offsets, std::string {path} + ".sparse");
     run_test_case("test_arena_refuses_past_reserve", test_arena_refuses_past_reserve);
     run_test_case("test_expected_value_and_status", test_expected_value_and_status);
     run_test_case("test_tower_names_device_causes", test_tower_names_device_causes);
@@ -656,7 +719,9 @@ int main(int argc, char** argv) {
 
     fu::topology_t topology;
     if (!expect_true(!fu::failed(topology.harvest()), "topology discovery failed")) return finish_test_run();
-    auto [pool, pool_status] = util::spawn_pool<fu::pool_t>(topology, 4, fu::caller_inclusive_k);
+    std::size_t const threads = fu::min_of(std::size_t {4},
+                                           fu::max_of(std::size_t {1}, topology.logical_cores_count()));
+    auto [pool, pool_status] = util::spawn_pool<fu::pool_t>(topology, threads, fu::caller_inclusive_k);
     if (!expect_true(pool_status, "the pool should spawn")) return finish_test_run();
 
     encoder_verbs<vendored_residency_t::ram_k> const& reference =

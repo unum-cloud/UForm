@@ -110,7 +110,7 @@ static inline uint64_t read_seed_setting(int argc, char** argv, char const* vari
     char const* text = setting_text(argc, argv, variable, flag);
     char* end = NULL;
     if (!text) return 42;
-    if (strcmp(text, "random") == 0) return split_mix_bits((uint64_t)time(NULL) ^ (uint64_t)clock());
+    if (strcmp(text, "random") == 0) return split_mix_bits((uint64_t)time(NULL));
     uint64_t const seed = (uint64_t)strtoull(text, &end, 10);
     if (*end != '\0' || *text == '-') exit_unparsed(variable, text, "an unsigned integer or random");
     return seed;

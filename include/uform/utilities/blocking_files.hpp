@@ -18,8 +18,9 @@
 #include <cstdlib> // `std::malloc`, `std::free` - the copy WASI maps a file into
 #include <cstring> // `std::memcpy`, `std::memchr`
 
+#include <limits>  // `std::numeric_limits` - platform offset bounds
 #include <span>    // `std::span` - the buffer a path is terminated in
-#include <utility> // `std::exchange`, `std::swap`, `std::move`
+#include <utility> // `std::exchange`, `std::in_range`, `std::swap`, `std::move`
 
 #include "uform/utilities/types.hpp" // `expected`, `expected_t`, `status_t`, `bytes_view_t`, `sz::string_view_t`
 
@@ -239,6 +240,10 @@ using path_character_t = char;
  *  file cuts short. */
 [[nodiscard]] inline expected<std::size_t> read_native_file(native_file_t file, u64_t offset,
                                                             bytes_span_t buffer) noexcept {
+    constexpr u64_t max_offset_k = static_cast<u64_t>((std::numeric_limits<off_t>::max)());
+    if (!buffer.empty() && (offset > max_offset_k || buffer.size() > max_offset_k - offset))
+        return expected<std::size_t>::fail(status_code_t::invalid_argument_k,
+                                           "reading at {} exceeds the platform offset range", offset);
     std::size_t moved = 0;
     while (moved != buffer.size()) {
         bytes_span_t const asked = buffer.subspan(moved, fu::min_of(buffer.size() - moved, native_transfer_bytes_k));
@@ -259,6 +264,10 @@ using path_character_t = char;
  *  short. */
 [[nodiscard]] inline expected<std::size_t> write_native_file(native_file_t file, u64_t offset,
                                                              bytes_view_t buffer) noexcept {
+    constexpr u64_t max_offset_k = static_cast<u64_t>((std::numeric_limits<off_t>::max)());
+    if (!buffer.empty() && (offset > max_offset_k || buffer.size() > max_offset_k - offset))
+        return expected<std::size_t>::fail(status_code_t::invalid_argument_k,
+                                           "writing at {} exceeds the platform offset range", offset);
     std::size_t moved = 0;
     while (moved != buffer.size()) {
         bytes_view_t const asked = buffer.subspan(moved, fu::min_of(buffer.size() - moved, native_transfer_bytes_k));
@@ -279,7 +288,11 @@ using path_character_t = char;
 /** The bytes @p file holds. */
 [[nodiscard]] inline expected<u64_t> native_file_capacity(native_file_t file) noexcept {
     struct ::stat description {};
-    if (::fstat(file, &description) == 0) return static_cast<u64_t>(description.st_size);
+    if (::fstat(file, &description) == 0) {
+        if (description.st_size < 0)
+            return expected<u64_t>::fail(status_code_t::io_k, "measuring a file reported a negative length");
+        return static_cast<u64_t>(description.st_size);
+    }
     int const reason = errno;
     return expected<u64_t>::fail(native_file_status(reason), "measuring a file failed (error={})", reason);
 }
@@ -359,9 +372,10 @@ inline expected<mapped_file_t> mapped_file_t::map(sz::string_view_t path) noexce
     auto [file, open_status] = open_native_file(path, file_access_t::read_only_k);
     if (!open_status) return mapped_t::fail(std::move(open_status));
     auto [capacity, measure_status] = native_file_capacity(file);
+    bool const fits = std::in_range<std::size_t>(capacity);
     mapped_file_t mapped;
     // A view keeps its section and its file alive, so both handles close on return.
-    HANDLE const section = measure_status && capacity != 0
+    HANDLE const section = measure_status && fits && capacity != 0
                                ? ::CreateFileMappingW(file, nullptr, PAGE_READONLY, 0, 0, nullptr)
                                : nullptr;
     void* const begin = section != nullptr ? ::MapViewOfFile(section, FILE_MAP_READ, 0, 0, 0) : nullptr;
@@ -369,6 +383,7 @@ inline expected<mapped_file_t> mapped_file_t::map(sz::string_view_t path) noexce
     if (section != nullptr) { [[maybe_unused]] BOOL const closed_section = ::CloseHandle(section); }
     [[maybe_unused]] expected_t closed = close_native_file(file);
     if (!measure_status) return mapped_t::fail(std::move(measure_status));
+    if (!fits) return mapped_t::fail(status_code_t::out_of_memory_k, "{} needs {} bytes", path, capacity);
     if (capacity == 0) return mapped;
     if (begin == nullptr)
         return mapped_t::fail(native_file_status(reason), "mapping {} failed (error={})", path, reason);
@@ -387,8 +402,9 @@ inline expected<mapped_file_t> mapped_file_t::map(sz::string_view_t path) noexce
     auto [file, open_status] = open_native_file(path, file_access_t::read_only_k);
     if (!open_status) return mapped_t::fail(std::move(open_status));
     auto [capacity, measure_status] = native_file_capacity(file);
+    bool const fits = std::in_range<std::size_t>(capacity);
     mapped_file_t mapped;
-    if (measure_status && capacity != 0) {
+    if (measure_status && fits && capacity != 0) {
         void* const copy = std::malloc(static_cast<std::size_t>(capacity));
         if (copy != nullptr) mapped.bytes_ = {static_cast<b8_t*>(copy), static_cast<std::size_t>(capacity)};
     }
@@ -416,14 +432,16 @@ inline expected<mapped_file_t> mapped_file_t::map(sz::string_view_t path) noexce
     auto [file, open_status] = open_native_file(path, file_access_t::read_only_k);
     if (!open_status) return mapped_t::fail(std::move(open_status));
     auto [capacity, measure_status] = native_file_capacity(file);
+    bool const fits = std::in_range<std::size_t>(capacity);
     mapped_file_t mapped;
     // A mapping outlives the descriptor it came from, which closes on return.
-    void* const begin = measure_status && capacity != 0
+    void* const begin = measure_status && fits && capacity != 0
                             ? ::mmap(nullptr, static_cast<std::size_t>(capacity), PROT_READ, MAP_PRIVATE, file, 0)
                             : MAP_FAILED;
     int const reason = begin == MAP_FAILED ? errno : 0;
     [[maybe_unused]] expected_t closed = close_native_file(file);
     if (!measure_status) return mapped_t::fail(std::move(measure_status));
+    if (!fits) return mapped_t::fail(status_code_t::out_of_memory_k, "{} needs {} bytes", path, capacity);
     if (capacity == 0) return mapped;
     if (begin == MAP_FAILED)
         return mapped_t::fail(native_file_status(reason), "mapping {} failed (error={})", path, reason);
@@ -520,6 +538,13 @@ inline expected<mapped_file_t> mapped_file_t::map(sz::string_view_t path) noexce
     return expected_t::fail(native_file_status(reason), "syncing the directory {} failed (error={})", path, reason);
 }
 
+#elif UFORM_OS_WASI_
+
+/** WASI preview 1 has no directory-sync primitive, so syncing a directory is unsupported. */
+[[nodiscard]] inline expected_t sync_directory(sz::string_view_t path) noexcept {
+    return expected_t::fail(status_code_t::unsupported_k, "WASI cannot sync directory {}", path);
+}
+
 #else
 
 /** Makes the entries of the directory @p path durable, which the filesystem promises only for a
@@ -571,6 +596,17 @@ class file_appender_t {
     u64_t offset_ = 0;
 };
 
+#if UFORM_OS_WASI_
+
+/** Refuses with @c status_code_t::unsupported_k before touching @p path , as WASI preview 1 cannot
+ *  sync the directory that makes a replacement durable. */
+template <typename writer_type_>
+[[nodiscard]] expected_t replace_file_durably(sz::string_view_t path, writer_type_&&) noexcept {
+    return expected_t::fail(status_code_t::unsupported_k, "WASI cannot durably replace {}", path);
+}
+
+#else
+
 /**
  *  @brief Replaces @p path with what @p writer appends, so that after a crash either the old file
  *      or the new one is there whole.
@@ -607,6 +643,8 @@ template <typename writer_type_>
     }
     return sync_directory(parent_directory_of(path));
 }
+
+#endif // UFORM_OS_WASI_
 
 #pragma endregion Durable Files
 
