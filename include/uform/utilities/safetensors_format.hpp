@@ -128,8 +128,9 @@ struct checkpoint_to_save_t {
   private:
 
     /** The shared body of both @ref insert overloads. */
-    [[nodiscard]] expected_t insert_(sz::string_view_t name, checkpoint_dtype_t dtype, bytes_view_t data,
-                                     std::size_t rows, std::size_t cols) noexcept;
+    template <typename scalar_type_>
+    [[nodiscard]] expected_t insert_(sz::string_view_t name, checkpoint_dtype_t dtype,
+                                     nk::tensor_view<scalar_type_, 2> data) noexcept;
 
     /** Every inserted tensor's bytes back-to-back in insertion order — @c save streams them to disk
      *  in a single write. */

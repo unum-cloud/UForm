@@ -189,10 +189,11 @@ namespace util = unum::uform::utilities;
 }
 
 util::expected_t util::checkpoint_to_save_t::reserve(util::u64_t total_bytes, util::u64_t tensor_count) noexcept {
-    if (st::failed(payload_.reserve(total_bytes)))
+    std::size_t const size_max = (std::numeric_limits<std::size_t>::max)();
+    if (total_bytes > size_max || st::failed(payload_.reserve(static_cast<std::size_t>(total_bytes))))
         return util::expected_t::fail(util::status_code_t::out_of_memory_k, "payload reservation failed ({} bytes)",
                                       total_bytes);
-    if (st::failed(entries_.reserve(tensor_count)))
+    if (tensor_count > size_max || st::failed(entries_.reserve(static_cast<std::size_t>(tensor_count))))
         return util::expected_t::fail(util::status_code_t::out_of_memory_k,
                                       "entry table reservation failed ({} tensors)", tensor_count);
     return {};
@@ -200,26 +201,32 @@ util::expected_t util::checkpoint_to_save_t::reserve(util::u64_t total_bytes, ut
 
 util::expected_t util::checkpoint_to_save_t::insert(sz::string_view_t name,
                                                     nk::tensor_view<nk_bf16_t, 2> data) noexcept {
-    auto [bytes, status] = nk::as_bytes(data).values();
-    if (nk::failed(status))
-        return util::expected_t::fail(util::status_code_t::unsupported_k, "{} must be contiguous", name);
-    return insert_(name, util::checkpoint_dtype_t::bf16_k, bytes, data.extent(0), data.extent(1));
+    return insert_(name, util::checkpoint_dtype_t::bf16_k, data);
 }
 
 util::expected_t util::checkpoint_to_save_t::insert(sz::string_view_t name,
                                                     nk::tensor_view<util::f32_t, 2> data) noexcept {
-    auto [bytes, status] = nk::as_bytes(data).values();
-    if (nk::failed(status))
-        return util::expected_t::fail(util::status_code_t::unsupported_k, "{} must be contiguous", name);
-    return insert_(name, util::checkpoint_dtype_t::f32_k, bytes, data.extent(0), data.extent(1));
+    return insert_(name, util::checkpoint_dtype_t::f32_k, data);
 }
 
+template <typename scalar_type_>
 util::expected_t util::checkpoint_to_save_t::insert_(sz::string_view_t name, util::checkpoint_dtype_t dtype,
-                                                     util::bytes_view_t data, std::size_t rows,
-                                                     std::size_t cols) noexcept {
-    if (name.empty() || rows * cols == 0)
+                                                     nk::tensor_view<scalar_type_, 2> data) noexcept {
+    std::size_t const rows = data.extent(0);
+    std::size_t const cols = data.extent(1);
+    if (name.empty() || rows == 0 || cols == 0 || data.byte_data() == nullptr)
         return util::expected_t::fail(util::status_code_t::invalid_argument_k, "An entry needs a name and data");
     std::size_t const scalar_size = scalar_bytes_(dtype);
+    std::size_t const room = (std::numeric_limits<std::size_t>::max)() - payload_.size();
+    std::size_t const ptrdiff_max = static_cast<std::size_t>((std::numeric_limits<std::ptrdiff_t>::max)());
+    std::size_t const bytes_max = room < ptrdiff_max ? room : ptrdiff_max;
+    if (rows > bytes_max / scalar_size / cols)
+        return util::expected_t::fail(util::status_code_t::out_of_memory_k, "{} exceeds the checkpoint's capacity",
+                                      name);
+    auto [bytes_view, status] = nk::as_bytes(data).values();
+    if (nk::failed(status) || bytes_view.empty())
+        return util::expected_t::fail(util::status_code_t::unsupported_k, "{} must be contiguous", name);
+    std::size_t const bytes = bytes_view.size();
     if (payload_.size() % scalar_size != 0)
         return util::expected_t::fail(util::status_code_t::invalid_argument_k,
                                       "{} would start at byte {}, unaligned for {}", name, payload_.size(),
@@ -238,11 +245,10 @@ util::expected_t util::checkpoint_to_save_t::insert_(sz::string_view_t name, uti
     entry.rows = rows;
     entry.cols = cols;
     entry.byte_offset = payload_.size();
-    std::size_t const bytes = rows * cols * scalar_size;
     if (st::failed(payload_.resize(st::assume_uninitialized, entry.byte_offset + bytes)))
         return util::expected_t::fail(util::status_code_t::out_of_memory_k, "payload growth failed ({} bytes)",
                                       entry.byte_offset + bytes);
-    std::memcpy(payload_.data() + entry.byte_offset, data.data(), bytes);
+    std::memcpy(payload_.data() + entry.byte_offset, bytes_view.data(), bytes);
     if (st::failed(entries_.push_back(std::move(entry)))) {
         (void)payload_.resize(payload_.size() - bytes); // a shrink never fails
         return util::expected_t::fail(util::status_code_t::out_of_memory_k, "No room to grow the entry table");
@@ -289,13 +295,14 @@ util::expected_t util::checkpoint_to_save_t::save(sz::string_view_t path) noexce
             header = header_json;
             break;
         }
-        if (st::failed(scratch_.reserve(scratch_.size() * 2)))
+        if (scratch_.size() > (std::numeric_limits<std::size_t>::max)() / 2 ||
+            st::failed(scratch_.reserve(scratch_.size() * 2)))
             return util::expected_t::fail(std::move(status)); // a dry pool with no room left to grow
     }
 
     // The JSON is space-padded to the next 8-byte boundary and the recorded length counts the
     // padding, so the payload starts 8-aligned — byte-compatible with Hugging Face's own writer.
-    util::u64_t const header_length = util::divide_round_up(header.size(), 8) * 8;
+    util::u64_t const header_length = util::divide_round_up(static_cast<util::u64_t>(header.size()), 8) * 8;
     char const padding[8] = {' ', ' ', ' ', ' ', ' ', ' ', ' ', ' '};
 
     std::string_view const header_text = header;

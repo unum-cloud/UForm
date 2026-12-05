@@ -580,6 +580,45 @@ static void test_checkpoint_rejects_malformed_headers() {
     }
 }
 
+/** Rejects null data, overflowing tensor shapes before copying, and oversized reservations. */
+static void test_checkpoint_bounds() {
+    checkpoint_to_save_t saved;
+    constexpr std::size_t half_bits_k = sizeof(std::size_t) * 4;
+    constexpr std::size_t huge_rows_k = std::size_t {1} << half_bits_k;
+    constexpr std::size_t huge_cols_k = std::size_t {1} << (half_bits_k - 1);
+
+    nk_bf16_t const one_bf16 {};
+    nk::tensor_view<nk_bf16_t, 2> const null_bf16 {nullptr, 1, 1};
+    expected_t const null_status = saved.insert("null_bf16", null_bf16);
+    expect_true(!null_status && null_status.status_ == status_code_t::invalid_argument_k,
+                "null tensor pointer rejected");
+
+    std::array<nk_bf16_t, 4> const strided_backing {};
+    nk::tensor_view<nk_bf16_t, 2> const strided_bf16 {
+        strided_backing.data(),
+        std::array<std::size_t, 2> {1, 2},
+        std::array<std::ptrdiff_t, 2> {static_cast<std::ptrdiff_t>(4 * sizeof(nk_bf16_t)),
+                                       static_cast<std::ptrdiff_t>(2 * sizeof(nk_bf16_t))},
+    };
+    expected_t const strided_status = saved.insert("strided_bf16", strided_bf16);
+    expect_true(!strided_status && strided_status.status_ == status_code_t::unsupported_k,
+                "strided last-axis bf16 view rejected");
+
+    nk::tensor_view<nk_bf16_t, 2> const overflow_bf16 {&one_bf16, huge_rows_k, huge_cols_k};
+    expected_t const bf16_status = saved.insert("overflow_bf16", overflow_bf16);
+    expect_true(!bf16_status && bf16_status.status_ == status_code_t::out_of_memory_k,
+                "overflowing bf16 shape rejected before copy");
+
+    nk::tensor_view<nk_bf16_t, 2> const single_bf16 {&one_bf16, 1, 1};
+    expect_true(saved.insert("seed", single_bf16), "seed entry inserts after rejected overflows");
+
+    if constexpr (sizeof(std::size_t) < sizeof(u64_t)) {
+        expected_t const reserve_status = saved.reserve((u64_t {1} << 32) + 8, 1);
+        expect_true(!reserve_status && reserve_status.status_ == status_code_t::out_of_memory_k,
+                    "reservation past size_t limit rejected");
+    }
+}
+
 /** Runs @ref test_class_parity under a ceiling naming each class of the ladder this build compiled,
  *  in both precisions. */
 template <cpu_class_t... classes_>
@@ -608,6 +647,7 @@ int main(int argc, char** argv) {
     run_test_case("test_checkpoint_round_trip", test_checkpoint_round_trip, checkpoint,
                   std::string {path} + ".round_trip");
     run_test_case("test_checkpoint_rejects_malformed_headers", test_checkpoint_rejects_malformed_headers);
+    run_test_case("test_checkpoint_bounds", test_checkpoint_bounds);
     run_test_case("test_arena_refuses_past_reserve", test_arena_refuses_past_reserve);
     run_test_case("test_expected_value_and_status", test_expected_value_and_status);
     run_test_case("test_tower_names_device_causes", test_tower_names_device_causes);
