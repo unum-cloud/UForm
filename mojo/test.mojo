@@ -408,7 +408,7 @@ def test_a_ceiling_loads_the_best_class_under_it() raises:
     var library = Library()
     var executor = Executor.for_ram(library, threads=2)
     for ceiling in [CPUClass.SERIAL, CPUClass.WASM64_EXTENDED]:
-        var model = Model.load_ram(executor, path, RamOptions(cpu_class_ceiling=ceiling))
+        var model = Model.load_ram(executor, path, cpu_class_ceiling=ceiling)
         assert_true(model.describe().cpu_class == CPUClass.SERIAL)
 
 

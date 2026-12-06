@@ -470,10 +470,8 @@ static void test_executors(void) {
     // One named memory domain spawns the threads near it; node 0 is the one every machine has.
     int32_t const first_domain[] = {0};
     uform_executor_t placed = NULL;
-    uform_executor_for_ram(&(uform_executor_for_ram_t) {.executor = &placed,
-                                                        .outcome = &outcome,
-                                                        .ram = {first_domain, 1, uform_cpu_class_unknown_k},
-                                                        .threads = 2});
+    uform_executor_for_ram(
+        &(uform_executor_for_ram_t) {.executor = &placed, .outcome = &outcome, .ram = {first_domain, 1}, .threads = 2});
     expect_(outcome.status == uform_status_success_k && placed != NULL);
     expect_(uform_executor_free(placed) == uform_status_success_k);
 
@@ -620,7 +618,7 @@ static void test_model_load(void) {
                                                     .executor = executor,
                                                     .outcome = &pin_outcome,
                                                     .path = view_of(checkpoint_path),
-                                                    .ram = {.cpu_class_ceiling = capped_class},
+                                                    .cpu_class_ceiling = capped_class,
                                                     .quantization = uform_scalar_bf16_k});
     expect_at(!pin_outcome.message, __FILE__, __LINE__, pin_outcome.message);
     uform_model_description_t capped_description = {0};
@@ -640,7 +638,7 @@ static void test_model_load(void) {
                                                     .executor = executor,
                                                     .outcome = &pin_outcome,
                                                     .path = view_of(checkpoint_path),
-                                                    .ram = {.cpu_class_ceiling = foreign_class},
+                                                    .cpu_class_ceiling = foreign_class,
                                                     .quantization = uform_scalar_bf16_k});
     if (monoversioned) {
         expect_(pin_outcome.status == uform_status_unsupported_k);
@@ -725,8 +723,8 @@ static void test_model_load(void) {
 }
 
 /** Text in every output scalar: one embedding per item, one state per byte up to the context, and
- *  an item past the context cut there and counted; a scalar no output takes is refused with every
- *  output left null. */
+ *  an item past the context cut there and counted; a scalar no output takes, and a batch past a RAM
+ *  executor's scratch limit, are refused with every output left null. */
 static void test_text_shapes(void) {
     uform_executor_t const executor = create_executor();
     uform_arena_t const arena = create_arena(executor);
@@ -774,6 +772,24 @@ static void test_text_shapes(void) {
                                               .outputs_scalar = uform_scalar_u8_k});
     expect_(outcome.status == uform_status_unsupported_k);
     expect_(embeddings.data == NULL);
+
+    uform_executor_t capped = NULL;
+    uform_executor_for_ram(
+        &(uform_executor_for_ram_t) {.executor = &capped, .outcome = &outcome, .threads = 2, .scratch_limit = 64});
+    expect_(outcome.status == uform_status_success_k && capped != NULL);
+    uform_arena_t const capped_arena = create_arena(capped);
+    uform_text_encode(&(uform_text_encode_t) {.model = model,
+                                              .executor = capped,
+                                              .outcome = &outcome,
+                                              .count = texts.count,
+                                              .texts = tape_of(&texts),
+                                              .embeddings = &embeddings,
+                                              .arena = capped_arena,
+                                              .outputs_scalar = uform_scalar_f32_k});
+    expect_(outcome.status == uform_status_out_of_memory_k);
+    expect_(embeddings.data == NULL);
+    uform_arena_free(capped_arena);
+    expect_(uform_executor_free(capped) == uform_status_success_k);
 
     uform_model_free(model);
     uform_arena_free(arena);

@@ -47,7 +47,7 @@ Encode two captions and a photo into one space, then pick the caption closest to
 use uform::*;
 
 fn main() -> core::result::Result<(), Box<dyn std::error::Error>> {
-    let executor = Executor::for_ram(&[], None, 0)?; // the threads every receiver names
+    let executor = Executor::for_ram(&[], None, 0, 0)?; // the threads every receiver names
     let mut texts_arena = Arena::new_in(&executor)?; // a call rewinds its arena, so two outputs need two
     let mut images_arena = Arena::new_in(&executor)?;
     let model = Model::load_ram("model.safetensors")?; // BFloat16 blocks, as the checkpoint stores them
@@ -97,14 +97,14 @@ async fn encode_both(model: &Model, east: &Executor, west: &Executor, texts: Vec
 
 fn main() -> Result<()> {
     let model = Model::load_ram("model.safetensors")?;
-    let executor = Executor::for_ram(&[], None, 0)?;
+    let executor = Executor::for_ram(&[], None, 0, 0)?;
     let mut arena = Arena::new_in(&executor)?;                                       // Arena<'_> refers to the executor
     let texts = vec![String::from("a cat on a mat"), String::from("a dog in the fog")];
     let local = model.text_encode(&texts, Outputs::EMBEDDINGS, Scalar::F32, &mut Arena::new()?)?; // the calling thread
     let pooled = model.on(&executor).text_encode(&texts, Outputs::EMBEDDINGS, Scalar::F32, &mut arena)?; // blocks on the executor
     let call = model.deferred(&executor).text_encode(texts.clone(), Outputs::EMBEDDINGS, Scalar::F32, &mut arena)?;
     let encoded = call.wait()?;                                                       // or, inside async: call.await?
-    let (east, west) = (Executor::for_ram(&[], None, 0)?, Executor::for_ram(&[], None, 0)?);
+    let (east, west) = (Executor::for_ram(&[], None, 0, 0)?, Executor::for_ram(&[], None, 0, 0)?);
     let both = futures::executor::block_on(encode_both(&model, &east, &west, texts))?;
     Ok(())
 }
@@ -137,9 +137,10 @@ An executor owns host threads or device streams, the activation scratch, and the
 One executor serves any number of models of its residency.
 
 ```rust
-let threads = Executor::for_ram(&[], None, 8)?;                      // eight threads, where zero takes 7/8 of the cores
-let domains = Executor::for_ram(&[0, 1], None, 0)?;                  // threads interleaved across two NUMA nodes
-let serial = Executor::for_ram(&[], Some(CPUClass::Serial), 0)?;        // dispatches as the portable floor
+let threads = Executor::for_ram(&[], None, 8, 0)?;                   // eight threads, where zero takes 7/8 of the cores
+let domains = Executor::for_ram(&[0, 1], None, 0, 0)?;               // threads interleaved across two NUMA nodes
+let serial = Executor::for_ram(&[], Some(CPUClass::Serial), 0, 0)?;     // dispatches as the portable floor
+let capped = Executor::for_ram(&[], None, 0, 64 << 20)?;              // 64 MB of scratch per thread, past which calls fail
 let streams = unsafe { Executor::for_vram(&[0, 1], None, &[], None, &[], 0)? }; // one stream per device, scratch grown as asked
 let local = Executor::default();                                        // owns nothing, runs on the calling thread
 

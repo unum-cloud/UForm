@@ -53,7 +53,7 @@ import (
 )
 
 func main() {
-	executor, err := uform.ExecutorForRam(nil, uform.CPUClassUnknown, 0) // the threads every receiver names
+	executor, err := uform.ExecutorForRam(nil, uform.CPUClassUnknown, 0, 0) // the threads every receiver names
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -153,9 +153,10 @@ An executor owns host threads or device streams, the activation scratch, and the
 One executor serves any number of models of its residency.
 
 ```go
-threads, err := uform.ExecutorForRam(nil, uform.CPUClassUnknown, 8)                  // eight threads, where zero takes 7/8 of the cores
-nearby, err := uform.ExecutorForRam([]int32{1}, uform.CPUClassUnknown, 0)            // threads spawned near NUMA node 1
-serial, err := uform.ExecutorForRam(nil, uform.CPUClassSerial, 0)                    // dispatches as the portable floor
+threads, err := uform.ExecutorForRam(nil, uform.CPUClassUnknown, 8, 0)               // eight threads, where zero takes 7/8 of the cores
+nearby, err := uform.ExecutorForRam([]int32{1}, uform.CPUClassUnknown, 0, 0)         // threads spawned near NUMA node 1
+serial, err := uform.ExecutorForRam(nil, uform.CPUClassSerial, 0, 0)                 // dispatches as the portable floor
+capped, err := uform.ExecutorForRam(nil, uform.CPUClassUnknown, 0, 64<<20)           // 64 MB of scratch per thread, past which calls fail
 streams, err := uform.ExecutorForVram([]int32{0, 1}, uform.GPUClassUnknown, nil, uform.CPUClassUnknown, nil, 0)
 var local *uform.Executor                                                            // owns nothing, runs on the calling goroutine
 

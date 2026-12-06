@@ -77,7 +77,8 @@ public final class Model: @unchecked Sendable {
             outcome: landing.outcome,
             completion: landing.completion,
             path: landing.copy(path),
-            ram: landing.ram(memoryDomains, cpuClassCeiling),
+            ram: landing.ram(memoryDomains),
+            cpu_class_ceiling: cpuClassCeiling?.raw ?? uform_cpu_class_unknown_k,
             quantization: quantization.raw,
             progress: landing.progress(progress, steps: progressSteps)
         )
@@ -105,7 +106,8 @@ public final class Model: @unchecked Sendable {
                 outcome: landing.outcome,
                 completion: landing.completion,
                 buffer: uform_bytes_view_t(bytes),
-                ram: landing.ram(memoryDomains, cpuClassCeiling),
+                ram: landing.ram(memoryDomains),
+                cpu_class_ceiling: cpuClassCeiling?.raw ?? uform_cpu_class_unknown_k,
                 quantization: quantization.raw,
                 progress: landing.progress(progress, steps: progressSteps)
             )
@@ -135,7 +137,8 @@ public final class Model: @unchecked Sendable {
             outcome: landing.outcome,
             completion: landing.completion,
             path: landing.copy(path),
-            vram: landing.vram(devices, gpuClassCeiling),
+            vram: landing.vram(devices),
+            gpu_class_ceiling: gpuClassCeiling?.raw ?? uform_gpu_class_unknown_k,
             quantization: quantization.raw,
             progress: landing.progress(progress, steps: progressSteps)
         )
@@ -163,7 +166,8 @@ public final class Model: @unchecked Sendable {
                 outcome: landing.outcome,
                 completion: landing.completion,
                 buffer: uform_bytes_view_t(bytes),
-                vram: landing.vram(devices, gpuClassCeiling),
+                vram: landing.vram(devices),
+                gpu_class_ceiling: gpuClassCeiling?.raw ?? uform_gpu_class_unknown_k,
                 quantization: quantization.raw,
                 progress: landing.progress(progress, steps: progressSteps)
             )

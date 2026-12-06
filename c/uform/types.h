@@ -721,13 +721,6 @@ typedef struct uform_ram_options_t {
 
     /** Number of entries in @c memory_domains; zero derives. */
     size_t memory_domains_count;
-
-    /** The newest class to dispatch as, intersected with what this CPU runs: the newest compiled
-     *  class whose features both hold runs, so a ceiling above this CPU runs as the CPU's own;
-     *  @c uform_cpu_class_unknown_k sets no ceiling. A value no class takes reports
-     *  @c uform_status_invalid_argument_k, and a ceiling no compiled class fits, like one below a
-     *  monoversioned build's class, @c uform_status_unsupported_k. */
-    uform_cpu_class_t cpu_class_ceiling;
 } uform_ram_options_t;
 
 /** The devices a VRAM-resident model, trainer and executor place their bytes in. */
@@ -740,12 +733,6 @@ typedef struct uform_vram_options_t {
 
     /** Number of entries in @c devices; zero takes the devices @c NULL does. */
     size_t devices_count;
-
-    /** The newest class every named device dispatches as: the best class all of them load, never
-     *  above it; @c uform_gpu_class_unknown_k sets no ceiling. Devices of different vendors report
-     *  @c uform_status_config_mismatch_k, and devices sharing no compiled class at or under the
-     *  ceiling @c uform_status_unsupported_k. */
-    uform_gpu_class_t gpu_class_ceiling;
 } uform_vram_options_t;
 
 /**
@@ -788,9 +775,20 @@ typedef struct uform_executor_for_ram_t {
      *  it once the call returns. */
     uform_ram_options_t ram;
 
+    /** The newest class to dispatch as, intersected with what this CPU runs: the newest compiled
+     *  class whose features both hold runs, so a ceiling above this CPU runs as the CPU's own;
+     *  @c uform_cpu_class_unknown_k sets no ceiling. A value no class takes reports
+     *  @c uform_status_invalid_argument_k, and a ceiling no compiled class fits, like one below a
+     *  monoversioned build's class, @c uform_status_unsupported_k. */
+    uform_cpu_class_t cpu_class_ceiling;
+
     /** Threads to spawn; zero takes 7/8 of the cores those domains span, less the coordinating
      *  caller's own. More than one is @c uform_status_unsupported_k in a build without threads. */
     size_t threads;
+
+    /** The @b optional ceiling on each thread's scratch, past which a call answers
+     *  @c uform_status_out_of_memory_k; zero lets scratch grow to the largest batch. */
+    size_t scratch_limit;
 } uform_executor_for_ram_t;
 
 /** Creates an executor of host threads for RAM-resident models, spawned near the one memory domain
@@ -811,9 +809,18 @@ typedef struct uform_executor_for_vram_t {
      *  the call returns. */
     uform_vram_options_t vram;
 
-    /** The memory domains and the CPU class of its host decoders; copied at creation, so the caller
-     *  may free it once the call returns. */
+    /** The newest class every named device dispatches as: the best class all of them load, never
+     *  above it; @c uform_gpu_class_unknown_k sets no ceiling. Devices of different vendors report
+     *  @c uform_status_config_mismatch_k, and devices sharing no compiled class at or under the
+     *  ceiling @c uform_status_unsupported_k. */
+    uform_gpu_class_t gpu_class_ceiling;
+
+    /** The memory domains of its host decoders; copied at creation, so the caller may free it once
+     *  the call returns. */
     uform_ram_options_t ram;
+
+    /** The newest class its host decoders dispatch as, as @c uform_executor_for_ram_t reads it. */
+    uform_cpu_class_t cpu_class_ceiling;
 
     /** The @b optional streams to adopt, one per entry of @c vram.devices and on that device, an
      *  @c id<MTLCommandQueue> on Apple. On success a CUDA or HIP stream becomes the executor's,

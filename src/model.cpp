@@ -153,13 +153,13 @@ static bool host_ceiling(uform_executor_t executor, uform_cpu_class_t ceiling_cl
     return true;
 }
 
-/** Packs a RAM model from @p loaded for the newest class under the ceiling @p ram_options sets,
- *  and publishes it into @p output once the handler lets the load finish. */
-static void load_ram(uform_model_t* output, uform_executor_t executor, uform_ram_options_t const& ram_options,
+/** Packs a RAM model from @p loaded for the newest class under @p cpu_class_ceiling , and
+ *  publishes it into @p output once the handler lets the load finish. */
+static void load_ram(uform_model_t* output, uform_executor_t executor, uform_cpu_class_t cpu_class_ceiling,
                      util::expected<util::checkpoint_to_load_t> loaded, ue::precision_t precision,
                      uform_progress_t progress, uform_outcome_t* outcome) noexcept {
     cpu_ceiling_t ceiling;
-    if (!host_ceiling(executor, ram_options.cpu_class_ceiling, ceiling, outcome)) return;
+    if (!host_ceiling(executor, cpu_class_ceiling, ceiling, outcome)) return;
     encoder_verbs<vendored_residency_t::ram_k> const* const verbs = pick_cpu_variant(cpu_ladder_t {}, ceiling);
     if (!verbs)
         return propagate_error(uform_status_unsupported_k, outcome, "No compiled class fits both ceilings"), void();
@@ -179,12 +179,13 @@ static void load_ram(uform_model_t* output, uform_executor_t executor, uform_ram
 }
 
 /** Packs one replica per stream of @p gpus whose device @p options names, through the newest class
- *  of @p ladder_type_ under @p gpu_class every one of them runs, waiting on each stream until its
- *  weights landed; false once @p outcome records why not. */
+ *  of @p ladder_type_ under @p gpu_class_ceiling and @p gpu_class every one of them runs, waiting
+ *  on each stream until its weights landed; false once @p outcome records why not. */
 template <vendored_residency_t residency_, typename ladder_type_>
 static bool load_replicas(uform_model_handle_t& model, util::checkpoint_to_load_t const& checkpoint,
                           executor_of<residency_>& gpus, gpu_class_t gpu_class, uform_vram_options_t const& options,
-                          progress_ticks_t& ticks, uform_outcome_t* outcome) noexcept {
+                          uform_gpu_class_t gpu_class_ceiling, progress_ticks_t& ticks,
+                          uform_outcome_t* outcome) noexcept {
     encoder_verbs<residency_> const* verbs = nullptr;
     std::size_t placed = 0;
     // The executor serializes its streams, so a second call on it answers contended
@@ -199,7 +200,7 @@ static bool load_replicas(uform_model_handle_t& model, util::checkpoint_to_load_
             named += ordinal == options.devices[listed];
         if (!named) continue;
         encoder_verbs<residency_> const* const picked = pick_gpu_variant<residency_>(
-            ladder_type_ {}, options.gpu_class_ceiling, numkong_capabilities_of(gpu_class));
+            ladder_type_ {}, gpu_class_ceiling, numkong_capabilities_of(gpu_class));
         if (!picked)
             return propagate_error(uform_status_unsupported_k, outcome,
                                    "A device runs no compiled class under the ceiling");
@@ -221,10 +222,10 @@ static bool load_replicas(uform_model_handle_t& model, util::checkpoint_to_load_
 }
 
 /** Packs a VRAM model from @p loaded on every device of @p executor that @p options names, all
- *  of them when it names none, and publishes it into @p output . */
+ *  of them when it names none, under @p gpu_class_ceiling , and publishes it into @p output . */
 static void load_vram(uform_model_t* output, uform_executor_t executor, uform_vram_options_t const& options,
-                      util::expected<util::checkpoint_to_load_t> loaded, ue::precision_t precision,
-                      uform_progress_t progress, uform_outcome_t* outcome) noexcept {
+                      uform_gpu_class_t gpu_class_ceiling, util::expected<util::checkpoint_to_load_t> loaded,
+                      ue::precision_t precision, uform_progress_t progress, uform_outcome_t* outcome) noexcept {
     if (!executor || std::holds_alternative<std::monostate>(executor->device))
         return propagate_error(uform_status_device_k, outcome, "A VRAM load needs a VRAM executor"), void();
     if (options.devices_count && !options.devices)
@@ -255,8 +256,8 @@ static void load_vram(uform_model_t* output, uform_executor_t executor, uform_vr
         [&]<vendored_residency_t residency_, typename ladder_type_>() noexcept {
             auto* const gpus = std::get_if<executor_of<residency_>>(&executor->device);
             if (!gpus) return propagate_error(uform_status_device_k, outcome, "The executor drives another vendor");
-            return load_replicas<residency_, ladder_type_>(*model, *loaded, *gpus, executor->gpu_class, options, ticks,
-                                                           outcome);
+            return load_replicas<residency_, ladder_type_>(*model, *loaded, *gpus, executor->gpu_class, options,
+                                                           gpu_class_ceiling, ticks, outcome);
         });
     if (!packed) return;
     *output = model.release();
@@ -299,8 +300,8 @@ UFORM_EXPORT void uform_model_load_ram(uform_model_load_ram_t* arguments) {
     call_outcome_t outcome(*arguments);
     ue::precision_t precision {};
     if (rejects_load(*arguments, arguments->path, precision, outcome)) return;
-    load_ram(arguments->model, arguments->executor, arguments->ram, map_checkpoint(arguments->path), precision,
-             arguments->progress, outcome);
+    load_ram(arguments->model, arguments->executor, arguments->cpu_class_ceiling, map_checkpoint(arguments->path),
+             precision, arguments->progress, outcome);
 }
 
 UFORM_EXPORT void uform_model_load_ram_buffer(uform_model_load_ram_buffer_t* arguments) {
@@ -308,8 +309,8 @@ UFORM_EXPORT void uform_model_load_ram_buffer(uform_model_load_ram_buffer_t* arg
     call_outcome_t outcome(*arguments);
     ue::precision_t precision {};
     if (rejects_load(*arguments, arguments->buffer, precision, outcome)) return;
-    load_ram(arguments->model, arguments->executor, arguments->ram, view_checkpoint(arguments->buffer), precision,
-             arguments->progress, outcome);
+    load_ram(arguments->model, arguments->executor, arguments->cpu_class_ceiling, view_checkpoint(arguments->buffer),
+             precision, arguments->progress, outcome);
 }
 
 UFORM_EXPORT void uform_model_load_vram(uform_model_load_vram_t* arguments) {
@@ -317,8 +318,8 @@ UFORM_EXPORT void uform_model_load_vram(uform_model_load_vram_t* arguments) {
     call_outcome_t outcome(*arguments);
     ue::precision_t precision {};
     if (rejects_load(*arguments, arguments->path, precision, outcome)) return;
-    load_vram(arguments->model, arguments->executor, arguments->vram, map_checkpoint(arguments->path), precision,
-              arguments->progress, outcome);
+    load_vram(arguments->model, arguments->executor, arguments->vram, arguments->gpu_class_ceiling,
+              map_checkpoint(arguments->path), precision, arguments->progress, outcome);
 }
 
 UFORM_EXPORT void uform_model_load_vram_buffer(uform_model_load_vram_buffer_t* arguments) {
@@ -326,8 +327,8 @@ UFORM_EXPORT void uform_model_load_vram_buffer(uform_model_load_vram_buffer_t* a
     call_outcome_t outcome(*arguments);
     ue::precision_t precision {};
     if (rejects_load(*arguments, arguments->buffer, precision, outcome)) return;
-    load_vram(arguments->model, arguments->executor, arguments->vram, view_checkpoint(arguments->buffer), precision,
-              arguments->progress, outcome);
+    load_vram(arguments->model, arguments->executor, arguments->vram, arguments->gpu_class_ceiling,
+              view_checkpoint(arguments->buffer), precision, arguments->progress, outcome);
 }
 
 UFORM_EXPORT void uform_model_describe(uform_model_describe_t* arguments) {

@@ -77,6 +77,10 @@ typedef struct uform_model_load_ram_t {
     /** The memory domains to place the weights in. */
     uform_ram_options_t ram;
 
+    /** The newest class to pack and dispatch as, as @c uform_executor_for_ram_t reads it, and
+     *  never above the executor's own; @c uform_cpu_class_unknown_k sets none of its own. */
+    uform_cpu_class_t cpu_class_ceiling;
+
     /** The scalar the transformer blocks run in: @c uform_scalar_bf16_k as the checkpoint
      *  stores it, or @c uform_scalar_e4m3_k quantized at load, with BFloat16 entries, attention
      *  pool and head. */
@@ -112,6 +116,9 @@ typedef struct uform_model_load_ram_buffer_t {
     /** The memory domains to place the weights in. */
     uform_ram_options_t ram;
 
+    /** The newest class to pack and dispatch as, as for @c uform_model_load_ram. */
+    uform_cpu_class_t cpu_class_ceiling;
+
     /** The scalar the transformer blocks run in, as for @c uform_model_load_ram. */
     uform_scalar_t quantization;
 
@@ -144,6 +151,10 @@ typedef struct uform_model_load_vram_t {
      *  activations it serves. */
     uform_vram_options_t vram;
 
+    /** The newest class every named device packs and dispatches as, as
+     *  @c uform_executor_for_vram_t reads it; @c uform_gpu_class_unknown_k sets no ceiling. */
+    uform_gpu_class_t gpu_class_ceiling;
+
     /** The scalar the transformer blocks run in, as for @c uform_model_load_ram. */
     uform_scalar_t quantization;
 
@@ -175,6 +186,10 @@ typedef struct uform_model_load_vram_buffer_t {
 
     /** The devices to place the weights on, replicated on each. */
     uform_vram_options_t vram;
+
+    /** The newest class every named device packs and dispatches as, as for
+     *  @c uform_model_load_vram. */
+    uform_gpu_class_t gpu_class_ceiling;
 
     /** The scalar the transformer blocks run in, as for @c uform_model_load_ram. */
     uform_scalar_t quantization;

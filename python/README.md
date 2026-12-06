@@ -73,7 +73,7 @@ A trainer runs `step` and `save` blocking on the executor it was created on, and
 
 ## Executors
 
-`uform.Executor.for_ram(threads=0, *, memory_domains=None, cpu_class_ceiling=None)` creates an executor of host threads, and `uform.Executor.for_vram(devices=None, *, scratch_limit=0, gpu_class_ceiling=None)` opens one stream per device.
+`uform.Executor.for_ram(threads=0, *, scratch_limit=0, memory_domains=None, cpu_class_ceiling=None)` creates an executor of host threads, and `uform.Executor.for_vram(devices=None, *, scratch_limit=0, gpu_class_ceiling=None)` opens one stream per device.
 A device is named by its position in `uform.gpu_devices()`, which lists every GPU the process can drive as a `uform.GPUDevice`, NVIDIA devices first, then AMD, then Apple.
 A `uform.CPUClass` or `uform.GPUClass` ceiling dispatches as the best class under it the hardware runs, and `None` sets no ceiling.
 An executor runs one call at a time, and a call finding another one holding it raises `ContendedError` once waited for. A deferred call on the executor's own threads finishes while Python only awaits it, and its progress callbacks run on those threads, holding the GIL while they do.
@@ -94,9 +94,9 @@ Every arena and result holds the executor it was made on, so results stay readab
 
 ```python
 arena = uform.Arena(executor)
-for batch in batches:
+for batch_keys, batch in batches:
     encoded = model.on(executor).text_encode(batch, arena)  # rewinds: the last batch's results are stale
-    index.add(np.array(encoded.embeddings))  # a copy, which outlives the next rewind and holds no view
+    index.insert(batch_keys, np.array(encoded.embeddings))  # a copy, which outlives the next rewind and holds no view
 ```
 
 ## Encoding

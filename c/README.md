@@ -129,6 +129,7 @@ while (uform_outcome_status(text_encode.outcome) == uform_status_deferred_k ||
 An executor owns what a call runs on but a model does not: host threads or device streams, activation scratch, and the pinned buffer staging passes through.
 
 - `uform_executor_for_ram` creates an executor of host threads, near the one memory domain its `uform_ram_options_t` names or across the machine for none or several, 7/8 of those domains' cores, less the coordinating caller's own, when `threads` is zero.
+  Its `scratch_limit` caps each thread's scratch, past which a call answers `uform_status_out_of_memory_k`, and zero lets scratch grow to the largest batch.
 - `uform_executor_for_vram` opens one stream on every device of its `uform_vram_options_t`, named by their position in `uform_gpu_devices`, beside host threads for the decoding the devices cannot do, and adopts the caller's `streams` instead when given, one per named device, destroying them in `uform_executor_free`; `NULL` devices drive every listed device of the first vendor with a known class.
 - `uform_executor_drain` waits until no call holds the executor, then holds it as a call would, so a call submitted meanwhile finishes `uform_status_contended_k`, while its devices go idle and it applies the `uform_mood_t` its threads keep until the next call: parked sleeps in the kernel, spinning keeps polling.
 - `uform_executor_free` waits the same way, releases what the executor owns and leaves what the caller owns untouched; it answers `uform_status_contended_k`, freeing nothing, while an arena made with it lives.
@@ -146,12 +147,13 @@ uform_executor_free(gpus), uform_executor_free(host);
 
 One executor serves any number of models of its residency, and a call pairing a model with an executor of another residency reports `uform_status_device_k`.
 A `NULL` executor runs the call on the calling thread, final when it returns.
-`cpu_class_ceiling` and `gpu_class_ceiling` in the options cap the class a call dispatches as, and the call runs the best class under the cap the hardware runs.
+`cpu_class_ceiling` and `gpu_class_ceiling` on the executor and load arguments cap the class a call dispatches as, and the call runs the best class under the cap the hardware runs.
+The `uform_ram_options_t` and `uform_vram_options_t` options name placement alone: memory domains or devices.
 
 ### Classes and Devices
 
 Dispatch picks one tuned variant per CPU or GPU family, named by `uform_cpu_class_t` and `uform_gpu_class_t`, whose enumerators and fixed values are USearch's.
-`uform_ram_options_t::cpu_class_ceiling` and `uform_vram_options_t::gpu_class_ceiling` cap one, and the `unknown` zero sets no cap:
+The `cpu_class_ceiling` and `gpu_class_ceiling` fields cap one, and the `unknown` zero sets no cap:
 
 - A CPU ceiling intersects with what the CPU runs: the newest compiled class whose features both hold runs, so a ceiling above the CPU runs as the CPU's own.
 - A GPU ceiling runs every named device as the best class all of them load at or under it, and devices sharing no such class report `uform_status_unsupported_k`.

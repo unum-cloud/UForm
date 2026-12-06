@@ -146,7 +146,8 @@ static PyObject* Model_load_ram(PyTypeObject* type, PyObject* const* args, Py_ss
         .executor = options.executor,
         .outcome = &options.outcome,
         .path = path,
-        .ram = {memory_domains, memory_domains_count, (uform_cpu_class_t)cpu_class_ceiling},
+        .ram = {memory_domains, memory_domains_count},
+        .cpu_class_ceiling = (uform_cpu_class_t)cpu_class_ceiling,
         .quantization = options.quantization,
         .progress = uform_py_progress_registered(options.progress, options.progress_steps),
     };
@@ -201,7 +202,8 @@ static PyObject* Model_load_ram_buffer(PyTypeObject* type, PyObject* const* args
         .executor = options.executor,
         .outcome = &options.outcome,
         .buffer = {(uint8_t const*)buffer.buf, (size_t)buffer.len},
-        .ram = {memory_domains, memory_domains_count, (uform_cpu_class_t)cpu_class_ceiling},
+        .ram = {memory_domains, memory_domains_count},
+        .cpu_class_ceiling = (uform_cpu_class_t)cpu_class_ceiling,
         .quantization = options.quantization,
         .progress = uform_py_progress_registered(options.progress, options.progress_steps),
     };
@@ -260,7 +262,8 @@ static PyObject* Model_load_vram(PyTypeObject* type, PyObject* const* args, Py_s
         .executor = options.executor,
         .outcome = &options.outcome,
         .path = path,
-        .vram = {devices, devices_count, (uform_gpu_class_t)gpu_class_ceiling},
+        .vram = {devices, devices_count},
+        .gpu_class_ceiling = (uform_gpu_class_t)gpu_class_ceiling,
         .quantization = options.quantization,
         .progress = uform_py_progress_registered(options.progress, options.progress_steps),
     };
@@ -314,7 +317,8 @@ static PyObject* Model_load_vram_buffer(PyTypeObject* type, PyObject* const* arg
         .executor = options.executor,
         .outcome = &options.outcome,
         .buffer = {(uint8_t const*)buffer.buf, (size_t)buffer.len},
-        .vram = {devices, devices_count, (uform_gpu_class_t)gpu_class_ceiling},
+        .vram = {devices, devices_count},
+        .gpu_class_ceiling = (uform_gpu_class_t)gpu_class_ceiling,
         .quantization = options.quantization,
         .progress = uform_py_progress_registered(options.progress, options.progress_steps),
     };

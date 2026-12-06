@@ -335,7 +335,7 @@ UFORM_EXPORT void uform_gpu_devices(uform_gpu_devices_t* arguments) {
 UFORM_EXPORT void uform_executor_for_ram(uform_executor_for_ram_t* arguments) {
     call_outcome_t outcome(arguments->outcome);
     *arguments->executor = nullptr;
-    auto [ceiling, pick_status] = pick_cpu_ceiling(arguments->ram.cpu_class_ceiling);
+    auto [ceiling, pick_status] = pick_cpu_ceiling(arguments->cpu_class_ceiling);
     if (!pick_status)
         return propagate_error(pick_status.status_, outcome, "No compiled class fits the ceiling"), void();
     fu::topology_t topology;
@@ -355,6 +355,7 @@ UFORM_EXPORT void uform_executor_for_ram(uform_executor_for_ram_t* arguments) {
         arguments->ram.memory_domains_count == 1 ? memory_domains[0] : util::no_memory_domain_k);
     if (!pool_status) return propagate_error(pool_status.status_, outcome, "Failed to spawn the threads"), void();
     executor->threads = std::move(pool);
+    executor->scratch_limit = arguments->scratch_limit;
     *arguments->executor = executor.release();
     propagate_error(uform_status_success_k, outcome, nullptr);
 }
@@ -372,16 +373,16 @@ UFORM_EXPORT void uform_executor_for_vram(uform_executor_for_vram_t* arguments) 
     if (arguments->streams && names_a_device_twice(requested))
         return propagate_error(uform_status_invalid_argument_k, outcome, "Each adopted stream needs its own device"),
                void();
-    auto [ceiling, pick_status] = pick_cpu_ceiling(arguments->ram.cpu_class_ceiling);
+    auto [ceiling, pick_status] = pick_cpu_ceiling(arguments->cpu_class_ceiling);
     if (!pick_status)
         return propagate_error(pick_status.status_, outcome, "No compiled class fits the ceiling"), void();
     if (!gpu_runtime().devices_count)
         return propagate_error(uform_status_device_k, outcome, "No GPU this build drives answers"), void();
-    if (requested.gpu_class_ceiling != uform_gpu_class_unknown_k &&
-        !listed_in(gpu_classes_k, requested.gpu_class_ceiling))
+    uform_gpu_class_t const gpu_class_ceiling = arguments->gpu_class_ceiling;
+    if (gpu_class_ceiling != uform_gpu_class_unknown_k && !listed_in(gpu_classes_k, gpu_class_ceiling))
         return propagate_error(uform_status_invalid_argument_k, outcome, "No GPU class has that value"), void();
     util::per_gpu_array<util::i32_t> every;
-    if (!requested.devices_count) every_known_gpu(every, requested.gpu_class_ceiling);
+    if (!requested.devices_count) every_known_gpu(every, gpu_class_ceiling);
     std::span<util::i32_t const> const listed = requested.devices_count
                                                     ? std::span<util::i32_t const> {requested.devices,
                                                                                     requested.devices_count}
@@ -390,7 +391,7 @@ UFORM_EXPORT void uform_executor_for_vram(uform_executor_for_vram_t* arguments) 
         return propagate_error(uform_status_unsupported_k, outcome, "No GPU runs a class this build compiled"), void();
     util::gpu_device_t rows[util::gpu_devices_capacity_k];
     gpu_class_t picked = gpu_class_t::unknown_k;
-    if (!resolve_placement(listed, requested.gpu_class_ceiling, rows, picked, outcome)) return;
+    if (!resolve_placement(listed, gpu_class_ceiling, rows, picked, outcome)) return;
     fu::topology_t topology;
     if (fu::status_t const harvested = topology.harvest(); fu::failed(harvested))
         return propagate_error(util::status_from_(harvested), outcome, "Topology discovery failed"), void();

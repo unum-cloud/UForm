@@ -159,7 +159,6 @@ pub struct uform_gpu_devices_t {
 pub struct uform_ram_options_t {
     pub memory_domains: *const i32,
     pub memory_domains_count: usize,
-    pub cpu_class_ceiling: uform_cpu_class_t,
 }
 
 #[repr(C)]
@@ -167,7 +166,6 @@ pub struct uform_ram_options_t {
 pub struct uform_vram_options_t {
     pub devices: *const i32,
     pub devices_count: usize,
-    pub gpu_class_ceiling: uform_gpu_class_t,
 }
 
 pub type uform_executor_t = *mut c_void;
@@ -178,7 +176,9 @@ pub struct uform_executor_for_ram_t {
     pub executor: *mut uform_executor_t,
     pub outcome: *mut uform_outcome_t,
     pub ram: uform_ram_options_t,
+    pub cpu_class_ceiling: uform_cpu_class_t,
     pub threads: usize,
+    pub scratch_limit: usize,
 }
 
 #[repr(C)]
@@ -186,7 +186,9 @@ pub struct uform_executor_for_vram_t {
     pub executor: *mut uform_executor_t,
     pub outcome: *mut uform_outcome_t,
     pub vram: uform_vram_options_t,
+    pub gpu_class_ceiling: uform_gpu_class_t,
     pub ram: uform_ram_options_t,
+    pub cpu_class_ceiling: uform_cpu_class_t,
     pub streams: *const *mut c_void,
     pub scratch_limit: usize,
 }
@@ -1131,24 +1133,14 @@ impl<'arena> Tape<'arena> {
 
 // region: Placements
 
-/// The memory domains a RAM placement or executor names, and the class it caps dispatch at;
-/// `None` sets no ceiling.
-pub(crate) fn ram_options(memory_domains: &[i32], cpu_class_ceiling: Option<CPUClass>) -> uform_ram_options_t {
-    uform_ram_options_t {
-        memory_domains: memory_domains.as_ptr(),
-        memory_domains_count: memory_domains.len(),
-        cpu_class_ceiling: cpu_class_ceiling.map_or(0, |ceiling| ceiling as uform_cpu_class_t),
-    }
+/// The memory domains a RAM placement or executor names.
+pub(crate) fn ram_options(memory_domains: &[i32]) -> uform_ram_options_t {
+    uform_ram_options_t { memory_domains: memory_domains.as_ptr(), memory_domains_count: memory_domains.len() }
 }
 
-/// The devices a VRAM placement or executor names, and the class it caps dispatch at; `None`
-/// sets no ceiling.
-pub(crate) fn vram_options(devices: &[i32], gpu_class_ceiling: Option<GPUClass>) -> uform_vram_options_t {
-    uform_vram_options_t {
-        devices: devices.as_ptr(),
-        devices_count: devices.len(),
-        gpu_class_ceiling: gpu_class_ceiling.map_or(0, |ceiling| ceiling as uform_gpu_class_t),
-    }
+/// The devices a VRAM placement or executor names.
+pub(crate) fn vram_options(devices: &[i32]) -> uform_vram_options_t {
+    uform_vram_options_t { devices: devices.as_ptr(), devices_count: devices.len() }
 }
 
 /// Views a path as the bytes the C interface exchanges: the OS's own bytes on Unix, not
@@ -1340,7 +1332,7 @@ impl fmt::Display for HostAccess {
 /// ```compile_fail,E0505
 /// use uform::*;
 ///
-/// let executor = Executor::for_ram(&[], None, 0)?;
+/// let executor = Executor::for_ram(&[], None, 0, 0)?;
 /// let arena = Arena::new_in(&executor)?;
 /// drop(executor);
 /// let _ = arena.describe();
@@ -1374,17 +1366,26 @@ impl Executor {
     ///
     /// Zero `threads` takes 7/8 of the cores those domains span, and its calls dispatch as the
     /// newest class the CPU runs at or under `cpu_class_ceiling`, where `None` sets no ceiling.
+    /// Zero `scratch_limit` lets each thread's scratch grow to the largest batch, and a call past a
+    /// nonzero one fails with [`Status::OutOfMemory`].
     ///
     /// Calls `uform_executor_for_ram`.
-    pub fn for_ram(memory_domains: &[i32], cpu_class_ceiling: Option<CPUClass>, threads: usize) -> Result<Self> {
+    pub fn for_ram(
+        memory_domains: &[i32],
+        cpu_class_ceiling: Option<CPUClass>,
+        threads: usize,
+        scratch_limit: usize,
+    ) -> Result<Self> {
         let mut handle = ptr::null_mut();
         let mut outcome = uform_outcome_t::default();
         unsafe {
             uform_executor_for_ram(&mut uform_executor_for_ram_t {
                 executor: &mut handle,
                 outcome: &mut outcome,
-                ram: ram_options(memory_domains, cpu_class_ceiling),
+                ram: ram_options(memory_domains),
+                cpu_class_ceiling: cpu_class_ceiling.map_or(0, |ceiling| ceiling as uform_cpu_class_t),
                 threads,
+                scratch_limit,
             })
         };
         let executor = Executor::adopt(handle);
@@ -1424,8 +1425,10 @@ impl Executor {
             uform_executor_for_vram(&mut uform_executor_for_vram_t {
                 executor: &mut handle,
                 outcome: &mut outcome,
-                vram: vram_options(devices, gpu_class_ceiling),
-                ram: ram_options(memory_domains, cpu_class_ceiling),
+                vram: vram_options(devices),
+                gpu_class_ceiling: gpu_class_ceiling.map_or(0, |ceiling| ceiling as uform_gpu_class_t),
+                ram: ram_options(memory_domains),
+                cpu_class_ceiling: cpu_class_ceiling.map_or(0, |ceiling| ceiling as uform_cpu_class_t),
                 // The C side reads one stream per device from any non-null pointer.
                 streams: match streams.is_empty() {
                     true => ptr::null(),
@@ -1695,7 +1698,7 @@ struct Call<Verb: Calling> {
 /// use uform::*;
 ///
 /// let model = Model::load_ram("model.safetensors")?;
-/// let executor = Executor::for_ram(&[], None, 0)?;
+/// let executor = Executor::for_ram(&[], None, 0, 0)?;
 /// let mut arena = Arena::new_in(&executor)?;
 /// let mut handler = |_: usize, _: usize| core::ops::ControlFlow::Continue(());
 /// let config = TextEncodeConfig {
@@ -1713,7 +1716,7 @@ struct Call<Verb: Calling> {
 /// use uform::*;
 ///
 /// let model = Model::load_ram("model.safetensors")?;
-/// let executor = Executor::for_ram(&[], None, 0)?;
+/// let executor = Executor::for_ram(&[], None, 0, 0)?;
 /// let mut arena = Arena::new_in(&executor)?;
 /// let first = model.deferred(&executor).text_encode(vec!["a"], Outputs::EMBEDDINGS, Scalar::F32, &mut arena)?;
 /// let second = model.deferred(&executor).text_encode(vec!["b"], Outputs::EMBEDDINGS, Scalar::F32, &mut arena)?;

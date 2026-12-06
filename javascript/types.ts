@@ -253,6 +253,9 @@ export interface ExecutorForRamConfig {
   cpuClassCeiling?: string;
   /** Threads to spawn; absent takes 7/8 of the cores the domains span. */
   threads?: number;
+  /** Ceiling on each thread's scratch bytes, past which a call fails with `Status.OutOfMemory`;
+   *  absent lets scratch grow to the largest batch. */
+  scratchLimit?: number;
 }
 
 /** Which devices a VRAM executor drives, and on which streams. */

@@ -272,7 +272,7 @@ static char const* cpu_class_spelling(uform_cpu_class_t value) {
         .model = &model,
         .outcome = &outcome,
         .path = {reinterpret_cast<std::uint8_t const*>(path), std::strlen(path)},
-        .ram = {.cpu_class_ceiling = class_},
+        .cpu_class_ceiling = class_,
         .quantization = precision == precision_t::e4m3_k ? uform_scalar_e4m3_k : uform_scalar_bf16_k};
     uform_model_load_ram(&load);
     if (!precision_compiled(precision))

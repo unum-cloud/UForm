@@ -109,11 +109,7 @@ function struct(fields: ReadonlyArray<readonly [string, Primitive | Layout]>): L
 
 const outcomeLayout = struct([["status", "enum"], ["message", "pointer"]]);
 const bytesViewLayout = struct([["data", "pointer"], ["length", "size"]]);
-const ramOptionsLayout = struct([
-  ["memory_domains", "pointer"],
-  ["memory_domains_count", "size"],
-  ["cpu_class_ceiling", "enum"],
-]);
+const ramOptionsLayout = struct([["memory_domains", "pointer"], ["memory_domains_count", "size"]]);
 const tapeLayout = struct([["data", "pointer"], ["offsets", "pointer"], ["scalar", "enum"]]);
 const progressLayout = struct([["callback", "pointer"], ["state", "pointer"], ["steps", "size"]]);
 const rowsLayout = struct([["data", "pointer"], ["stride", "size"], ["columns", "size"], ["scalar", "enum"]]);
@@ -127,6 +123,7 @@ const loadRamBufferLayout = struct([
   ["completion", "enum"],
   ["buffer", bytesViewLayout],
   ["ram", ramOptionsLayout],
+  ["cpu_class_ceiling", "enum"],
   ["quantization", "enum"],
   ["progress", progressLayout],
 ]);
@@ -533,7 +530,7 @@ function wasmBackend(module: WasmModule): Compiled {
         frame.store(load + loadRamBufferLayout.at.outcome, outcome);
         frame.store(load + loadRamBufferLayout.at["buffer.data"], frame.copy(buffer));
         frame.store(load + loadRamBufferLayout.at["buffer.length"], buffer.byteLength);
-        frame.store(load + loadRamBufferLayout.at["ram.cpu_class_ceiling"], ceiling);
+        frame.store(load + loadRamBufferLayout.at.cpu_class_ceiling, ceiling);
         frame.store(load + loadRamBufferLayout.at.quantization, quantization);
         module._uform_model_load_ram_buffer(load);
         check(frame, outcome);

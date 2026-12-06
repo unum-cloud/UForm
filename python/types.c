@@ -1070,7 +1070,8 @@ int uform_py_executor_optional(PyObject* object, uform_executor_t* executor) {
 }
 
 static char const doc_Executor_for_ram[] =                                                        //
-    "for_ram(threads=0, *, memory_domains=None, cpu_class_ceiling=None) -> Executor\n"            //
+    "for_ram(threads=0, *, scratch_limit=0, memory_domains=None, "                                //
+    "cpu_class_ceiling=None) -> Executor\n"                                                       //
     "\n"                                                                                          //
     "Creates an executor of host threads for RAM-resident models, interleaved across the\n"       //
     "compute domains local to the named memory domains.\n"                                        //
@@ -1079,6 +1080,8 @@ static char const doc_Executor_for_ram[] =                                      
     "Args:\n"                                                                                     //
     "  threads (int, optional): Threads to spawn; 0 takes 7/8 of the cores the domains\n"         //
     "    span.\n"                                                                                 //
+    "  scratch_limit (int, optional): The ceiling on each thread's scratch bytes; 0 lets\n"       //
+    "    scratch grow to the largest batch, and a call past the ceiling runs out of memory.\n"    //
     "  memory_domains (Sequence[int], optional): NUMA node IDs of the models it will\n"           //
     "    drive; None derives every node the process may allocate on.\n"                           //
     "  cpu_class_ceiling (CPUClass, optional): The newest class to dispatch as, capped by what\n" //
@@ -1090,19 +1093,21 @@ static char const doc_Executor_for_ram[] =                                      
 
 static PyObject* Executor_for_ram(PyTypeObject* type, PyObject* const* args, Py_ssize_t positional_args_count,
                                   PyObject* args_names_tuple) {
-    PyObject *threads_object, *memory_domains_object, *cpu_class_object;
+    PyObject *threads_object, *scratch_limit_object, *memory_domains_object, *cpu_class_object;
     uform_py_argument_t const arguments[] = {
         {"threads", &threads_object},
+        {"scratch_limit", &scratch_limit_object},
         {"memory_domains", &memory_domains_object},
         {"cpu_class_ceiling", &cpu_class_object},
     };
-    size_t threads = 0;
+    size_t threads = 0, scratch_limit = 0;
     int cpu_class_ceiling = 0;
     int32_t* memory_domains = NULL;
     size_t memory_domains_count = 0;
     if (uform_py_arguments_parse("for_ram", args, positional_args_count, args_names_tuple, 0, 1, arguments,
                                  sizeof(arguments) / sizeof(*arguments)) != 0 ||
         uform_py_size_from_object(threads_object, "threads", &threads) != 0 ||
+        uform_py_size_from_object(scratch_limit_object, "scratch_limit", &scratch_limit) != 0 ||
         uform_py_class_from_object(cpu_class_object, "cpu_class_ceiling", &uform_py_cpu_class, &cpu_class_ceiling) !=
             0 ||
         uform_py_ordinals_from_object(memory_domains_object, "memory_domains", &memory_domains,
@@ -1111,11 +1116,12 @@ static PyObject* Executor_for_ram(PyTypeObject* type, PyObject* const* args, Py_
 
     uform_executor_t handle = NULL;
     uform_outcome_t outcome = {0};
-    uform_executor_for_ram_t executor_arguments = {
-        .executor = &handle,
-        .outcome = &outcome,
-        .ram = {memory_domains, memory_domains_count, (uform_cpu_class_t)cpu_class_ceiling},
-        .threads = threads};
+    uform_executor_for_ram_t executor_arguments = {.executor = &handle,
+                                                   .outcome = &outcome,
+                                                   .ram = {memory_domains, memory_domains_count},
+                                                   .cpu_class_ceiling = (uform_cpu_class_t)cpu_class_ceiling,
+                                                   .threads = threads,
+                                                   .scratch_limit = scratch_limit};
     Py_BEGIN_ALLOW_THREADS;
     uform_executor_for_ram(&executor_arguments);
     Py_END_ALLOW_THREADS;
@@ -1138,7 +1144,7 @@ static char const doc_Executor_for_vram[] =                                     
     "  devices (Sequence[int], optional): Positions in `gpu_devices()` to drive; None\n"           //
     "    takes every listed device of the first vendor with a known class.\n"                      //
     "  scratch_limit (int, optional): The ceiling on scratch bytes per device; 0 lets\n"           //
-    "    scratch grow as batches ask, and a batch larger than the ceiling runs in passes.\n"       //
+    "    scratch grow as batches ask, and a call past the ceiling runs out of memory.\n"           //
     "  gpu_class_ceiling (GPUClass, optional): The newest class every device dispatches as, the\n" //
     "    best class all of them load under it; None sets no ceiling.\n"                            //
     "  memory_domains (Sequence[int], optional): NUMA node IDs whose cores the host\n"             //
@@ -1179,12 +1185,13 @@ static PyObject* Executor_for_vram(PyTypeObject* type, PyObject* const* args, Py
 
     uform_executor_t handle = NULL;
     uform_outcome_t outcome = {0};
-    uform_executor_for_vram_t executor_arguments = {
-        .executor = &handle,
-        .outcome = &outcome,
-        .vram = {devices, devices_count, (uform_gpu_class_t)gpu_class_ceiling},
-        .ram = {memory_domains, memory_domains_count, (uform_cpu_class_t)cpu_class_ceiling},
-        .scratch_limit = scratch_limit};
+    uform_executor_for_vram_t executor_arguments = {.executor = &handle,
+                                                    .outcome = &outcome,
+                                                    .vram = {devices, devices_count},
+                                                    .gpu_class_ceiling = (uform_gpu_class_t)gpu_class_ceiling,
+                                                    .ram = {memory_domains, memory_domains_count},
+                                                    .cpu_class_ceiling = (uform_cpu_class_t)cpu_class_ceiling,
+                                                    .scratch_limit = scratch_limit};
     Py_BEGIN_ALLOW_THREADS;
     uform_executor_for_vram(&executor_arguments);
     Py_END_ALLOW_THREADS;

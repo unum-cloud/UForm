@@ -97,6 +97,7 @@ struct ModelLoadRamArguments(ImplicitlyCopyable):
     var completion: Completion
     var source: BytesViewArguments
     var ram: RamOptionsArguments
+    var cpu_class_ceiling: CPUClass
     var quantization: ScalarKind
     var progress: Progress
 
@@ -111,6 +112,7 @@ struct ModelLoadVramArguments(ImplicitlyCopyable):
     var completion: Completion
     var source: BytesViewArguments
     var vram: VramOptionsArguments
+    var gpu_class_ceiling: GPUClass
     var quantization: ScalarKind
     var progress: Progress
 
@@ -195,6 +197,7 @@ struct Model(ModelVerbs, Movable):
         executor: Executor,
         path: StringSlice[path_origin],
         ram: RamOptions[ram_origin] = RamOptions(),
+        cpu_class_ceiling: CPUClass = CPUClass.UNKNOWN,
         quantization: ScalarKind = ScalarKind.BF16,
         progress: Progress = Progress(),
     ) raises Error -> Self:
@@ -205,6 +208,8 @@ struct Model(ModelVerbs, Movable):
             executor: The executor the load runs on, whose engine the load also uses.
             path: A safetensors checkpoint, read in full and closed before the load completes.
             ram: The memory domains to place the weights in.
+            cpu_class_ceiling: The newest class to pack and dispatch as, never above the executor's;
+                `UNKNOWN` sets none of its own.
             quantization: `BF16` as the checkpoint stores it, or `E4M3` quantized at load.
             progress: Reports the tensors placed, and stops the load where it says to.
 
@@ -217,6 +222,7 @@ struct Model(ModelVerbs, Movable):
             executor.library.symbols().model_load_ram,
             BytesView.of(path),
             ram,
+            cpu_class_ceiling,
             quantization,
             progress,
             "uform_model_load_ram",
@@ -229,6 +235,7 @@ struct Model(ModelVerbs, Movable):
         executor: Executor,
         buffer: Span[UInt8, buffer_origin],
         ram: RamOptions[ram_origin] = RamOptions(),
+        cpu_class_ceiling: CPUClass = CPUClass.UNKNOWN,
         quantization: ScalarKind = ScalarKind.BF16,
         progress: Progress = Progress(),
     ) raises Error -> Self:
@@ -244,6 +251,7 @@ struct Model(ModelVerbs, Movable):
             executor.library.symbols().model_load_ram_buffer,
             BytesView.of(buffer),
             ram,
+            cpu_class_ceiling,
             quantization,
             progress,
             "uform_model_load_ram_buffer",
@@ -258,6 +266,7 @@ struct Model(ModelVerbs, Movable):
         verb: ModelLoadRam,
         source: BytesView[source_origin],
         ram: RamOptions[ram_origin],
+        cpu_class_ceiling: CPUClass,
         quantization: ScalarKind,
         progress: Progress,
         detail: StaticString,
@@ -275,6 +284,7 @@ struct Model(ModelVerbs, Movable):
                 Completion.BLOCKING,
                 source.arguments(),
                 ram.arguments(),
+                cpu_class_ceiling,
                 quantization,
                 progress,
             ),
@@ -290,11 +300,12 @@ struct Model(ModelVerbs, Movable):
         executor: Executor,
         path: StringSlice[path_origin],
         vram: VramOptions[vram_origin] = VramOptions(),
+        gpu_class_ceiling: GPUClass = GPUClass.UNKNOWN,
         quantization: ScalarKind = ScalarKind.BF16,
         progress: Progress = Progress(),
     ) raises Error -> Self:
-        """Copies a checkpoint file onto the named GPUs, replicated on each, and packs its products there.
-        Calls `uform_model_load_vram`.
+        """Copies a checkpoint file onto the named GPUs, replicated on each, and packs its products there,
+        all of them as the best class they load at or under `gpu_class_ceiling`. Calls `uform_model_load_vram`.
 
         Raises:
             `Error` if the checkpoint cannot be read, or with `UNSUPPORTED` in a build without a GPU.
@@ -305,6 +316,7 @@ struct Model(ModelVerbs, Movable):
             executor.library.symbols().model_load_vram,
             BytesView.of(path),
             vram,
+            gpu_class_ceiling,
             quantization,
             progress,
             "uform_model_load_vram",
@@ -317,6 +329,7 @@ struct Model(ModelVerbs, Movable):
         executor: Executor,
         buffer: Span[UInt8, buffer_origin],
         vram: VramOptions[vram_origin] = VramOptions(),
+        gpu_class_ceiling: GPUClass = GPUClass.UNKNOWN,
         quantization: ScalarKind = ScalarKind.BF16,
         progress: Progress = Progress(),
     ) raises Error -> Self:
@@ -332,6 +345,7 @@ struct Model(ModelVerbs, Movable):
             executor.library.symbols().model_load_vram_buffer,
             BytesView.of(buffer),
             vram,
+            gpu_class_ceiling,
             quantization,
             progress,
             "uform_model_load_vram_buffer",
@@ -346,6 +360,7 @@ struct Model(ModelVerbs, Movable):
         verb: ModelLoadVram,
         source: BytesView[source_origin],
         vram: VramOptions[vram_origin],
+        gpu_class_ceiling: GPUClass,
         quantization: ScalarKind,
         progress: Progress,
         detail: StaticString,
@@ -363,6 +378,7 @@ struct Model(ModelVerbs, Movable):
                 Completion.BLOCKING,
                 source.arguments(),
                 vram.arguments(),
+                gpu_class_ceiling,
                 quantization,
                 progress,
             ),

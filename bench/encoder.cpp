@@ -196,13 +196,14 @@ int main(int argc, char** argv) {
     if (home == "vram") {
         uform_executor_for_vram_t arguments {.executor = &session.executor,
                                              .outcome = &outcome,
-                                             .vram = {&device, 1, gpu_class_ceiling}};
+                                             .vram = {&device, 1},
+                                             .gpu_class_ceiling = gpu_class_ceiling};
         uform_executor_for_vram(&arguments);
     }
     else {
         uform_executor_for_ram_t arguments {.executor = &session.executor,
                                             .outcome = &outcome,
-                                            .ram = {nullptr, 0, cpu_class_ceiling}};
+                                            .cpu_class_ceiling = cpu_class_ceiling};
         uform_executor_for_ram(&arguments);
     }
     if (outcome.status != uform_status_success_k)
@@ -216,7 +217,8 @@ int main(int argc, char** argv) {
                                            .executor = session.executor,
                                            .outcome = &outcome,
                                            .path = bytes_of(checkpoint),
-                                           .vram = {&device, 1, gpu_class_ceiling},
+                                           .vram = {&device, 1},
+                                           .gpu_class_ceiling = gpu_class_ceiling,
                                            .quantization = precision};
         uform_model_load_vram(&arguments);
     }
@@ -225,7 +227,7 @@ int main(int argc, char** argv) {
                                           .executor = session.executor,
                                           .outcome = &outcome,
                                           .path = bytes_of(checkpoint),
-                                          .ram = {nullptr, 0, cpu_class_ceiling},
+                                          .cpu_class_ceiling = cpu_class_ceiling,
                                           .quantization = precision};
         uform_model_load_ram(&arguments);
     }

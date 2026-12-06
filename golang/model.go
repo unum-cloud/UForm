@@ -136,13 +136,14 @@ func ModelLoadRam(path string, config *ModelLoadRamConfig) (*Model, error) {
 	var call callWithResult[C.uform_model_t]
 	arguments := open[C.uform_model_load_ram_t](&call)
 	*arguments = C.uform_model_load_ram_t{
-		model:        call.result,
-		executor:     executor,
-		outcome:      call.outcome(),
-		path:         call.text(path),
-		ram:          call.ram(options.MemoryDomains, options.CPUClassCeiling),
-		quantization: blocks(options.Quantization),
-		progress:     call.progress(options.Progress, options.ProgressSteps),
+		model:             call.result,
+		executor:          executor,
+		outcome:           call.outcome(),
+		path:              call.text(path),
+		ram:               call.ram(options.MemoryDomains),
+		cpu_class_ceiling: C.uform_cpu_class_t(options.CPUClassCeiling),
+		quantization:      blocks(options.Quantization),
+		progress:          call.progress(options.Progress, options.ProgressSteps),
 	}
 	C.uform_model_load_ram(arguments)
 	return modelOf(block(&call, nil))
@@ -161,13 +162,14 @@ func ModelLoadRamBuffer(buffer []byte, config *ModelLoadRamConfig) (*Model, erro
 	var call callWithResult[C.uform_model_t]
 	arguments := open[C.uform_model_load_ram_buffer_t](&call)
 	*arguments = C.uform_model_load_ram_buffer_t{
-		model:        call.result,
-		executor:     executor,
-		outcome:      call.outcome(),
-		buffer:       call.bytes(buffer),
-		ram:          call.ram(options.MemoryDomains, options.CPUClassCeiling),
-		quantization: blocks(options.Quantization),
-		progress:     call.progress(options.Progress, options.ProgressSteps),
+		model:             call.result,
+		executor:          executor,
+		outcome:           call.outcome(),
+		buffer:            call.bytes(buffer),
+		ram:               call.ram(options.MemoryDomains),
+		cpu_class_ceiling: C.uform_cpu_class_t(options.CPUClassCeiling),
+		quantization:      blocks(options.Quantization),
+		progress:          call.progress(options.Progress, options.ProgressSteps),
 	}
 	C.uform_model_load_ram_buffer(arguments)
 	return modelOf(block(&call, nil))
@@ -186,13 +188,14 @@ func ModelLoadVram(path string, config *ModelLoadVramConfig) (*Model, error) {
 	var call callWithResult[C.uform_model_t]
 	arguments := open[C.uform_model_load_vram_t](&call)
 	*arguments = C.uform_model_load_vram_t{
-		model:        call.result,
-		executor:     executor,
-		outcome:      call.outcome(),
-		path:         call.text(path),
-		vram:         call.vram(options.Devices, options.GPUClassCeiling),
-		quantization: blocks(options.Quantization),
-		progress:     call.progress(options.Progress, options.ProgressSteps),
+		model:             call.result,
+		executor:          executor,
+		outcome:           call.outcome(),
+		path:              call.text(path),
+		vram:              call.vram(options.Devices),
+		gpu_class_ceiling: C.uform_gpu_class_t(options.GPUClassCeiling),
+		quantization:      blocks(options.Quantization),
+		progress:          call.progress(options.Progress, options.ProgressSteps),
 	}
 	C.uform_model_load_vram(arguments)
 	return modelOf(block(&call, nil))
@@ -210,13 +213,14 @@ func ModelLoadVramBuffer(buffer []byte, config *ModelLoadVramConfig) (*Model, er
 	var call callWithResult[C.uform_model_t]
 	arguments := open[C.uform_model_load_vram_buffer_t](&call)
 	*arguments = C.uform_model_load_vram_buffer_t{
-		model:        call.result,
-		executor:     executor,
-		outcome:      call.outcome(),
-		buffer:       call.bytes(buffer),
-		vram:         call.vram(options.Devices, options.GPUClassCeiling),
-		quantization: blocks(options.Quantization),
-		progress:     call.progress(options.Progress, options.ProgressSteps),
+		model:             call.result,
+		executor:          executor,
+		outcome:           call.outcome(),
+		buffer:            call.bytes(buffer),
+		vram:              call.vram(options.Devices),
+		gpu_class_ceiling: C.uform_gpu_class_t(options.GPUClassCeiling),
+		quantization:      blocks(options.Quantization),
+		progress:          call.progress(options.Progress, options.ProgressSteps),
 	}
 	C.uform_model_load_vram_buffer(arguments)
 	return modelOf(block(&call, nil))

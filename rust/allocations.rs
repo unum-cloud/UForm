@@ -58,7 +58,7 @@ fn deferred_calls_allocate_nothing_once_warm() {
         None => vec![7u8; 256],
     };
     let model = Model::load_ram_buffer(&checkpoint).unwrap();
-    let executor = Executor::for_ram(&[], None, 1).unwrap();
+    let executor = Executor::for_ram(&[], None, 1, 0).unwrap();
     let expected = model.describe().unwrap();
     for round in 0..2 {
         let before = ALLOCATIONS.load(Ordering::Relaxed);

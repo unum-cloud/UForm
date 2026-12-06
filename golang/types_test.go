@@ -24,7 +24,7 @@ func newFixture(t *testing.T) (*uform.Executor, *uform.Arena, *uform.Model) {
 	if !keeps(uform.ScalarBF16) {
 		t.Skip("needs bf16 in UFORM_ENCODER_DTYPES")
 	}
-	executor, err := uform.ExecutorForRam(nil, uform.CPUClassUnknown, 2)
+	executor, err := uform.ExecutorForRam(nil, uform.CPUClassUnknown, 2, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -111,7 +111,7 @@ func TestExecutorsAndArenas(t *testing.T) {
 		t.Fatalf("an executor under a live arena closes with %v", err)
 	}
 
-	closed, err := uform.ExecutorForRam(nil, uform.CPUClassUnknown, 1)
+	closed, err := uform.ExecutorForRam(nil, uform.CPUClassUnknown, 1, 0)
 	if err != nil {
 		t.Fatal(err)
 	}

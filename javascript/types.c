@@ -627,7 +627,7 @@ static bool uform_js_pointer_from_value(napi_env env, napi_value value, char con
     return true;
 }
 
-/** <tt>forRam({memoryDomains, cpuClassCeiling, threads})</tt> → host threads over NUMA nodes. */
+/** <tt>forRam({memoryDomains, cpuClassCeiling, threads, scratchLimit})</tt> → host threads. */
 static napi_value uform_js_executor_for_ram(napi_env env, napi_callback_info info) {
     napi_value config = NULL;
     uform_outcome_t outcome = {uform_status_success_k, NULL};
@@ -636,8 +636,10 @@ static napi_value uform_js_executor_for_ram(napi_env env, napi_callback_info inf
     int32_t* ordinals = NULL;
     if (!uform_js_arguments(env, info, 1, &config, NULL) ||
         !uform_js_cpu_class_from_value(env, uform_js_property(env, config, "cpuClassCeiling"),
-                                       &for_ram.ram.cpu_class_ceiling) ||
+                                       &for_ram.cpu_class_ceiling) ||
         !uform_js_size_from_value(env, uform_js_property(env, config, "threads"), "threads", &for_ram.threads) ||
+        !uform_js_size_from_value(env, uform_js_property(env, config, "scratchLimit"), "scratchLimit",
+                                  &for_ram.scratch_limit) ||
         !uform_js_ordinals_from_value(env, uform_js_property(env, config, "memoryDomains"), "memoryDomains", &ordinals,
                                       &for_ram.ram.memory_domains_count))
         return NULL;
@@ -657,9 +659,9 @@ static napi_value uform_js_executor_for_vram(napi_env env, napi_callback_info in
     int32_t *ordinals = NULL, *memory_domains = NULL;
     if (!uform_js_arguments(env, info, 1, &config, NULL) ||
         !uform_js_gpu_class_from_value(env, uform_js_property(env, config, "gpuClassCeiling"),
-                                       &for_vram.vram.gpu_class_ceiling) ||
+                                       &for_vram.gpu_class_ceiling) ||
         !uform_js_cpu_class_from_value(env, uform_js_property(env, config, "cpuClassCeiling"),
-                                       &for_vram.ram.cpu_class_ceiling) ||
+                                       &for_vram.cpu_class_ceiling) ||
         !uform_js_size_from_value(env, uform_js_property(env, config, "scratchLimit"), "scratchLimit",
                                   &for_vram.scratch_limit) ||
         !uform_js_ordinals_from_value(env, uform_js_property(env, config, "devices"), "devices", &ordinals,

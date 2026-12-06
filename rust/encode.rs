@@ -1538,7 +1538,7 @@ mod tests {
     /// it prints.
     #[test]
     fn readme_quickstart() -> core::result::Result<(), Box<dyn std::error::Error>> {
-        let executor = Executor::for_ram(&[], None, 0)?;
+        let executor = Executor::for_ram(&[], None, 0, 0)?;
         let mut texts_arena = Arena::new_in(&executor)?;
         let mut images_arena = Arena::new_in(&executor)?;
         let Some(model) = model() else {

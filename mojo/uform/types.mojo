@@ -937,7 +937,6 @@ struct RamOptionsArguments(ImplicitlyCopyable):
 
     var memory_domains: Optional[Pointer[Int32, ImmUntrackedOrigin]]
     var memory_domains_count: c_size_t
-    var cpu_class_ceiling: CPUClass
 
 
 @fieldwise_init
@@ -952,26 +951,18 @@ struct RamOptions[origin: ImmOrigin = ImmUntrackedOrigin](ImplicitlyCopyable):
     """NUMA node IDs; absent derives every node the process may allocate on."""
     var memory_domains_count: Int
     """Entries in `memory_domains`; zero derives."""
-    var cpu_class_ceiling: CPUClass
-    """The newest class to dispatch as, capped by what the CPU runs; `UNKNOWN` sets no ceiling."""
 
-    def __init__(out self, *, cpu_class_ceiling: CPUClass = CPUClass.UNKNOWN):
+    def __init__(out self):
         """Derives every memory domain the process may allocate on."""
         self.memory_domains = None
         self.memory_domains_count = 0
-        self.cpu_class_ceiling = cpu_class_ceiling
 
     @staticmethod
-    def on[
-        domains_origin: ImmOrigin, //
-    ](memory_domains: Span[Int32, domains_origin], cpu_class_ceiling: CPUClass = CPUClass.UNKNOWN) -> RamOptions[
-        domains_origin
-    ]:
+    def on[domains_origin: ImmOrigin, //](memory_domains: Span[Int32, domains_origin]) -> RamOptions[domains_origin]:
         """Names the NUMA nodes explicitly, pointing at the caller's array, read only during the call."""
         return RamOptions[domains_origin](
             Pointer[Int32, domains_origin](unsafe_from_address=Int(memory_domains.unsafe_ptr())),
             len(memory_domains),
-            cpu_class_ceiling,
         )
 
     def arguments(self) -> RamOptionsArguments:
@@ -979,7 +970,7 @@ struct RamOptions[origin: ImmOrigin = ImmUntrackedOrigin](ImplicitlyCopyable):
         var domains: Optional[Pointer[Int32, ImmUntrackedOrigin]] = None
         if case .Some(named) = self.memory_domains:
             domains = named.unsafe_origin_cast[ImmUntrackedOrigin]()
-        return RamOptionsArguments(domains, c_size_t(self.memory_domains_count), self.cpu_class_ceiling)
+        return RamOptionsArguments(domains, c_size_t(self.memory_domains_count))
 
 
 @fieldwise_init
@@ -988,7 +979,6 @@ struct VramOptionsArguments(ImplicitlyCopyable):
 
     var devices: Optional[Pointer[Int32, ImmUntrackedOrigin]]
     var devices_count: c_size_t
-    var gpu_class_ceiling: GPUClass
 
 
 @fieldwise_init
@@ -1003,26 +993,18 @@ struct VramOptions[origin: ImmOrigin = ImmUntrackedOrigin](ImplicitlyCopyable):
     """UForm device ordinals, positions in `Library.gpu_devices`; absent places a model on every device of its executor, while an executor takes every listed device of the first vendor with a known class."""
     var devices_count: Int
     """Entries in `devices`; zero takes what absent does."""
-    var gpu_class_ceiling: GPUClass
-    """The newest class every named device dispatches as, the best all of them load; `UNKNOWN` sets no ceiling."""
 
-    def __init__(out self, *, gpu_class_ceiling: GPUClass = GPUClass.UNKNOWN):
+    def __init__(out self):
         """Names no devices, which takes what absent `devices` does."""
         self.devices = None
         self.devices_count = 0
-        self.gpu_class_ceiling = gpu_class_ceiling
 
     @staticmethod
-    def on[
-        devices_origin: ImmOrigin, //
-    ](devices: Span[Int32, devices_origin], gpu_class_ceiling: GPUClass = GPUClass.UNKNOWN) -> VramOptions[
-        devices_origin
-    ]:
+    def on[devices_origin: ImmOrigin, //](devices: Span[Int32, devices_origin]) -> VramOptions[devices_origin]:
         """Names the device ordinals explicitly, pointing at the caller's array, read only during the call."""
         return VramOptions[devices_origin](
             Pointer[Int32, devices_origin](unsafe_from_address=Int(devices.unsafe_ptr())),
             len(devices),
-            gpu_class_ceiling,
         )
 
     def arguments(self) -> VramOptionsArguments:
@@ -1030,7 +1012,7 @@ struct VramOptions[origin: ImmOrigin = ImmUntrackedOrigin](ImplicitlyCopyable):
         var devices: Optional[Pointer[Int32, ImmUntrackedOrigin]] = None
         if case .Some(named) = self.devices:
             devices = named.unsafe_origin_cast[ImmUntrackedOrigin]()
-        return VramOptionsArguments(devices, c_size_t(self.devices_count), self.gpu_class_ceiling)
+        return VramOptionsArguments(devices, c_size_t(self.devices_count))
 
 
 # endregion Placement
@@ -1055,7 +1037,9 @@ struct ExecutorForRamArguments(ImplicitlyCopyable):
     var executor: Optional[Pointer[Address, MutUntrackedOrigin]]
     var outcome: Optional[Pointer[Outcome, MutUntrackedOrigin]]
     var ram: RamOptionsArguments
+    var cpu_class_ceiling: CPUClass
     var threads: c_size_t
+    var scratch_limit: c_size_t
 
 
 @fieldwise_init
@@ -1065,7 +1049,9 @@ struct ExecutorForVramArguments(ImplicitlyCopyable):
     var executor: Optional[Pointer[Address, MutUntrackedOrigin]]
     var outcome: Optional[Pointer[Outcome, MutUntrackedOrigin]]
     var vram: VramOptionsArguments
+    var gpu_class_ceiling: GPUClass
     var ram: RamOptionsArguments
+    var cpu_class_ceiling: CPUClass
     var streams: Optional[Pointer[Address, ImmUntrackedOrigin]]
     var scratch_limit: c_size_t
 
@@ -1120,14 +1106,24 @@ struct Executor:
     @staticmethod
     def for_ram[
         ram_origin: ImmOrigin, //
-    ](library: Library, ram: RamOptions[ram_origin] = RamOptions(), threads: Int = 0) raises Error -> Self:
+    ](
+        library: Library,
+        ram: RamOptions[ram_origin] = RamOptions(),
+        cpu_class_ceiling: CPUClass = CPUClass.UNKNOWN,
+        threads: Int = 0,
+        scratch_limit: Int = 0,
+    ) raises Error -> Self:
         """Creates an executor of host threads for RAM-resident models. Calls `uform_executor_for_ram`.
 
         Args:
             library: The loaded engine, kept so the shared object stays mapped.
             ram: The memory domains of the models it will drive, copied at creation, so the caller may free
                 them once the call returns.
+            cpu_class_ceiling: The newest class to dispatch as, capped by what the CPU runs; `UNKNOWN` sets no
+                ceiling.
             threads: Threads to spawn; zero takes 7/8 of the cores those domains span.
+            scratch_limit: Ceiling on each thread's scratch bytes, past which a call runs out of memory; zero
+                lets scratch grow to the largest batch.
 
         Raises:
             `Error` if the domains cannot be resolved or the OS refuses the threads.
@@ -1141,7 +1137,9 @@ struct Executor:
                 created.unsafe_origin_cast[MutUntrackedOrigin](),
                 outcome.unsafe_origin_cast[MutUntrackedOrigin](),
                 ram.arguments(),
+                cpu_class_ceiling,
                 c_size_t(threads),
+                c_size_t(scratch_limit),
             ),
             library.symbols().executor_for_ram,
         )
@@ -1154,7 +1152,9 @@ struct Executor:
     ](
         library: Library,
         vram: VramOptions[vram_origin] = VramOptions(),
+        gpu_class_ceiling: GPUClass = GPUClass.UNKNOWN,
         ram: RamOptions[ram_origin] = RamOptions(),
+        cpu_class_ceiling: CPUClass = CPUClass.UNKNOWN,
         streams: Address = NULL_ADDRESS,
         scratch_limit: Int = 0,
     ) raises Error -> Self:
@@ -1165,8 +1165,11 @@ struct Executor:
             library: The loaded engine, kept so the shared object stays mapped.
             vram: The devices of the models it will drive, copied at creation, so the caller may free them
                 once the call returns.
-            ram: The memory domains and CPU class of its host decoders, copied at creation, so the caller
-                may free them once the call returns.
+            gpu_class_ceiling: The newest class every named device dispatches as, the best all of them load;
+                `UNKNOWN` sets no ceiling.
+            ram: The memory domains of its host decoders, copied at creation, so the caller may free them
+                once the call returns.
+            cpu_class_ceiling: The newest class its host decoders dispatch as; `UNKNOWN` sets no ceiling.
             streams: Caller streams, one per device, or `NULL_ADDRESS` to open its own: a CUDA or HIP
                 stream becomes the executor's, which synchronizes and destroys it; a Metal queue is
                 retained, the executor releasing its own reference while the caller keeps theirs.
@@ -1187,7 +1190,9 @@ struct Executor:
                 created.unsafe_origin_cast[MutUntrackedOrigin](),
                 outcome.unsafe_origin_cast[MutUntrackedOrigin](),
                 vram.arguments(),
+                gpu_class_ceiling,
                 ram.arguments(),
+                cpu_class_ceiling,
                 stream_handles,
                 c_size_t(scratch_limit),
             ),

@@ -90,8 +90,8 @@ static napi_value uform_js_model_load(napi_env env, napi_callback_info info, ufo
 
     uform_model_t handle = NULL;
     uform_outcome_t outcome = {uform_status_success_k, NULL};
-    uform_ram_options_t const ram = {ordinals, ordinals_count, cpu_class_ceiling};
-    uform_vram_options_t const vram = {ordinals, ordinals_count, gpu_class_ceiling};
+    uform_ram_options_t const ram = {ordinals, ordinals_count};
+    uform_vram_options_t const vram = {ordinals, ordinals_count};
     switch (load) {
     case uform_js_load_ram_k: {
         uform_model_load_ram_t arguments = {.model = &handle,
@@ -99,6 +99,7 @@ static napi_value uform_js_model_load(napi_env env, napi_callback_info info, ufo
                                             .outcome = &outcome,
                                             .path = bytes,
                                             .ram = ram,
+                                            .cpu_class_ceiling = cpu_class_ceiling,
                                             .quantization = quantization};
         uform_model_load_ram(&arguments);
     } break;
@@ -108,6 +109,7 @@ static napi_value uform_js_model_load(napi_env env, napi_callback_info info, ufo
                                                    .outcome = &outcome,
                                                    .buffer = bytes,
                                                    .ram = ram,
+                                                   .cpu_class_ceiling = cpu_class_ceiling,
                                                    .quantization = quantization};
         uform_model_load_ram_buffer(&arguments);
     } break;
@@ -117,6 +119,7 @@ static napi_value uform_js_model_load(napi_env env, napi_callback_info info, ufo
                                              .outcome = &outcome,
                                              .path = bytes,
                                              .vram = vram,
+                                             .gpu_class_ceiling = gpu_class_ceiling,
                                              .quantization = quantization};
         uform_model_load_vram(&arguments);
     } break;
@@ -126,6 +129,7 @@ static napi_value uform_js_model_load(napi_env env, napi_callback_info info, ufo
                                                     .outcome = &outcome,
                                                     .buffer = bytes,
                                                     .vram = vram,
+                                                    .gpu_class_ceiling = gpu_class_ceiling,
                                                     .quantization = quantization};
         uform_model_load_vram_buffer(&arguments);
     } break;

@@ -94,6 +94,7 @@ One executor serves any number of models of its residency, so several models sha
 
 ```swift
 let hostThreads = try Executor.forRam(memoryDomains: [0, 1], threads: 0)
+let cappedThreads = try Executor.forRam(scratchLimit: 64 << 20)  // 64 MB of scratch per thread, past which calls fail
 let deviceStreams = try Executor.forVram(devices: [0, 1], streams: nil, scratchLimit: 1 << 30)
 try hostThreads.drain(mood: .parked)
 ```

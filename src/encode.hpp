@@ -166,6 +166,9 @@ struct ram_site_t {
     /** The variant the model's load picked, and its one host tower. */
     encoder_verbs<vendored_residency_t::ram_k> const& verbs;
     void const* tower = nullptr;
+
+    /** The executor's ceiling on each thread's scratch, zero for none. */
+    std::size_t scratch_limit = 0;
     util::bytes_span_t scratch {};
 
     /** Makes room for @p bytes of host allocations in the call's arena. */
@@ -184,6 +187,9 @@ struct ram_site_t {
             if (!status) return tower_failure(status.status_);
             bytes = needed;
         }
+        std::size_t const threads = pool.threads_count() ? pool.threads_count() : 1;
+        if (scratch_limit && bytes / threads + (bytes % threads != 0) > scratch_limit)
+            return {uform_status_out_of_memory_k, "The executor's scratch limit is too low"};
         if (failure_t const reserved = reserve_staging(chunked_arena_t::footprint(bytes) + transfer_bytes);
             reserved.message)
             return reserved;
@@ -859,7 +865,8 @@ void encode_call(arguments_type_& arguments, packer_type_& packer, uform_tape_vi
                                  arena->chunks,
                                  arena->chunks,
                                  *verbs,
-                                 model.towers[0].tower};
+                                 model.towers[0].tower,
+                                 executor ? executor->scratch_limit : 0};
                 return encode_items(arguments, packer, site, *arena, outcome);
             }
             else if constexpr (!gpu_vendor_compiled(vendor_of(residency_)))

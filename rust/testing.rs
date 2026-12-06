@@ -146,5 +146,5 @@ pub(crate) fn checkpoint() -> Vec<u8> {
 /// One executor per test, since an executor runs one call at a time.
 #[track_caller]
 pub(crate) fn executor() -> Executor {
-    Executor::for_ram(&[], None, 1).unwrap()
+    Executor::for_ram(&[], None, 1, 0).unwrap()
 }

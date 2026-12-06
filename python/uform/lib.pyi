@@ -302,6 +302,7 @@ class Executor:
         cls,
         threads: int = 0,
         *,
+        scratch_limit: int = 0,
         memory_domains: Sequence[int] | None = None,
         cpu_class_ceiling: CPUClass | None = None,
     ) -> Executor:

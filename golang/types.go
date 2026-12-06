@@ -785,15 +785,19 @@ func GPUDevices(devices []GPUDevice) (uint, error) {
 // the models were loaded with, and an empty list derives it from the machine.
 //
 // Zero threads takes seven eighths of the cores those domains carry. A cpuClassCeiling intersects
-// with what the machine runs, so a class the machine lacks narrows rather than refuses.
-func ExecutorForRam(memoryDomains []int32, cpuClassCeiling CPUClass, threads uint) (*Executor, error) {
+// with what the machine runs, so a class the machine lacks narrows rather than refuses. Zero
+// scratchLimit lets each thread's scratch grow to the largest batch, and a call past a nonzero one
+// fails with StatusOutOfMemory.
+func ExecutorForRam(memoryDomains []int32, cpuClassCeiling CPUClass, threads uint, scratchLimit uint) (*Executor, error) {
 	var call callWithResult[C.uform_executor_t]
 	arguments := open[C.uform_executor_for_ram_t](&call)
 	*arguments = C.uform_executor_for_ram_t{
-		executor: call.result,
-		outcome:  call.outcome(),
-		ram:      call.ram(memoryDomains, cpuClassCeiling),
-		threads:  C.size_t(threads),
+		executor:          call.result,
+		outcome:           call.outcome(),
+		ram:               call.ram(memoryDomains),
+		cpu_class_ceiling: C.uform_cpu_class_t(cpuClassCeiling),
+		threads:           C.size_t(threads),
+		scratch_limit:     C.size_t(scratchLimit),
 	}
 	C.uform_executor_for_ram(arguments)
 	return executorOf(block(&call, nil))
@@ -819,12 +823,14 @@ func ExecutorForVram(
 	var call callWithResult[C.uform_executor_t]
 	arguments := open[C.uform_executor_for_vram_t](&call)
 	*arguments = C.uform_executor_for_vram_t{
-		executor:      call.result,
-		outcome:       call.outcome(),
-		vram:          call.vram(devices, gpuClassCeiling),
-		ram:           call.ram(memoryDomains, cpuClassCeiling),
-		streams:       (*unsafe.Pointer)(call.pinSlice(unsafe.Pointer(unsafe.SliceData(streams)), len(streams))),
-		scratch_limit: C.size_t(scratchLimit),
+		executor:          call.result,
+		outcome:           call.outcome(),
+		vram:              call.vram(devices),
+		gpu_class_ceiling: C.uform_gpu_class_t(gpuClassCeiling),
+		ram:               call.ram(memoryDomains),
+		cpu_class_ceiling: C.uform_cpu_class_t(cpuClassCeiling),
+		streams:           (*unsafe.Pointer)(call.pinSlice(unsafe.Pointer(unsafe.SliceData(streams)), len(streams))),
+		scratch_limit:     C.size_t(scratchLimit),
 	}
 	C.uform_executor_for_vram(arguments)
 	return executorOf(block(&call, nil))
@@ -1292,24 +1298,16 @@ func (call *call) ints(values []int32) (*C.int32_t, C.size_t) {
 	return (*C.int32_t)(call.pinSlice(unsafe.Pointer(unsafe.SliceData(values)), len(values))), C.size_t(len(values))
 }
 
-// ram pins the memory domains of a RAM placement or executor, beside the class ceiling.
-func (call *call) ram(memoryDomains []int32, cpuClassCeiling CPUClass) C.uform_ram_options_t {
+// ram pins the memory domains of a RAM placement or executor.
+func (call *call) ram(memoryDomains []int32) C.uform_ram_options_t {
 	domains, count := call.ints(memoryDomains)
-	return C.uform_ram_options_t{
-		memory_domains:       domains,
-		memory_domains_count: count,
-		cpu_class_ceiling:    C.uform_cpu_class_t(cpuClassCeiling),
-	}
+	return C.uform_ram_options_t{memory_domains: domains, memory_domains_count: count}
 }
 
-// vram pins the devices of a VRAM placement or executor, beside the class ceiling.
-func (call *call) vram(devices []int32, gpuClassCeiling GPUClass) C.uform_vram_options_t {
+// vram pins the devices of a VRAM placement or executor.
+func (call *call) vram(devices []int32) C.uform_vram_options_t {
 	ordinals, count := call.ints(devices)
-	return C.uform_vram_options_t{
-		devices:           ordinals,
-		devices_count:     count,
-		gpu_class_ceiling: C.uform_gpu_class_t(gpuClassCeiling),
-	}
+	return C.uform_vram_options_t{devices: ordinals, devices_count: count}
 }
 
 // bytes pins a byte slice as the view the C interface reads, with no terminator and no copy.

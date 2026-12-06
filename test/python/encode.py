@@ -288,6 +288,12 @@ def test_closing_an_executor_stops_its_verbs_and_keeps_results(model: uform.Mode
         model.on(pool).text_encode(TEXTS)
 
 
+def test_a_batch_past_the_scratch_limit_runs_out_of_memory(model: uform.Model):
+    """A RAM executor capping each thread's scratch refuses a batch whose activations pass the cap."""
+    with uform.Executor.for_ram(threads=1, scratch_limit=64) as capped, pytest.raises(uform.OutOfMemoryError):
+        model.on(capped).text_encode(TEXTS)
+
+
 def test_a_tape_pair_past_its_data_is_refused(model: uform.Model, arena: uform.Arena):
     """Offsets ending past the data would read out of bounds, so the binding refuses them."""
     with pytest.raises(uform.ShapeMismatchError):

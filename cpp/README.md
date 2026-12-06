@@ -147,7 +147,8 @@ One executor serves any number of models of its residency.
 auto [threads, threads_status] = uf::executor_t::for_ram({.threads = 8});         // eight threads, where zero takes 7/8 of the cores less one
 std::int32_t const domains[] = {1};
 auto [numa, numa_status] = uf::executor_t::for_ram({.ram = {.memory_domains = domains, .memory_domains_count = 1}});
-auto [serial, serial_status] = uf::executor_t::for_ram({.ram = {.cpu_class_ceiling = uform_cpu_class_serial_k}});
+auto [serial, serial_status] = uf::executor_t::for_ram({.cpu_class_ceiling = uform_cpu_class_serial_k});
+auto [capped, capped_status] = uf::executor_t::for_ram({.scratch_limit = 64 << 20}); // 64 MB of scratch per thread, past which calls fail
 std::int32_t const devices[] = {0, 1};
 auto [streams, streams_status] = uf::executor_t::for_vram({.vram = {.devices = devices, .devices_count = 2}});
 uf::executor_t local;                                                   // owns nothing, runs on the calling thread

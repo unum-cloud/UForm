@@ -16,7 +16,7 @@ import (
 )
 
 func Example() {
-	executor, err := uform.ExecutorForRam(nil, uform.CPUClassUnknown, 0) // the threads every receiver names
+	executor, err := uform.ExecutorForRam(nil, uform.CPUClassUnknown, 0, 0) // the threads every receiver names
 	if err != nil {
 		log.Fatal(err)
 	}

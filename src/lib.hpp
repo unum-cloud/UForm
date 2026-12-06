@@ -1383,6 +1383,9 @@ struct uform_executor_handle_t {
      *  dispatches on; unknown on a RAM executor. */
     uf::gpu_class_t gpu_class = uf::gpu_class_t::unknown_k;
 
+    /** A RAM executor's ceiling on each thread's scratch, zero for none. */
+    std::size_t scratch_limit = 0;
+
     /** Host pages for what only a VRAM executor's decoders read: the plans and every thread's
      *  decode window, reserved before each call allocates them. */
     uf::chunked_arena_t staging;

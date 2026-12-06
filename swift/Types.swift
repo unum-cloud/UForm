@@ -451,24 +451,14 @@ final class Landing {
         return uform_bytes_view_t(data: bytes, length: utf8.count)
     }
 
-    /// Builds the host placement every RAM load and executor takes; nil `cpuClassCeiling` sets no
-    /// ceiling.
-    func ram(_ memoryDomains: [Int32], _ cpuClassCeiling: CPUClass?) -> uform_ram_options_t {
-        uform_ram_options_t(
-            memory_domains: copy(memoryDomains),
-            memory_domains_count: memoryDomains.count,
-            cpu_class_ceiling: cpuClassCeiling?.raw ?? uform_cpu_class_unknown_k
-        )
+    /// Builds the host placement every RAM load and executor takes.
+    func ram(_ memoryDomains: [Int32]) -> uform_ram_options_t {
+        uform_ram_options_t(memory_domains: copy(memoryDomains), memory_domains_count: memoryDomains.count)
     }
 
-    /// Builds the device placement every VRAM load and executor takes; nil `gpuClassCeiling` sets
-    /// no ceiling.
-    func vram(_ devices: [Int32], _ gpuClassCeiling: GPUClass?) -> uform_vram_options_t {
-        uform_vram_options_t(
-            devices: copy(devices),
-            devices_count: devices.count,
-            gpu_class_ceiling: gpuClassCeiling?.raw ?? uform_gpu_class_unknown_k
-        )
+    /// Builds the device placement every VRAM load and executor takes.
+    func vram(_ devices: [Int32]) -> uform_vram_options_t {
+        uform_vram_options_t(devices: copy(devices), devices_count: devices.count)
     }
 
     /// Lays `items` end to end with Apache Arrow offsets around them, as every ragged input
@@ -625,19 +615,24 @@ public final class Executor: @unchecked Sendable {
     /// domains local to `memoryDomains`; an empty list derives every node the process may allocate
     /// on. Zero `threads` takes 7/8 of the cores those domains span. A `cpuClassCeiling`
     /// dispatches as the newest compiled class the CPU runs at or under it; nil sets no ceiling.
+    /// A zero `scratchLimit` lets each thread's scratch grow to the largest batch, and a call past
+    /// a nonzero one throws `.outOfMemory`.
     /// Calls `uform_executor_for_ram`.
     public static func forRam(
         memoryDomains: [Int32] = [],
         cpuClassCeiling: CPUClass? = nil,
-        threads: Int = 0
+        threads: Int = 0,
+        scratchLimit: Int = 0
     ) throws(UFormError) -> Executor {
         let landing = Landing()
         let executor = landing.slots(uform_executor_t?.none)
         var arguments = uform_executor_for_ram_t(
             executor: executor,
             outcome: landing.outcome,
-            ram: landing.ram(memoryDomains, cpuClassCeiling),
-            threads: threads
+            ram: landing.ram(memoryDomains),
+            cpu_class_ceiling: cpuClassCeiling?.raw ?? uform_cpu_class_unknown_k,
+            threads: threads,
+            scratch_limit: scratchLimit
         )
         uform_executor_for_ram(&arguments)
         return try landing.read { () throws(UFormError) in Executor(raw: try created(executor)) }
@@ -670,8 +665,10 @@ public final class Executor: @unchecked Sendable {
         var arguments = uform_executor_for_vram_t(
             executor: executor,
             outcome: landing.outcome,
-            vram: landing.vram(devices, gpuClassCeiling),
-            ram: landing.ram(memoryDomains, cpuClassCeiling),
+            vram: landing.vram(devices),
+            gpu_class_ceiling: gpuClassCeiling?.raw ?? uform_gpu_class_unknown_k,
+            ram: landing.ram(memoryDomains),
+            cpu_class_ceiling: cpuClassCeiling?.raw ?? uform_cpu_class_unknown_k,
             streams: streamHandles,
             scratch_limit: scratchLimit
         )
@@ -798,7 +795,10 @@ struct ArenaWrite {
     func read<Value, Failure: Swift.Error>(_ body: () throws(Failure) -> Value) throws(Failure) -> Value {
         precondition(uform_arena_export_open(arena.raw) == uform_status_success_k, "a call holds the arena")
         defer { uform_arena_export_close(arena.raw) }
-        precondition(uform_arena_generation(arena.raw) == generation, "the arena was rewound since this view was written")
+        precondition(
+            uform_arena_generation(arena.raw) == generation,
+            "the arena was rewound since this view was written"
+        )
         precondition(arena.placement.hostAccess == .readable, "the outputs are memory the host may not read")
         return try body()
     }

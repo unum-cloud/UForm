@@ -69,8 +69,7 @@ void uform_model_load_ram(uform_model_load_ram_t* arguments) {
     if (reject_if(!arguments->model, uform_status_invalid_argument_k, "The model output must not be null", outcome))
         return;
     *arguments->model = nullptr;
-    if (reject_quantization(arguments->quantization, outcome) ||
-        reject_ceiling(arguments->ram.cpu_class_ceiling, outcome))
+    if (reject_quantization(arguments->quantization, outcome) || reject_ceiling(arguments->cpu_class_ceiling, outcome))
         return;
     if (reject_if(!arguments->path.data || !arguments->path.length, uform_status_invalid_argument_k,
                   "The path must not be empty", outcome))
@@ -89,8 +88,7 @@ void uform_model_load_ram_buffer(uform_model_load_ram_buffer_t* arguments) {
     if (reject_if(!arguments->model, uform_status_invalid_argument_k, "The model output must not be null", outcome))
         return;
     *arguments->model = nullptr;
-    if (reject_quantization(arguments->quantization, outcome) ||
-        reject_ceiling(arguments->ram.cpu_class_ceiling, outcome))
+    if (reject_quantization(arguments->quantization, outcome) || reject_ceiling(arguments->cpu_class_ceiling, outcome))
         return;
     if (reject_if(!arguments->buffer.data || !arguments->buffer.length, uform_status_invalid_argument_k,
                   "The checkpoint must not be empty", outcome))

@@ -42,6 +42,7 @@ pub struct uform_model_load_ram_t {
     pub completion: uform_completion_t,
     pub path: uform_bytes_view_t,
     pub ram: uform_ram_options_t,
+    pub cpu_class_ceiling: uform_cpu_class_t,
     pub quantization: uform_scalar_t,
     pub progress: uform_progress_t,
 }
@@ -54,6 +55,7 @@ pub struct uform_model_load_ram_buffer_t {
     pub completion: uform_completion_t,
     pub buffer: uform_bytes_view_t,
     pub ram: uform_ram_options_t,
+    pub cpu_class_ceiling: uform_cpu_class_t,
     pub quantization: uform_scalar_t,
     pub progress: uform_progress_t,
 }
@@ -66,6 +68,7 @@ pub struct uform_model_load_vram_t {
     pub completion: uform_completion_t,
     pub path: uform_bytes_view_t,
     pub vram: uform_vram_options_t,
+    pub gpu_class_ceiling: uform_gpu_class_t,
     pub quantization: uform_scalar_t,
     pub progress: uform_progress_t,
 }
@@ -78,6 +81,7 @@ pub struct uform_model_load_vram_buffer_t {
     pub completion: uform_completion_t,
     pub buffer: uform_bytes_view_t,
     pub vram: uform_vram_options_t,
+    pub gpu_class_ceiling: uform_gpu_class_t,
     pub quantization: uform_scalar_t,
     pub progress: uform_progress_t,
 }
@@ -311,7 +315,7 @@ impl<'config, Bytes: Deref<Target = [u8]>> From<&'config Bytes> for ModelLoadVra
 /// use uform::*;
 ///
 /// let model = Model::load_ram("model.safetensors")?;
-/// let executor = Executor::for_ram(&[], None, 0)?;
+/// let executor = Executor::for_ram(&[], None, 0, 0)?;
 /// let mut arena = Arena::new_in(&executor)?;
 /// let encoded = model.on(&executor).text_encode(&["a caption"], Outputs::EMBEDDINGS, Scalar::F32, &mut arena)?;
 /// if let Some(embeddings) = encoded.embeddings {
@@ -359,7 +363,7 @@ impl Model {
     /// use uform::*;
     ///
     /// let model = Model::load_ram("model.safetensors")?;
-    /// let executor = Executor::for_ram(&[], None, 0)?;
+    /// let executor = Executor::for_ram(&[], None, 0, 0)?;
     /// let mut arena = Arena::new_in(&executor)?;
     /// let texts = vec![String::from("a caption")];
     /// let call = model.deferred(&executor).text_encode(&texts, Outputs::EMBEDDINGS, Scalar::F32, &mut arena)?;
@@ -373,7 +377,7 @@ impl Model {
     /// use uform::*;
     ///
     /// let model = Model::load_ram("model.safetensors")?;
-    /// let executor = Executor::for_ram(&[], None, 0)?;
+    /// let executor = Executor::for_ram(&[], None, 0, 0)?;
     /// let mut arena = Arena::new_in(&executor)?;
     /// let texts = vec![String::from("a caption")];
     /// let call = model.deferred(&executor).text_encode(texts, Outputs::EMBEDDINGS, Scalar::F32, &mut arena)?;
@@ -402,7 +406,8 @@ impl Model {
                 outcome: &mut outcome,
                 completion: uform_completion_blocking_k,
                 path: path_view(config.path)?,
-                ram: ram_options(config.memory_domains, config.cpu_class_ceiling),
+                ram: ram_options(config.memory_domains),
+                cpu_class_ceiling: config.cpu_class_ceiling.map_or(0, |ceiling| ceiling as uform_cpu_class_t),
                 quantization: config.quantization as uform_scalar_t,
                 progress,
             })
@@ -425,7 +430,8 @@ impl Model {
                 outcome: &mut outcome,
                 completion: uform_completion_blocking_k,
                 buffer: config.buffer.into(),
-                ram: ram_options(config.memory_domains, config.cpu_class_ceiling),
+                ram: ram_options(config.memory_domains),
+                cpu_class_ceiling: config.cpu_class_ceiling.map_or(0, |ceiling| ceiling as uform_cpu_class_t),
                 quantization: config.quantization as uform_scalar_t,
                 progress,
             })
@@ -448,7 +454,8 @@ impl Model {
                 outcome: &mut outcome,
                 completion: uform_completion_blocking_k,
                 path: path_view(config.path)?,
-                vram: vram_options(config.devices, config.gpu_class_ceiling),
+                vram: vram_options(config.devices),
+                gpu_class_ceiling: config.gpu_class_ceiling.map_or(0, |ceiling| ceiling as uform_gpu_class_t),
                 quantization: config.quantization as uform_scalar_t,
                 progress,
             })
@@ -471,7 +478,8 @@ impl Model {
                 outcome: &mut outcome,
                 completion: uform_completion_blocking_k,
                 buffer: config.buffer.into(),
-                vram: vram_options(config.devices, config.gpu_class_ceiling),
+                vram: vram_options(config.devices),
+                gpu_class_ceiling: config.gpu_class_ceiling.map_or(0, |ceiling| ceiling as uform_gpu_class_t),
                 quantization: config.quantization as uform_scalar_t,
                 progress,
             })
