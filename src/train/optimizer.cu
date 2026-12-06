@@ -50,7 +50,7 @@ static __global__ void __launch_bounds__(util::kernel_block_size_default_k, 1)
         util::u32_t const column = blockIdx.x * util::warp_size_k + lane_index;
         util::f32_t band_total = 0.0f;
         if (column < cols) {
-#pragma unroll 16 // keeps the band's loads in flight ahead of the ordered sum
+#pragma unroll util::band_loads_in_flight_k
             for (util::u32_t row = warp_index; row < rows; row += warps_k) {
                 util::f32_t const gradient = adafactor_gradient_(state, reduced_gradients, row, column);
                 band_total += gradient * gradient;

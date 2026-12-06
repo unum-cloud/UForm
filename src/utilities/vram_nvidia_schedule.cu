@@ -81,7 +81,7 @@ __global__ void __launch_bounds__(256) util::transpose_bf16_kernel(util::bf16r2_
                                               : zero;
     util::u32_t const first[4] = {upper.x, upper.y, upper.z, upper.w};
     util::u32_t const second[4] = {lower.x, lower.y, lower.z, lower.w};
-#pragma unroll
+#pragma unroll 4u
     for (util::u32_t word = 0; word != 4u; ++word) {
         util::u32_t const tile_row = quad * 8u + 2u * word; // the two transposed rows this word's columns become
         tile[tile_row][pair] = __byte_perm(first[word], second[word], 0x5410);

@@ -309,6 +309,10 @@ struct gpu_numerics_t {
  *  not a measurement. */
 inline constexpr unsigned kernel_grid_cap_k = 4096u;
 
+/** Rows a column band keeps in flight ahead of its ordered sum, covering DRAM latency with
+ *  independent loads. */
+inline constexpr unsigned band_loads_in_flight_k = 16u;
+
 /** The one grid-size formula for grid-strided kernels over @p scalars elements: at least one
  *  CTA, at most @ref kernel_grid_cap_k . */
 [[nodiscard]] inline constexpr unsigned grid_size_for(std::size_t scalars,

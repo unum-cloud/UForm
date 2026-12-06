@@ -51,8 +51,9 @@ function (uform_gpu_bundle target_ vendor_ name_ source_)
             OUTPUT ${bundle_}
             COMMAND ${CMAKE_HIP_COMPILER} -x hip -std=c++23 ${offload_} ${includes_} ${definitions_} -M -MT ${bundle_}
                     -MF ${bundle_}.d ${CMAKE_CURRENT_SOURCE_DIR}/${source_}
-            COMMAND ${CMAKE_HIP_COMPILER} -x hip --cuda-device-only -c -std=c++23 -O3 ${offload_} ${includes_}
-                    ${definitions_} ${CMAKE_CURRENT_SOURCE_DIR}/${source_} -o ${bundle_}
+            COMMAND ${CMAKE_HIP_COMPILER} -x hip --cuda-device-only -c -std=c++23 -O3
+                    $<$<BOOL:${UFORM_WERROR}>:-Werror=pass-failed> ${offload_} ${includes_} ${definitions_}
+                    ${CMAKE_CURRENT_SOURCE_DIR}/${source_} -o ${bundle_}
             DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/${source_}
             DEPFILE ${bundle_}.d
             COMMENT "Compiling the ${name_} kernels"

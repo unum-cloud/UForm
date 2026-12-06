@@ -72,7 +72,7 @@ __global__ void ut::rmsnorm_backward_kernel(util::bf16r2_view_t input, util::bf1
     }
     for (util::u32_t channel = threadIdx.x; channel < width; channel += blockDim.x) {
         util::f32_t band_total = 0.0f;
-#pragma unroll 16 // keeps the band's loads in flight ahead of the ordered sum
+#pragma unroll util::band_loads_in_flight_k
         for (std::size_t row = band_first; row < band_end; ++row)
             band_total += __bfloat162float(output_grad[row, channel]) * __bfloat162float(input[row, channel]) *
                           inverse_rms[row];
@@ -134,7 +134,7 @@ __global__ void ut::rmscast_backward_kernel(util::f32r2_view_t input, util::bf16
     __syncthreads();
     for (util::u32_t channel = threadIdx.x; channel < width; channel += blockDim.x) {
         util::f32_t band_total = 0.0f;
-#pragma unroll 16 // keeps the band's loads in flight ahead of the ordered sum
+#pragma unroll util::band_loads_in_flight_k
         for (std::size_t row = band_first; row < band_end; ++row)
             band_total += output_grad[row, channel] * input[row, channel] * band_inverse_rms[row - band_first];
         scale_grad_partials[blockIdx.x, channel] = band_total;

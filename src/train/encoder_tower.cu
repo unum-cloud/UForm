@@ -95,13 +95,13 @@ static __global__ void __launch_bounds__(util::kernel_block_size_default_k, 1)
         util::f32_t lane_totals[warps_k] = {};
         for (std::size_t run = row + warp_index; run < tokens && sorted_tokens[run] == token; run += warps_k) {
             std::size_t const position = sorted_positions[run];
-#pragma unroll
+#pragma unroll warps_k
             for (unsigned tile = 0; tile != warps_k; ++tile) {
                 util::u32_t const channel = chunk_first + tile * util::warp_size_k + lane_index;
                 if (channel < hidden) lane_totals[tile] += __bfloat162float(token_grad[position, channel]);
             }
         }
-#pragma unroll
+#pragma unroll warps_k
         for (unsigned tile = 0; tile != warps_k; ++tile) band_totals[warp_index][tile][lane_index] = lane_totals[tile];
         __syncthreads();
         util::u32_t const channel = chunk_first + threadIdx.x;
