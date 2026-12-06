@@ -30,7 +30,7 @@
 
 #include <stdbool.h> // `bool`
 #include <stddef.h>  // `size_t`
-#include <stdint.h>  // `uint32_t`
+#include <stdint.h>  // `uint32_t`, `uint64_t`
 
 #include <node_api.h>
 
@@ -50,6 +50,9 @@ enum {
     /** Heap blocks one call may own, freed together once it is final: the offsets it widened
      *  to @c size_t, at most a training step's six tapes and edge sets. */
     uform_js_owned_k = 6,
+
+    /** The TypedArray as wide as @c size_t, which the library's offsets read in place. */
+    uform_js_size_array_k = sizeof(size_t) == sizeof(uint64_t) ? napi_biguint64_array : napi_uint32_array,
 };
 
 /** The surfaces an encode call keeps, as the @c outputs flags of the TypeScript side spell them. */

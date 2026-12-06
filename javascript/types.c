@@ -374,7 +374,7 @@ bool uform_js_offsets_from_value(napi_env env, napi_value value, char const* fie
         (type != napi_biguint64_array && type != napi_uint32_array))
         return uform_js_throw_field(env, field, "must be a BigUint64Array or a Uint32Array");
     if (!elements) return uform_js_throw_field(env, field, "must hold one more offset than entries");
-    if (uform_js_typedarray_unit_bytes(type) == sizeof(size_t)) { // as wide as `size_t`, so read in place
+    if (type == uform_js_size_array_k) { // as wide as `size_t`, so read in place
         *offsets = (size_t const*)data;
         *count = elements - 1;
         return true;
@@ -980,9 +980,7 @@ napi_value uform_js_rows_object(napi_env env, napi_value arena, uform_rows_view_
 }
 
 napi_value uform_js_offsets_view(napi_env env, napi_value arena, size_t const* offsets, size_t count) {
-    bool const wide = sizeof(size_t) == 8;
-    return uform_js_arena_view(env, arena, wide ? napi_biguint64_array : napi_uint32_array, offsets,
-                               (count + 1) * sizeof(size_t), count + 1);
+    return uform_js_arena_view(env, arena, uform_js_size_array_k, offsets, (count + 1) * sizeof(size_t), count + 1);
 }
 
 /** A device number, or @c null for the -1 of host pages. */

@@ -364,8 +364,7 @@ struct row_partition_t {
         positions = fu::max_of(positions, last_tube);
     }
     if (batch.contains(modality_t::audio_k)) tower.audio_chunk_samples = batch.audio.chunk_samples;
-    tower.rope_max_positions = static_cast<util::u32_t>(
-        fu::min_of<util::u64_t>(positions, (std::numeric_limits<util::u32_t>::max)()));
+    tower.rope_max_positions = util::saturating_narrow<util::u32_t>(positions);
     tower.token_width = config.late_interacts() ? config.late_interaction.width : 0u;
     return tower;
 }

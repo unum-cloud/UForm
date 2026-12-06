@@ -235,6 +235,13 @@ template <std::unsigned_integral integer_type_>
     return static_cast<integer_type_>(below + multiple);
 }
 
+/** @p value narrowed to @p narrow_type_, saturating at the greatest value it holds. */
+template <std::unsigned_integral narrow_type_>
+constexpr narrow_type_ saturating_narrow(std::uint64_t value) noexcept {
+    return std::in_range<narrow_type_>(value) ? static_cast<narrow_type_>(value)
+                                              : (std::numeric_limits<narrow_type_>::max)();
+}
+
 /** Whether @p a times @p b exceeds what @p integer_type_ holds. */
 template <std::unsigned_integral integer_type_>
 [[nodiscard]] constexpr bool wraps_on_multiply(integer_type_ a, std::type_identity_t<integer_type_> b) noexcept {

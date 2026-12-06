@@ -38,6 +38,7 @@
 #include <limits>     // `std::numeric_limits` — a mismatched non-finite lane's difference
 #include <span>       // `std::span` — the Rust dumps' destination
 #include <string>     // `std::string` — the round trip's path
+#include <utility>    // `std::in_range` — whether a mapping fits the address space
 #include <vector>     // `std::vector`
 
 #include <numkong/capabilities.h>
@@ -628,8 +629,8 @@ static void test_checkpoint_bounds() {
     }
 }
 
-/** Verifies 64-bit native file offsets, sparse I/O past 2 GiB, and rejection of out-of-range
- *  offsets and unrepresentable mappings. */
+/** Verifies 64-bit native file offsets, sparse I/O past 2 and 4 GiB, rejection of out-of-range
+ *  offsets, and mappings past 4 GiB, refused where @c std::size_t cannot span them. */
 static void test_large_file_offsets(std::string const& path) {
 #if !UFORM_OS_WINDOWS_
     static_assert(sizeof(off_t) == 8, "Native file offsets must stay 64-bit");
@@ -662,19 +663,18 @@ static void test_large_file_offsets(std::string const& path) {
                     std::equal(written.begin(), written.end(), read_back.begin(), read_back.end()),
                 "read back past 2 GiB");
 
-    if constexpr (sizeof(std::size_t) < sizeof(u64_t)) {
-        constexpr u64_t over_size_max_k = (u64_t {1} << 32) + 4096;
-        auto [tail_landed, tail_status] = util::write_native_file(file, over_size_max_k, std::span {written}.first(1));
-        expect_true(tail_status && tail_landed == 1, "write past 4 GiB: {}", tail_status.description_);
-    }
-
+    constexpr u64_t over_size_max_k = (u64_t {1} << 32) + 4096;
+    auto [tail_landed, tail_status] = util::write_native_file(file, over_size_max_k, std::span {written}.first(1));
+    expect_true(tail_status && tail_landed == 1, "write past 4 GiB: {}", tail_status.description_);
     expect_true(util::close_native_file(file), "close sparse file");
 
-    if constexpr (sizeof(std::size_t) < sizeof(u64_t)) {
-        auto [mapped, map_status] = util::mapped_file_t::map(sz::string_view_t {path});
+    auto [mapped, map_status] = util::mapped_file_t::map(sz::string_view_t {path});
+    if (std::in_range<std::size_t>(over_size_max_k + 1))
+        expect_true(map_status && mapped.bytes().size() == over_size_max_k + 1 && mapped.bytes().back() == written[0],
+                    "mapping a file past 4 GiB: {}", map_status.description_);
+    else
         expect_true(!map_status && map_status.status_ == status_code_t::out_of_memory_k,
-                    "mapping file past 4 GiB rejected");
-    }
+                    "mapping a file past 4 GiB refused");
 
     std::error_code ignored;
     std::filesystem::remove(path, ignored);
