@@ -650,6 +650,15 @@ template <typename writer_type_>
 
 #pragma region Shared Libraries
 
+/** One library's file name as ELF, Mach-O and Windows systems install it, and the Homebrew formula
+ *  that ships it, whose own prefix holds it even when the formula is keg-only. */
+struct library_names_t {
+    char const* elf = nullptr;
+    char const* mach_o = nullptr;
+    char const* windows = nullptr;
+    char const* formula = nullptr;
+};
+
 /** A shared library opened by name and kept open for the process's life, as the entry points
  *  resolved from it are never unloaded; empty where the system has no such library or, as on
  *  WASI, no loader. */
@@ -664,6 +673,37 @@ struct shared_library_t {
         return {};
 #else
         return {dlopen(name, RTLD_NOW | RTLD_LOCAL)};
+#endif
+    }
+
+    /** Opens the library under this platform's name, then on macOS from Homebrew's shared and
+     *  per-formula prefixes and from MacPorts', which its loader never searches; answers the
+     *  empty one where none opens. */
+    static shared_library_t open(library_names_t const& names) noexcept {
+#if UFORM_OS_WINDOWS_
+        return open(names.windows);
+#elif UFORM_OS_APPLE_
+        if (shared_library_t library = open(names.mach_o)) return library;
+        char const* const prefixes[][3] = {{"/opt/homebrew/lib/", "", ""},
+                                           {"/opt/homebrew/opt/", names.formula, "/lib/"},
+                                           {"/usr/local/lib/", "", ""},
+                                           {"/usr/local/opt/", names.formula, "/lib/"},
+                                           {"/opt/local/lib/", "", ""}}; // vendor-boundary: `dlopen` paths
+        for (auto const& parts : prefixes) {
+            char path[256];
+            std::size_t length = 0;
+            for (char const* part : {parts[0], parts[1], parts[2], names.mach_o}) { // vendor-boundary
+                std::size_t const part_length = std::strlen(part);
+                if (length + part_length >= sizeof(path)) return {};
+                std::memcpy(path + length, part, part_length);
+                length += part_length;
+            }
+            path[length] = '\0';
+            if (shared_library_t library = open(path)) return library;
+        }
+        return {};
+#else
+        return open(names.elf);
 #endif
     }
 

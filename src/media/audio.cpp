@@ -35,6 +35,19 @@ using util::i64_t;
 using util::shared_library_t;
 using util::u8_t;
 
+/** FFmpeg 8's libraries, at the majors whose headers the build fetches. */
+struct audio_libraries_t {
+    util::library_names_t format {"libavformat.so.62", "libavformat.62.dylib", "avformat-62.dll",
+                                  "ffmpeg@8"}; // vendor-boundary
+    util::library_names_t codec {"libavcodec.so.62", "libavcodec.62.dylib", "avcodec-62.dll",
+                                 "ffmpeg@8"}; // vendor-boundary
+    util::library_names_t utility {"libavutil.so.60", "libavutil.60.dylib", "avutil-60.dll",
+                                   "ffmpeg@8"}; // vendor-boundary
+    util::library_names_t resample {"libswresample.so.6", "libswresample.6.dylib", "swresample-6.dll",
+                                    "ffmpeg@8"}; // vendor-boundary
+};
+static constexpr audio_libraries_t audio_libraries_k {};
+
 /** FFmpeg 8's entries this file calls, resolved from the system's libraries at first use; empty
  *  where any of them is absent. */
 struct audio_libav_t {
@@ -74,15 +87,10 @@ struct audio_libav_t {
     explicit operator bool() const noexcept { return swr_free != nullptr; }
 
     static audio_libav_t load() noexcept {
-        shared_library_t format, codec, utility, resample;
-        for (char const* name : {"libavformat.so.62", "libavformat.62.dylib"}) // vendor-boundary
-            if ((format = shared_library_t::open(name))) break;
-        for (char const* name : {"libavcodec.so.62", "libavcodec.62.dylib"}) // vendor-boundary
-            if ((codec = shared_library_t::open(name))) break;
-        for (char const* name : {"libavutil.so.60", "libavutil.60.dylib"}) // vendor-boundary
-            if ((utility = shared_library_t::open(name))) break;
-        for (char const* name : {"libswresample.so.6", "libswresample.6.dylib"}) // vendor-boundary
-            if ((resample = shared_library_t::open(name))) break;
+        shared_library_t const format = shared_library_t::open(audio_libraries_k.format);
+        shared_library_t const codec = shared_library_t::open(audio_libraries_k.codec);
+        shared_library_t const utility = shared_library_t::open(audio_libraries_k.utility);
+        shared_library_t const resample = shared_library_t::open(audio_libraries_k.resample);
         audio_libav_t api;
         bool const resolved = format.resolve("avformat_alloc_context", api.avformat_alloc_context) &&
                               format.resolve("avformat_open_input", api.avformat_open_input) &&
@@ -125,7 +133,7 @@ struct audio_libav_t {
 
 /** Why a clip cannot decode where FFmpeg 8 is absent. */
 inline constexpr char const* audio_libraries_missing_k =
-    "Audio decoding needs FFmpeg 8: libavformat.so.62, libavcodec.so.62, libavutil.so.60 and libswresample.so.6";
+    "Audio decoding needs FFmpeg 8's libavformat, libavcodec, libavutil and libswresample";
 
 /** Working buffer size of the custom @c AVIOContext ; FFmpeg's own 32 KB default. */
 inline constexpr std::size_t audio_avio_buffer_bytes_k = 32u * 1024u;

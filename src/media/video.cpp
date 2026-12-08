@@ -31,6 +31,19 @@ using util::bytes_view_t;
 using util::i64_t;
 using util::shared_library_t;
 
+/** FFmpeg 8's libraries, at the majors whose headers the build fetches. */
+struct video_libraries_t {
+    util::library_names_t format {"libavformat.so.62", "libavformat.62.dylib", "avformat-62.dll",
+                                  "ffmpeg@8"}; // vendor-boundary
+    util::library_names_t codec {"libavcodec.so.62", "libavcodec.62.dylib", "avcodec-62.dll",
+                                 "ffmpeg@8"}; // vendor-boundary
+    util::library_names_t utility {"libavutil.so.60", "libavutil.60.dylib", "avutil-60.dll",
+                                   "ffmpeg@8"}; // vendor-boundary
+    util::library_names_t scale {"libswscale.so.9", "libswscale.9.dylib", "swscale-9.dll",
+                                 "ffmpeg@8"}; // vendor-boundary
+};
+static constexpr video_libraries_t video_libraries_k {};
+
 /** FFmpeg 8's entries this file calls, resolved from the system's libraries at first use; empty
  *  where any of them is absent. */
 struct video_libav_t {
@@ -78,15 +91,10 @@ struct video_libav_t {
     explicit operator bool() const noexcept { return sws_freeContext != nullptr; }
 
     static video_libav_t load() noexcept {
-        shared_library_t format, codec, utility, scale;
-        for (char const* name : {"libavformat.so.62", "libavformat.62.dylib"}) // vendor-boundary
-            if ((format = shared_library_t::open(name))) break;
-        for (char const* name : {"libavcodec.so.62", "libavcodec.62.dylib"}) // vendor-boundary
-            if ((codec = shared_library_t::open(name))) break;
-        for (char const* name : {"libavutil.so.60", "libavutil.60.dylib"}) // vendor-boundary
-            if ((utility = shared_library_t::open(name))) break;
-        for (char const* name : {"libswscale.so.9", "libswscale.9.dylib"}) // vendor-boundary
-            if ((scale = shared_library_t::open(name))) break;
+        shared_library_t const format = shared_library_t::open(video_libraries_k.format);
+        shared_library_t const codec = shared_library_t::open(video_libraries_k.codec);
+        shared_library_t const utility = shared_library_t::open(video_libraries_k.utility);
+        shared_library_t const scale = shared_library_t::open(video_libraries_k.scale);
         video_libav_t api;
         bool const resolved = format.resolve("avformat_alloc_context", api.avformat_alloc_context) &&
                               format.resolve("avformat_open_input", api.avformat_open_input) &&
@@ -136,8 +144,7 @@ struct video_libav_t {
 
 /** Why a container cannot demux or decode where FFmpeg 8 is absent. */
 inline constexpr char const* video_libraries_missing_k =
-    "Video demuxing and decoding need FFmpeg 8: libavformat.so.62, libavcodec.so.62, libavutil.so.60 and " //
-    "libswscale.so.9";
+    "Video demuxing and decoding need FFmpeg 8's libavformat, libavcodec, libavutil and libswscale";
 
 /** Working buffer size of the custom @c AVIOContext ; FFmpeg's own 32 KB default. */
 inline constexpr std::size_t video_avio_buffer_bytes_k = 32u * 1024u;

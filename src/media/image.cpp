@@ -21,6 +21,15 @@ namespace util = unum::uform::utilities;
 using namespace um;
 using util::shared_library_t;
 
+/** The image codecs' libraries, at the majors whose headers the build fetches. */
+struct image_libraries_t {
+    util::library_names_t png {"libpng16.so.16", "libpng16.16.dylib", "libpng16.dll", "libpng"}; // vendor-boundary
+    util::library_names_t turbojpeg {"libturbojpeg.so.0", "libturbojpeg.0.dylib", "turbojpeg.dll",
+                                     "jpeg-turbo"};                                        // vendor-boundary
+    util::library_names_t webp {"libwebp.so.7", "libwebp.7.dylib", "libwebp.dll", "webp"}; // vendor-boundary
+};
+static constexpr image_libraries_t image_libraries_k {};
+
 /** The system's libpng 1.6, opened at first use; empty where it is absent. */
 struct png_library_t {
     int (*png_image_begin_read_from_memory)(png_imagep, png_const_voidp, std::size_t) = nullptr;
@@ -30,9 +39,7 @@ struct png_library_t {
     explicit operator bool() const noexcept { return png_image_free != nullptr; }
 
     static png_library_t load() noexcept {
-        shared_library_t library;
-        for (char const* name : {"libpng16.so.16", "libpng16.16.dylib"}) // vendor-boundary
-            if ((library = shared_library_t::open(name))) break;
+        shared_library_t const library = shared_library_t::open(image_libraries_k.png);
         png_library_t api;
         bool const resolved = library.resolve("png_image_begin_read_from_memory",
                                               api.png_image_begin_read_from_memory) &&
@@ -55,9 +62,7 @@ struct turbojpeg_library_t {
     explicit operator bool() const noexcept { return tjDecompress2 != nullptr; }
 
     static turbojpeg_library_t load() noexcept {
-        shared_library_t library;
-        for (char const* name : {"libturbojpeg.so.0", "libturbojpeg.0.dylib"}) // vendor-boundary
-            if ((library = shared_library_t::open(name))) break;
+        shared_library_t const library = shared_library_t::open(image_libraries_k.turbojpeg);
         turbojpeg_library_t api;
         bool const resolved = library.resolve("tjInitDecompress", api.tjInitDecompress) &&
                               library.resolve("tjDestroy", api.tjDestroy) &&
@@ -76,9 +81,7 @@ struct webp_library_t {
     explicit operator bool() const noexcept { return WebPDecodeRGBAInto != nullptr; }
 
     static webp_library_t load() noexcept {
-        shared_library_t library;
-        for (char const* name : {"libwebp.so.7", "libwebp.7.dylib"}) // vendor-boundary
-            if ((library = shared_library_t::open(name))) break;
+        shared_library_t const library = shared_library_t::open(image_libraries_k.webp);
         webp_library_t api;
         bool const resolved = library.resolve("WebPGetInfo", api.WebPGetInfo) &&
                               library.resolve("WebPDecodeRGBAInto", api.WebPDecodeRGBAInto);
@@ -174,7 +177,7 @@ template <typename integer_type_>
 /** A WebP's pixel extent — the container's canvas size via libwebp's header parser. */
 [[nodiscard]] static expected<image_extent_t> webp_dimensions_(bytes_view_t encoded) noexcept {
     if (!webp_())
-        return expected<image_extent_t>::fail(status_code_t::unsupported_k, "WebP needs libwebp.so.7 installed");
+        return expected<image_extent_t>::fail(status_code_t::unsupported_k, "WebP needs libwebp 1.x installed");
     int width = 0, height = 0;
     if (webp_().WebPGetInfo(codec_bytes_(encoded.data()), encoded.size(), &width, &height) == 0)
         return expected<image_extent_t>::fail(status_code_t::invalid_argument_k, "Malformed WebP header");
@@ -244,13 +247,13 @@ expected_t um::decode_image_rgba(bytes_view_t encoded, image_format_t format, pi
     if (out.extent(2) != image_channels_k)
         return expected_t::fail(status_code_t::unsupported_k, "RGBA decode needs 4 channels, got {}", out.extent(2));
     if (format == format_webp_k) {
-        if (!webp_()) return expected_t::fail(status_code_t::unsupported_k, "WebP needs libwebp.so.7 installed");
+        if (!webp_()) return expected_t::fail(status_code_t::unsupported_k, "WebP needs libwebp 1.x installed");
         return webp_().WebPDecodeRGBAInto(bytes, size, pixels, stride * height, static_cast<int>(stride)) != nullptr
                    ? expected_t {}
                    : expected_t::fail(status_code_t::invalid_argument_k, "Corrupt WebP bitstream or extent mismatch");
     }
     if (format == format_png_k) {
-        if (!png_()) return expected_t::fail(status_code_t::unsupported_k, "PNG needs libpng16.so.16 installed");
+        if (!png_()) return expected_t::fail(status_code_t::unsupported_k, "PNG needs libpng 1.6 installed");
         png_image image {};
         image.version = PNG_IMAGE_VERSION;
         if (png_().png_image_begin_read_from_memory(&image, bytes, size) == 0)
@@ -266,7 +269,7 @@ expected_t um::decode_image_rgba(bytes_view_t encoded, image_format_t format, pi
     if (format != format_jpeg_k)
         return expected_t::fail(status_code_t::invalid_argument_k, "Unrecognized image format");
     if (!turbojpeg_())
-        return expected_t::fail(status_code_t::unsupported_k, "JPEG needs libjpeg-turbo's libturbojpeg.so.0 installed");
+        return expected_t::fail(status_code_t::unsupported_k, "JPEG needs libjpeg-turbo's TurboJPEG installed");
     tjhandle const decoder = turbojpeg_().tjInitDecompress();
     if (!decoder) return expected_t::fail(status_code_t::out_of_memory_k, "No room for the JPEG decoder");
     expected_t decoded = decode_jpeg_(decoder, encoded, out);

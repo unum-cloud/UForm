@@ -25,7 +25,7 @@
 #include <stdatomic.h> // `atomic_int` - the gate a deferred call waits at
 #endif
 #include <math.h>   // `fabs`, `fmax`, `isfinite`, `sqrtf`, `INFINITY`
-#include <stdio.h>  // `printf`, `snprintf`, `fopen`, `fwrite`, `remove`
+#include <stdio.h>  // `printf`, `snprintf`, `fopen`, `fread`, `fwrite`, `remove`
 #include <stdlib.h> // `exit`, `getenv`, `strtod`, `strtoull`
 #include <string.h> // `memcmp`, `memset`, `strcmp`, `strlen`
 #include <time.h>   // `time`, `clock` - the deadline a spin gives up at, and a lingering handler
