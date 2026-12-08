@@ -18,37 +18,39 @@ static char const doc_module[] =                                                
     "batch over buffer-protocol inputs, every output lands in an arena the caller reuses,\n" //
     "and NumPy is never required.";
 
-/** One type the module readies, the name it exports it under, and the layout of
- *  a struct sequence. */
+/** One type the module makes, the name it exports it under, and the spec and base it is made of. */
 static struct {
     char const* name;
-    PyTypeObject* type;
+    PyTypeObject** type;
 
-    /** NULL for every type but a struct sequence. */
-    PyStructSequence_Desc* layout;
+    /** NULL for the one struct sequence, @c Encoded, made from its layout. */
+    PyType_Spec* spec;
+
+    /** NULL for every type but a subclass. */
+    PyTypeObject** base;
 } const module_types[] = {
-    {"Executor", &ExecutorType, NULL},
-    {"Arena", &ArenaType, NULL},
-    {"ArenaBuffer", &ArenaBufferType, NULL},
-    {"RowsTape", &RowsTapeType, NULL},
-    {"Deferred", &DeferredType, NULL},
-    {"On", &OnType, NULL},
-    {"DeferredOn", &DeferredOnType, NULL},
-    {"GPUDevice", &GPUDeviceType, NULL},
+    {"Executor", &ExecutorType, &ExecutorSpec, NULL},
+    {"Arena", &ArenaType, &ArenaSpec, NULL},
+    {"ArenaBuffer", &ArenaBufferType, &ArenaBufferSpec, NULL},
+    {"RowsTape", &RowsTapeType, &RowsTapeSpec, &ArenaBufferType},
+    {"Deferred", &DeferredType, &DeferredSpec, NULL},
+    {"On", &OnType, &OnSpec, NULL},
+    {"DeferredOn", &DeferredOnType, &DeferredOnSpec, NULL},
+    {"GPUDevice", &GPUDeviceType, &GPUDeviceSpec, NULL},
 
-    {"Model", &ModelType, NULL},
-    {"ModelDescription", &ModelDescriptionType, NULL},
+    {"Model", &ModelType, &ModelSpec, NULL},
+    {"ModelDescription", &ModelDescriptionType, &ModelDescriptionSpec, NULL},
 
-    {"Encoded", &EncodedType, &uform_py_encoded_desc},
-    {"TextEncodeStats", &TextEncodeStatsType, NULL},
-    {"ImageEncodeStats", &ImageEncodeStatsType, NULL},
-    {"VideoEncodeStats", &VideoEncodeStatsType, NULL},
-    {"AudioEncodeStats", &AudioEncodeStatsType, NULL},
+    {"Encoded", &EncodedType, NULL, NULL},
+    {"TextEncodeStats", &TextEncodeStatsType, &TextEncodeStatsSpec, NULL},
+    {"ImageEncodeStats", &ImageEncodeStatsType, &ImageEncodeStatsSpec, NULL},
+    {"VideoEncodeStats", &VideoEncodeStatsType, &VideoEncodeStatsSpec, NULL},
+    {"AudioEncodeStats", &AudioEncodeStatsType, &AudioEncodeStatsSpec, NULL},
 
-    {"Mesh", &MeshType, NULL},
-    {"MeshDescription", &MeshDescriptionType, NULL},
-    {"Trainer", &TrainerType, NULL},
-    {"TrainerStepStats", &TrainerStepStatsType, NULL},
+    {"Mesh", &MeshType, &MeshSpec, NULL},
+    {"MeshDescription", &MeshDescriptionType, &MeshDescriptionSpec, NULL},
+    {"Trainer", &TrainerType, &TrainerSpec, NULL},
+    {"TrainerStepStats", &TrainerStepStatsType, &TrainerStepStatsSpec, NULL},
 };
 
 /** The keyword-built structures, readied from their field tables; nested ones before the
@@ -58,10 +60,10 @@ static uform_py_fields_t* const module_fields[] = {
     &LateInteractionType, &ChoicesType,    &ScheduleType,   &MeshOptionsType, &EdgesType,   &RelationsType,
 };
 
-/** Rows of the merged tables: a model offers fourteen methods, a trainer five. */
-enum { merged_methods_max_k = 16 };
+/** Rows of the merged tables: a model offers seventeen methods, a trainer eight. */
+enum { merged_methods_max_k = 24 };
 
-static PyMethodDef model_methods[merged_methods_max_k], trainer_methods[merged_methods_max_k];
+PyMethodDef Model_methods[merged_methods_max_k], Trainer_methods[merged_methods_max_k];
 
 /** Copies the rows of the @p count NULL-terminated @p tables into @p merged, ending it
  *  with a sentinel. */
@@ -83,7 +85,7 @@ static PyMethodDef module_methods[] = {
 };
 
 /** Named with the dotted name the extension is built as, where the import machinery finds
- *  it, while the types keep the undotted `uform.` prefix in their `tp_name`, where the
+ *  it, while the types keep the undotted <tt>uform.</tt> prefix in their spec's name, where the
  *  package re-exports them. */
 static PyModuleDef module_definition = {
     PyModuleDef_HEAD_INIT, .m_name = "uform.lib", .m_doc = doc_module, .m_size = -1, .m_methods = module_methods,
@@ -92,16 +94,17 @@ static PyModuleDef module_definition = {
 PyMODINIT_FUNC PyInit_lib(void) {
     PyMethodDef const* const model_tables[] = {uform_py_model_methods, uform_py_model_verbs, uform_py_encode_verbs};
     PyMethodDef const* const trainer_tables[] = {uform_py_trainer_methods, uform_py_trainer_verbs};
-    methods_merge(model_methods, model_tables, sizeof(model_tables) / sizeof(*model_tables));
-    methods_merge(trainer_methods, trainer_tables, sizeof(trainer_tables) / sizeof(*trainer_tables));
-    ModelType.tp_methods = model_methods;
-    TrainerType.tp_methods = trainer_methods;
+    methods_merge(Model_methods, model_tables, sizeof(model_tables) / sizeof(*model_tables));
+    methods_merge(Trainer_methods, trainer_tables, sizeof(trainer_tables) / sizeof(*trainer_tables));
 
     size_t const types_count = sizeof(module_types) / sizeof(*module_types);
     for (size_t type_index = 0; type_index != types_count; ++type_index) {
-        PyTypeObject* const type = module_types[type_index].type;
-        PyStructSequence_Desc* const layout = module_types[type_index].layout;
-        if ((layout ? PyStructSequence_InitType2(type, layout) : PyType_Ready(type)) < 0) return NULL;
+        PyType_Spec* const spec = module_types[type_index].spec;
+        PyTypeObject** const base = module_types[type_index].base;
+        PyTypeObject* const type = spec ? (PyTypeObject*)PyType_FromSpecWithBases(spec, base ? (PyObject*)*base : NULL)
+                                        : PyStructSequence_NewType(&uform_py_encoded_desc);
+        if (!type) return NULL;
+        *module_types[type_index].type = type;
     }
     size_t const fields_count = sizeof(module_fields) / sizeof(*module_fields);
     for (size_t fields_index = 0; fields_index != fields_count; ++fields_index)
@@ -118,11 +121,12 @@ PyMODINIT_FUNC PyInit_lib(void) {
         PyModule_AddStringConstant(module, "__version__", uform_version_name()) < 0)
         goto failed;
     for (size_t type_index = 0; type_index != types_count; ++type_index)
-        if (PyModule_AddObjectRef(module, module_types[type_index].name, (PyObject*)module_types[type_index].type) < 0)
+        if (PyModule_AddObjectRef(module, module_types[type_index].name, (PyObject*)*module_types[type_index].type) < 0)
             goto failed;
     for (size_t fields_index = 0; fields_index != fields_count; ++fields_index) {
-        PyTypeObject* const type = &module_fields[fields_index]->type;
-        if (PyModule_AddObjectRef(module, type->tp_name + sizeof("uform.") - 1, (PyObject*)type) < 0) goto failed;
+        uform_py_fields_t const* const fields = module_fields[fields_index];
+        if (PyModule_AddObjectRef(module, fields->name + sizeof("uform.") - 1, (PyObject*)fields->type) < 0)
+            goto failed;
     }
     return module;
 

@@ -73,12 +73,12 @@ A trainer runs `step` and `save` blocking on the executor it was created on, and
 
 ## Executors
 
-`uform.Executor.for_ram(threads=0, *, scratch_limit=0, memory_domains=None, cpu_class_ceiling=None)` creates an executor of host threads, and `uform.Executor.for_vram(devices=None, *, scratch_limit=0, gpu_class_ceiling=None)` opens one stream per device.
+`uform.Executor.for_ram(threads=0, *, scratch_limit=0, memory_domains=None, cpu_class_ceiling=None)` creates an executor of host threads, and `uform.Executor.for_vram(devices=None, *, threads=0, scratch_limit=0, gpu_class_ceiling=None)` opens one stream per device, beside `threads` host decoder threads, the caller included, where zero takes the default for their placement.
 A device is named by its position in `uform.gpu_devices()`, which lists every GPU the process can drive as a `uform.GPUDevice`, NVIDIA devices first, then AMD, then Apple.
 A `uform.CPUClass` or `uform.GPUClass` ceiling dispatches as the best class under it the hardware runs, and `None` sets no ceiling.
 An executor runs one call at a time, and a call finding another one holding it raises `ContendedError` once waited for. A deferred call on the executor's own threads finishes while Python only awaits it, and its progress callbacks run on those threads, holding the GIL while they do.
 `executor.drain(uform.Mood.PARKED)` waits until no call holds the executor and its devices are idle, then applies the mood.
-In a `with` block, it closes on exit, which never raises: later verbs naming it raise `UninitializedError`, and its threads or streams are freed once the last arena, result and receiver holding it is gone.
+`executor.close()`, or leaving a `with` block, stops it serving verbs and never raises: later verbs naming it raise `UninitializedError`, and its threads or streams are freed once the last arena, result and receiver holding it is gone.
 
 ## Arenas
 
@@ -165,6 +165,8 @@ A model without the byte decoder, its `choice_temperature_groups` zero, raises `
 Each takes `quantization`, `Scalar.BF16` as stored or `Scalar.E4M3` quantized at load, an optional `executor` the load runs on, and a `progress` handler.
 The RAM loads take a `cpu_class_ceiling` and the VRAM loads a `gpu_class_ceiling`, and devices sharing no class under the ceiling raise `UnsupportedError`.
 `model.describe()` answers a `uform.ModelDescription` of `dimensions`, `context`, `quantization`, `memory_usage`, `cpu_class`, `gpu_class`, `token_width` and `choice_temperature_groups`.
+`model.close()`, or leaving a `with` block, waits out the calls in flight, then releases the model's weights at once.
+Later verbs on the model, and on the `on` and `deferred` receivers made from it, raise `UninitializedError`, and a `Trainer` closes the same way.
 
 ```python
 model = uform.Model.load_ram("model.safetensors", quantization=uform.Scalar.E4M3)  # Float8 blocks, half the bytes
@@ -214,7 +216,7 @@ Paths, like the mesh's `directory`, cross as `os.fsencode` gives their bytes, wh
 
 ## Errors
 
-Every failure raises a subclass of `uform.Error`, itself a `RuntimeError`, and each holds the status the C ABI reported as its `status` attribute, a `uform.Status` member:
+Every failure raises a subclass of `uform.Error`, itself a `RuntimeError`, built as `(status, message)` and reading both back as `status`, a `uform.Status` member, and `message`, while `str(error)` joins them as "SHAPE_MISMATCH: ...":
 
 ```python
 try:
@@ -245,6 +247,7 @@ except uform.Error as error:
 
 A failure the binding catches before the boundary raises the class the library would have raised for the same fault.
 Arguments the binding refuses raise at the call, while the library's refusals of a deferred call raise at `await` or `wait()`.
+An enum argument takes a member or an `int`, and the library refuses an `int` no member holds with `InvalidArgumentError`; a string raises `TypeError` and an integer past a C `int` raises `OverflowError`.
 
 ## Design
 

@@ -141,7 +141,7 @@ let threads = Executor::for_ram(&[], None, 8, 0)?;                   // eight th
 let domains = Executor::for_ram(&[0, 1], None, 0, 0)?;               // threads interleaved across two NUMA nodes
 let serial = Executor::for_ram(&[], Some(CPUClass::Serial), 0, 0)?;     // dispatches as the portable floor
 let capped = Executor::for_ram(&[], None, 0, 64 << 20)?;              // 64 MB of scratch per thread, past which calls fail
-let streams = unsafe { Executor::for_vram(&[0, 1], None, &[], None, &[], 0)? }; // one stream per device, scratch grown as asked
+let streams = unsafe { Executor::for_vram(&[0, 1], None, &[], None, &[], 1 << 30, 4)? }; // a stream per device, 1 GB of scratch each, 4 decoders
 let local = Executor::default();                                        // owns nothing, runs on the calling thread
 
 threads.drain(Mood::Spinning)?;                                         // waits until no call holds it, then keeps spinning
@@ -246,7 +246,7 @@ Training is GPU-only.
 The configuration arrives as structs mirroring the C ones field by field, so a field left at its default is zero, which the library derives:
 
 ```rust
-let executor = unsafe { Executor::for_vram(&[0, 1], None, &[], None, &[], 0)? };
+let executor = unsafe { Executor::for_vram(&[0, 1], None, &[], None, &[], 0, 0)? };
 let mesh = Mesh::bootstrap(&executor, &MeshOptions {
     host_domain_index: rank,
     host_domain_count: nodes,
@@ -280,7 +280,7 @@ trainer.on(&executor).save("checkpoint.safetensors")?;
 A step's `sides` give each item a `LateInteractionSide`, and its `choices` and `choice_targets` give each choice item its legal bytes and their target probabilities as `(data, offsets)` tapes, the shapes `text_choose` takes and answers, checked the same way.
 Paths cross as the OS's bytes on Unix, not necessarily UTF-8, while the mesh's `job` is a name and a `&str`.
 `step` answers the pooled embeddings the loss scored when its config names an arena, and `None` otherwise.
-A trainer refers to its mesh, so the mesh outlives every trainer made over it, and `mesh.describe()` answers a `MeshDescription` whose `multimem_tier` is a `MultimemTier` and whose `gpu_class` is the `GPUClass` every GPU of the run dispatches as.
+A trainer refers to its mesh and its executor, and a mesh to its executor, so the borrow checker keeps the executor alive past every mesh and trainer made with it and the mesh past every trainer made over it, and `mesh.describe()` answers a `MeshDescription` whose `multimem_tier` is a `MultimemTier` and whose `gpu_class` is the `GPUClass` every GPU of the run dispatches as.
 
 ## Errors
 

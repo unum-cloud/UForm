@@ -278,6 +278,8 @@ export interface ExecutorForVramConfig {
   streams?: bigint[];
   /** Ceiling on scratch bytes per device; absent lets scratch grow as batches ask. */
   scratchLimit?: number;
+  /** Host decoder threads, the caller included; absent takes the default for their placement. */
+  threads?: number;
 }
 
 /** The token the factories hold, which is what a direct `new Executor` cannot produce. */
@@ -323,14 +325,22 @@ export class Executor implements Disposable {
     this.compiled.drain(mood);
   }
 
-  /** Runs every deferred call and joins the threads now, once every arena it made is
-   *  freed; a second `free` does nothing. Calls `uform_executor_free`. */
+  /** Waits for the call holding the executor, then releases its threads or streams, unless an
+   *  arena made with it is open, whose release does it; later calls and arenas on it throw
+   *  {@link Status.Uninitialized}. A second `close` does nothing, and never call it from a callback
+   *  of a call it holds. Calls `uform_executor_close`. */
+  close(): void {
+    this.compiled.close();
+  }
+
+  /** Closes the executor; the collector frees what is left once it and every arena, mesh and
+   *  trainer made from it are gone. A second `free` does nothing. */
   free(): void {
     this.compiled.free();
   }
 
   [Symbol.dispose](): void {
-    this.free();
+    this.close();
   }
 }
 
@@ -350,8 +360,8 @@ export class Arena implements Disposable {
   readonly compiled: CompiledArena;
 
   /** Makes an arena where `executor` computes, or host pages for calls on the calling
-   *  thread. It never outlives `executor`, whose `free` throws `contended` while it lives: free it
-   *  first, or declare that executor's `using` before it. Calls `uform_arena_init`. */
+   *  thread. It holds `executor`, which is released only after the arena, whatever order their
+   *  `free` calls come in. Calls `uform_arena_init`. */
   constructor(executor?: Executor) {
     this.compiled = new (backend().Arena)(executor?.compiled);
   }
@@ -362,15 +372,22 @@ export class Arena implements Disposable {
     return this.compiled.describe();
   }
 
+  /** Releases the memory once every deferred call writing it is final, detaching every view into
+   *  it; later calls naming it throw {@link Status.Uninitialized}. Every export of its outputs
+   *  must be closed first, and never call it from a callback of a call it holds. Calls
+   *  `uform_arena_close`. */
+  close(): void {
+    this.compiled.close();
+  }
+
   /** Releases the memory now, once every deferred call writing it is final, detaching every view
-   *  into it; while an export of its outputs is open it throws {@link Status.Contended} and frees
-   *  nothing. Calls `uform_arena_free`. */
+   *  into it; every export of its outputs must be closed first. Calls `uform_arena_free`. */
   free(): void {
     this.compiled.free();
   }
 
   [Symbol.dispose](): void {
-    this.free();
+    this.close();
   }
 }
 
@@ -395,16 +412,18 @@ export abstract class ArenaView {
 /** Yields one turn of the event loop: `setImmediate` under Node, a zero timeout in a page. */
 const yieldTurn: (next: () => void) => void = globalThis.setImmediate ?? ((next) => setTimeout(next, 0));
 
-/** Resolves once `call` is final, polling its status with a doubling pause from 1 µs up to 1 ms:
- *  pauses under 1 ms only yield a turn of the event loop, and the rest sleep 1 ms. */
+/** Turns a wait yields to the event loop before polling on a 1 ms timer. */
+const turnsBeforeTimer = 16;
+
+/** Resolves once `call` is final, polling its status once per turn of the event loop for
+ *  {@link turnsBeforeTimer} turns, then every 1 ms. */
 function polled(call: CompiledDeferred): Promise<void> {
   return new Promise((resolve) => {
-    let pause = 0.001;
+    let turns = 0;
     const poll = (): void => {
       if (call.status() !== Status.Deferred) return resolve();
-      if (pause < 1) yieldTurn(poll);
+      if (turns++ < turnsBeforeTimer) yieldTurn(poll);
       else setTimeout(poll, 1);
-      pause = Math.min(pause * 2, 1);
     };
     poll();
   });
@@ -460,7 +479,7 @@ export class Deferred<T> implements PromiseLike<T>, Disposable {
   }
 
   /** Polls until the call is final without blocking the event loop, which is what `await` reaches
-   *  for. Calls `uform_outcome_status` between turns, backing off from 1 µs up to 1 ms. */
+   *  for. Calls `uform_outcome_status` once per turn for 16 turns, then every 1 ms. */
   then<Fulfilled = T, Rejected = never>(
     onFulfilled?: ((value: T) => Fulfilled | PromiseLike<Fulfilled>) | null,
     onRejected?: ((reason: unknown) => Rejected | PromiseLike<Rejected>) | null,

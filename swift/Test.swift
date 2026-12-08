@@ -214,6 +214,14 @@ struct ModelTests {
         #expect(try Model.loadRamBuffer(bytes.span.bytes).describe().dimensions == description.dimensions)
     }
 
+    /// A closed model refuses every later verb, and closing it again does nothing.
+    @Test func aClosedModelRefusesEveryLaterVerb() throws {
+        let closed = try model()
+        closed.close()
+        #expect(failureStatus(of: try closed.describe()) == .uninitialized)
+        closed.close()
+    }
+
     /// Serial is every build's floor, so a serial ceiling loads it, a ceiling of a family this CPU
     /// does not run falls to it, and a RAM model names no GPU class.
     @Test func aCeilingLoadsTheBestClassUnderIt() throws {

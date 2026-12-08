@@ -749,7 +749,7 @@ pub struct TrainerInitVramConfig<'config, 'mesh> {
     pub schedule: Schedule,
     /// The mesh made over the same executor, which must outlive the trainer; `None` runs
     /// this process alone.
-    pub mesh: Option<&'mesh Mesh>,
+    pub mesh: Option<&'mesh Mesh<'mesh>>,
     /// The base of every keyed draw: initialization, corruption and the shuffle.
     pub seed: u64,
     /// Reports the tensors placed on a resume and stops wherever it says to.
@@ -970,30 +970,45 @@ impl<Location> Accepts<TrainerSaveConfig<'static, Location>> for Deferring where
 /// One process's place among the processes of a run: the topology every process agreed on at
 /// bootstrap, and the InfiniBand domain joining its NVLink domains, outliving every trainer.
 ///
+/// The executor it was made over outlives it, so dropping the executor first does not compile:
+///
+/// ```compile_fail,E0505
+/// use uform::*;
+///
+/// let executor = unsafe { Executor::for_vram(&[0], None, &[], None, &[], 0, 0)? };
+/// let mesh = Mesh::bootstrap(&executor, &MeshOptions::default())?;
+/// drop(executor);
+/// let _ = mesh.describe();
+/// # Ok::<(), uform::Error>(())
+/// ```
+///
 /// Mirrors `uform_mesh_t`; dropping it calls `uform_mesh_free`, after every trainer made over it.
+/// `'executor` keeps it from outliving the executor it was made over, which is freed after it.
 #[derive(Debug)]
-pub struct Mesh {
+pub struct Mesh<'executor> {
     handle: uform_mesh_t,
+    executor: PhantomData<&'executor ()>,
 }
 
 // Safety: a mesh is process-wide, made once and only read by the trainers made over it.
-unsafe impl Send for Mesh {}
-unsafe impl Sync for Mesh {}
+unsafe impl Send for Mesh<'_> {}
+unsafe impl Sync for Mesh<'_> {}
 
-impl Drop for Mesh {
+impl Drop for Mesh<'_> {
     fn drop(&mut self) {
+        // Every trainer made over the mesh borrows it, so all of them were freed before it.
         unsafe { uform_mesh_free(self.handle) }
     }
 }
 
-impl Mesh {
+impl<'executor> Mesh<'executor> {
     /// Joins this process to the run's mesh through a one-time rendezvous in `options.directory`;
     /// every process of the run calls it with the same count, multicast extent, directory and job,
     /// over a VRAM executor whose devices are this process's members.
     ///
     /// Calls `uform_mesh_bootstrap`.
-    pub fn bootstrap(executor: &Executor, options: &MeshOptions) -> Result<Self> {
-        let mut mesh = Mesh { handle: ptr::null_mut() };
+    pub fn bootstrap(executor: &'executor Executor, options: &MeshOptions) -> Result<Self> {
+        let mut mesh = Mesh { handle: ptr::null_mut(), executor: PhantomData };
         let mut outcome = uform_outcome_t::default();
         unsafe {
             uform_mesh_bootstrap(&mut uform_mesh_bootstrap_t {
@@ -1051,7 +1066,7 @@ impl Mesh {
 /// ```no_run
 /// use uform::*;
 ///
-/// let executor = unsafe { Executor::for_vram(&[0], None, &[], None, &[], 0)? };
+/// let executor = unsafe { Executor::for_vram(&[0], None, &[], None, &[], 0, 0)? };
 /// let trainer = Trainer::init_vram(&executor, TrainerInitVramConfig {
 ///     depth: 12,
 ///     hidden: 512,
@@ -1069,11 +1084,11 @@ impl Mesh {
 /// ```
 ///
 /// Mirrors `uform_trainer_t`; dropping it calls `uform_trainer_free`. `'mesh` is the lifetime of
-/// the [`Mesh`] it was made over.
+/// the [`Mesh`] it was made over and of the executor it was made on, both freed after it.
 #[derive(Debug)]
 pub struct Trainer<'mesh> {
     handle: uform_trainer_t,
-    mesh: PhantomData<&'mesh Mesh>,
+    mesh: PhantomData<&'mesh Mesh<'mesh>>,
 }
 
 // Safety: a trainer goes with the executor it was made on, which may move between threads.
@@ -1092,7 +1107,7 @@ impl<'mesh> Trainer<'mesh> {
     ///
     /// Calls `uform_trainer_init_vram`.
     pub fn init_vram<'config>(
-        executor: &Executor,
+        executor: &'mesh Executor,
         config: impl Into<TrainerInitVramConfig<'config, 'mesh>>,
     ) -> Result<Self> {
         let config = config.into();

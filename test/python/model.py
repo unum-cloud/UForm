@@ -16,7 +16,7 @@ from enum import IntEnum, IntFlag
 from pathlib import Path
 
 import pytest
-from base import encoder_dtype_compiled, requires_cpu_only_build
+from base import encoder_dtype_compiled, gpu_vendors_compiled, requires_no_gpu_device
 
 import uform
 
@@ -83,12 +83,11 @@ def test_classes_are_spelled_by_the_library():
 
 
 def test_gpu_devices_list_the_drivable_ones():
-    """Every listed device names its vendor and a class, and a build without GPUs lists none."""
+    """Every listed device names its vendor and memory, and only vendors the build drives list any, so a build without GPUs lists none."""
     devices = uform.gpu_devices()
     assert isinstance(devices, tuple)
     assert all(isinstance(device.vendor, uform.GPUVendor) and device.memory_bytes > 0 for device in devices)
-    if "serial" in uform.capabilities_compiled():
-        assert devices == ()
+    assert {device.vendor for device in devices} <= gpu_vendors_compiled
 
 
 def test_outputs_is_a_flag_set():
@@ -126,20 +125,78 @@ def test_raised_failures_carry_their_status(tmp_path: Path):
 
 
 def test_unknown_enum_values_are_refused(checkpoint: Path):
-    """An integer no member holds is an unknown kind, and a bool or a string is no member at all."""
-    with pytest.raises(uform.UnknownKindError):
-        uform.Model.load_ram(checkpoint, quantization=99)
+    """The library refuses an integer no member holds, and a bool or a string is no member at all."""
+    with pytest.raises(uform.InvalidArgumentError):
+        uform.Model.load_ram(checkpoint, quantization=max(uform.Scalar) + 1)
     with pytest.raises(TypeError):
         uform.Model.load_ram(checkpoint, quantization="bf16")
+    with pytest.raises(OverflowError):
+        uform.Model.load_ram(checkpoint, quantization=1 << 40)
+
+
+def test_errors_carry_status_and_message():
+    """An error is built from a status and a message, reads both back, and prints them together."""
+    error = uform.InvalidArgumentError(uform.Status.INVALID_ARGUMENT, "x")
+    assert (error.status, error.message) == (uform.Status.INVALID_ARGUMENT, "x")
+    assert str(error) == "INVALID_ARGUMENT: x"
+
+
+def test_await_yields_one_loop_turn_per_poll():
+    """Awaiting a deferred call re-polls its status once per turn of the running loop, so other tasks run between polls."""
+    turns = []
+    statuses = iter([uform.Status.DEFERRED, uform.Status.DEFERRED, uform.Status.SUCCESS])
+
+    class Pending:
+        @property
+        def status(self) -> uform.Status:
+            turns.append("poll")
+            return next(statuses)
+
+        def wait(self) -> str:
+            return "final"
+
+    async def other():
+        for _ in range(3):
+            turns.append("other")
+            await asyncio.sleep(0)
+
+    async def main():
+        task = asyncio.ensure_future(other())
+        finished = await uform._settled(Pending())
+        await task
+        return finished
+
+    assert asyncio.run(main()) == "final"
+    assert turns.count("poll") == 3
+    assert turns.index("other") < turns.index("poll", turns.index("poll") + 1)
+
+
+def test_handles_close_twice_and_refuse_verbs(checkpoint: Path):
+    """Closing an executor or a model twice is safe, and a closed model and its receivers refuse later verbs."""
+    pool = uform.Executor.for_ram()
+    with uform.Model.load_ram(checkpoint) as model:
+        receiver = model.on(pool)
+        assert receiver.describe().dimensions > 0
+    model.close()
+    with pytest.raises(uform.UninitializedError):
+        model.describe()
+    with pytest.raises(uform.UninitializedError):
+        receiver.describe()
+    with pytest.raises(uform.UninitializedError):
+        model.deferred(pool).describe().wait()
+    pool.close()
+    pool.close()
 
 
 def test_executor_drains_and_closes(model: uform.Model):
-    """An executor drains in either mood and closes on leaving its `with` block, refusing later receivers."""
+    """An executor drains in either mood and closes on leaving its `with` block, refusing later calls and arenas."""
     with uform.Executor.for_ram(threads=1) as executor:
         executor.drain(uform.Mood.SPINNING)
         executor.drain()
     with pytest.raises(uform.UninitializedError):
-        model.on(executor)
+        model.on(executor).describe()
+    with pytest.raises(uform.UninitializedError):
+        uform.Arena(executor)
 
 
 def test_executor_is_built_through_its_residency():
@@ -166,8 +223,8 @@ def test_a_ceiling_loads_the_best_class_under_it(checkpoint: Path):
     assert serial.describe().cpu_class is uform.CPUClass.SERIAL
     foreign = uform.Model.load_ram(checkpoint, cpu_class_ceiling=uform.CPUClass.WASM64_EXTENDED)
     assert foreign.describe().cpu_class is uform.CPUClass.SERIAL
-    with pytest.raises(uform.UnknownKindError):
-        uform.Model.load_ram(checkpoint, cpu_class_ceiling=0)
+    with pytest.raises(uform.InvalidArgumentError):
+        uform.Model.load_ram(checkpoint, cpu_class_ceiling=max(uform.CPUClass) + 1)
 
 
 def test_load_ram_buffer_matches_the_path(checkpoint: Path):
@@ -232,9 +289,9 @@ def test_a_raising_handler_reports_and_cancels(checkpoint: Path, unraisable: lis
     assert isinstance(unraisable[0].exc_value, LookupError)
 
 
-@requires_cpu_only_build
+@requires_no_gpu_device
 def test_vram_residency_reports_its_absence(checkpoint: Path):
-    """A build without GPUs refuses every VRAM verb with `DeviceError`."""
+    """Where no GPU is listed, every VRAM verb refuses with `DeviceError`."""
     with pytest.raises(uform.DeviceError):
         uform.Executor.for_vram([0])
     with pytest.raises(uform.DeviceError):

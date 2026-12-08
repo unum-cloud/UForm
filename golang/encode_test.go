@@ -76,7 +76,7 @@ func TestEncodeRefusals(t *testing.T) {
 	if _, err := on.TextChoose(texts, uform.TapeOf([]string{"yn", "ABCD"}), arena, nil); !errors.Is(err, uform.StatusUnsupported) {
 		t.Fatalf("the stub carries no byte decoder, yet answers %v", err)
 	}
-	if _, err := on.TextEncode(texts, uform.EncodeOutputsEmbeddings, uform.ScalarF32, nil, nil); !errors.Is(err, uform.StatusInvalidArgument) {
+	if _, err := on.TextEncode(texts, uform.EncodeOutputsEmbeddings, uform.ScalarF32, nil, nil); !errors.Is(err, uform.StatusUninitialized) {
 		t.Fatalf("a nil arena answers %v", err)
 	}
 	closed, err := uform.NewArena(executor)

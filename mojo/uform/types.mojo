@@ -533,10 +533,10 @@ comptime Verb[Arguments: AnyType] = def(Pointer[Arguments, MutAnyOrigin]) thin a
 """Every struct verb: one argument structure named after it, its outputs written through its pointers."""
 
 comptime Release = def(Address) thin abi("C") -> None
-"""The positional `_free` family of executors, models, meshes and trainers; `NULL` is safe."""
+"""The positional `_free` family; `NULL` is safe."""
 
 comptime StatusRelease = def(Address) thin abi("C") -> c_int
-"""The arena and executor `_free`: `contended`, with nothing freed, while an export is open or an arena lives."""
+"""`uform_arena_export_open`: `contended`, with nothing opened, while a call holds the arena."""
 
 comptime ArenaGeneration = def(Address) thin abi("C") -> UInt64
 """`uform_arena_generation`: the calls the engine took on an arena, advanced once by each that names it."""
@@ -1054,6 +1054,7 @@ struct ExecutorForVramArguments(ImplicitlyCopyable):
     var cpu_class_ceiling: CPUClass
     var streams: Optional[Pointer[Address, ImmUntrackedOrigin]]
     var scratch_limit: c_size_t
+    var threads: c_size_t
 
 
 @fieldwise_init
@@ -1097,10 +1098,10 @@ struct Executor:
 
         The loader reference is surrendered only after the call: reading the entry point is the
         last use of `library`, so without the trailing move Mojo would `dlclose` the engine between
-        the load and the branch to it. Every arena's origin holds the executor, so none lives here
-        and the status is dropped.
+        the load and the branch to it. Every arena's, mesh's and trainer's origin holds the executor,
+        so all of them were freed before it.
         """
-        _ = self.library.symbols().executor_free(self.address)
+        self.library.symbols().executor_free(self.address)
         _ = self.library^
 
     @staticmethod
@@ -1157,6 +1158,7 @@ struct Executor:
         cpu_class_ceiling: CPUClass = CPUClass.UNKNOWN,
         streams: Address = NULL_ADDRESS,
         scratch_limit: Int = 0,
+        threads: Int = 0,
     ) raises Error -> Self:
         """Drives every named device from the thread running the call, and spawns host threads for
         the decoding the devices cannot do. Calls `uform_executor_for_vram`.
@@ -1174,6 +1176,7 @@ struct Executor:
                 stream becomes the executor's, which synchronizes and destroys it; a Metal queue is
                 retained, the executor releasing its own reference while the caller keeps theirs.
             scratch_limit: Ceiling on scratch bytes per device; zero lets scratch grow as batches ask.
+            threads: Host decoder threads, the caller included; zero takes the default for their placement.
 
         Raises:
             `Error` if a device cannot be selected, or with `UNSUPPORTED` in a build without one.
@@ -1195,6 +1198,7 @@ struct Executor:
                 cpu_class_ceiling,
                 stream_handles,
                 c_size_t(scratch_limit),
+                c_size_t(threads),
             ),
             library.symbols().executor_for_vram,
         )
@@ -1296,8 +1300,7 @@ struct Arena[origin: ImmOrigin]:
     A result refuses every read with `INVALID_ARGUMENT` once a later call rewinds its arena, and a
     result over memory whose `host_access` is `REFUSED` refuses every host read with `DEVICE`. A device arena serves only
     calls on the executor that made it. An arena never outlives that executor: its origin points
-    at it, so Mojo frees the arena first. Its release cannot report a refused free, so the arena
-    must outlive every export opened on it.
+    at it, so Mojo frees the arena first. The arena must outlive every export opened on it.
 
     Parameters:
         origin: The executor that made it, untracked for `Arena(library)`, which no executor made.
@@ -1329,7 +1332,7 @@ struct Arena[origin: ImmOrigin]:
 
         The loader reference is surrendered only after the call, for the reason `Executor` records.
         """
-        _ = self._library.symbols().arena_free(self._address)
+        self._library.symbols().arena_free(self._address)
         _ = self._library^
 
     def _pointer(ref self) -> Pointer[Arena[ImmUntrackedOrigin], origin_of(self)]:

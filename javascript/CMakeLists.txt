@@ -3,9 +3,9 @@
 # Node-API addon `uform.node`, which `cmake-js` drives from `package.json`. Both link the archive, so the engine or the
 # stand-in travels inside them.
 
-set(uform_javascript_library_ uform_static)
+set(uform_javascript_library_ uform::static)
 if (UFORM_BUILD_STUB)
-    set(uform_javascript_library_ uform_static_stub)
+    set(uform_javascript_library_ uform::static_stub)
 endif ()
 
 if (EMSCRIPTEN)
@@ -17,6 +17,7 @@ if (EMSCRIPTEN)
         _uform_outcome_status
         _uform_executor_free
         _uform_arena_init
+        _uform_arena_close
         _uform_arena_free
         _uform_status_name
         _uform_scalar_name
@@ -33,6 +34,7 @@ if (EMSCRIPTEN)
         _uform_capabilities_available
         _uform_model_load_ram_buffer
         _uform_model_describe
+        _uform_model_close
         _uform_model_free
         _uform_text_encode
         _uform_image_encode_pixels

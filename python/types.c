@@ -73,16 +73,11 @@ int uform_py_raise(uform_status_t status, char const* format, ...) {
     va_end(arguments);
     if (!message) return -1;
 
-    PyObject* const instance = PyObject_CallOneArg(type, message);
+    PyObject* const member = uform_py_enum_to_object(&uform_py_status, (int)status);
+    PyObject* const instance = member ? PyObject_CallFunctionObjArgs(type, member, message, NULL) : NULL;
+    Py_XDECREF(member);
     Py_DECREF(message);
     if (!instance) return -1;
-    PyObject* const member = uform_py_enum_to_object(&uform_py_status, (int)status);
-    int const attached = member ? PyObject_SetAttrString(instance, "status", member) : -1;
-    Py_XDECREF(member);
-    if (attached != 0) {
-        Py_DECREF(instance);
-        return -1;
-    }
     PyErr_SetRaisedException(instance);
     return -1;
 }
@@ -100,7 +95,7 @@ int uform_py_dict_steal_item(PyObject* dict, char const* key, PyObject* value) {
 }
 
 static char const doc_Error[] =                                                                //
-    "Error(message)\n"                                                                         //
+    "Error(status, message, /)\n"                                                              //
     "\n"                                                                                       //
     "The base of every failure the library reports. Each status shared with the C API\n"       //
     "raises a subclass of its own, such as `ShapeMismatchError`, so a caller catches one\n"    //
@@ -108,13 +103,77 @@ static char const doc_Error[] =                                                 
     "the same fault, so `except ValueError` still catches a `ShapeMismatchError`. A failure\n" //
     "caught before the boundary raises the class the library would have raised for it.\n"      //
     "\n"                                                                                       //
-    "Attributes:\n"                                                                            //
-    "  status (Status): The status the raised subclass mirrors, such as\n"                     //
-    "    `Status.SHAPE_MISMATCH`.\n"                                                           //
-    "  args (tuple): The detail the status cannot express, as on any exception.";
+    "Args:\n"                                                                                  //
+    "  status (Status): The failure, such as `Status.SHAPE_MISMATCH`.\n"                       //
+    "  message (str): The detail the status cannot express.\n"                                 //
+    "\n"                                                                                       //
+    "Example:\n"                                                                               //
+    "  >>> error = uform.Error(uform.Status.CANCELLED, \"stopped\")\n"                         //
+    "  >>> error.status, error.message, str(error)\n"                                          //
+    "  (<Status.CANCELLED: 15>, 'stopped', 'CANCELLED: stopped')";
+
+static PyObject* Error_get_status(PyObject* self, [[maybe_unused]] void* closure) {
+    PyObject* const args = PyException_GetArgs(self);
+    PyObject* const status = Py_NewRef(args && PyTuple_Size(args) >= 1 ? PyTuple_GetItem(args, 0) : Py_None);
+    Py_XDECREF(args);
+    return status;
+}
+
+static PyObject* Error_get_message(PyObject* self, [[maybe_unused]] void* closure) {
+    PyObject* const args = PyException_GetArgs(self);
+    PyObject* const message = Py_NewRef(args && PyTuple_Size(args) >= 2 ? PyTuple_GetItem(args, 1) : Py_None);
+    Py_XDECREF(args);
+    return message;
+}
+
+static PyObject* Error_text(PyObject* self) {
+    PyObject* const args = PyException_GetArgs(self);
+    if (!args || PyTuple_Size(args) != 2) {
+        PyObject* const text = PyObject_Str(args ? args : Py_None);
+        Py_XDECREF(args);
+        return text;
+    }
+    PyObject* const status = PyTuple_GetItem(args, 0);
+    PyObject* const name = PyLong_Check(status) ? PyObject_GetAttrString(status, "name") : NULL;
+    if (!name) PyErr_Clear();
+    PyObject* const text = PyUnicode_FromFormat("%S: %S", name ? name : status, PyTuple_GetItem(args, 1));
+    Py_XDECREF(name);
+    Py_DECREF(args);
+    return text;
+}
+
+/** Collects through @c RuntimeError, visiting the heap type every instance holds. */
+static int Error_traverse(PyObject* self, visitproc visit, void* arg) {
+    Py_VISIT(Py_TYPE(self));
+    return ((traverseproc)PyType_GetSlot((PyTypeObject*)PyExc_RuntimeError, Py_tp_traverse))(self, visit, arg);
+}
+
+/** Frees through @c RuntimeError, which leaves the reference to the heap type to this one. */
+static void Error_dealloc(PyObject* self) {
+    PyTypeObject* const type = Py_TYPE(self);
+    ((destructor)PyType_GetSlot((PyTypeObject*)PyExc_RuntimeError, Py_tp_dealloc))(self);
+    Py_DECREF(type);
+}
+
+static PyGetSetDef Error_getset[] = {
+    {"status", Error_get_status, NULL, "The `Status` of the failure.", NULL},
+    {"message", Error_get_message, NULL, "The detail of the failure.", NULL},
+    {NULL, NULL, NULL, NULL, NULL},
+};
+
+static PyType_Slot Error_slots[] = {
+    {Py_tp_doc, (void*)doc_Error},         {Py_tp_str, (void*)Error_text}, {Py_tp_traverse, (void*)Error_traverse},
+    {Py_tp_dealloc, (void*)Error_dealloc}, {Py_tp_getset, Error_getset},   {0, NULL},
+};
+
+static PyType_Spec ErrorSpec = {
+    .name = "uform.Error",
+    .flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE | Py_TPFLAGS_HAVE_GC | Py_TPFLAGS_IMMUTABLETYPE,
+    .slots = Error_slots,
+};
 
 int uform_py_register_error_types(PyObject* module) {
-    ErrorType = PyErr_NewExceptionWithDoc("uform.Error", (char*)doc_Error, PyExc_RuntimeError, NULL);
+    ErrorType = PyType_FromSpecWithBases(&ErrorSpec, PyExc_RuntimeError);
     if (!ErrorType || PyModule_AddObjectRef(module, "Error", ErrorType) < 0) return -1;
     for (size_t row = 0; row != sizeof(status_errors) / sizeof(*status_errors); ++row) {
         PyObject* const bases = status_errors[row].builtin ? PyTuple_Pack(2, ErrorType, *status_errors[row].builtin)
@@ -239,17 +298,20 @@ int uform_py_enum_from_object(PyObject* object, char const* field, uform_py_enum
     int overflow = 0;
     long const read = PyLong_AsLongAndOverflow(object, &overflow);
     if (read == -1 && PyErr_Occurred()) return -1;
-    if (!overflow && enum_spelling(mirrored, read)) {
-        *value = (int)read;
-        return 0;
-    }
-    return uform_py_raise(uform_status_unknown_kind_k, "the '%s' option takes a uform.%s, and %R is none", field,
-                          mirrored->name, object);
+    if (overflow || read < INT_MIN || read > INT_MAX)
+        return PyErr_Format(PyExc_OverflowError, "the '%s' option is past a C int", field), -1;
+    *value = (int)read;
+    return 0;
 }
 
 PyObject* uform_py_enum_to_object(uform_py_enum_t const* mirrored, int value) {
     PyObject* const integer = PyLong_FromLong(value);
-    PyObject* const member = integer ? PyObject_CallOneArg(mirrored->type, integer) : NULL;
+    PyObject* const member = integer ? PyObject_Vectorcall(mirrored->type, &integer, 1, NULL) : NULL;
+    // A value no member holds stays a plain `int`, for the library to refuse
+    if (!member && integer && PyErr_ExceptionMatches(PyExc_ValueError)) {
+        PyErr_Clear();
+        return integer;
+    }
     Py_XDECREF(integer);
     return member;
 }
@@ -280,9 +342,9 @@ int uform_py_arguments_parse(char const* verb, PyObject* const* args, Py_ssize_t
     for (Py_ssize_t position = 0; position != positional_args_count; ++position)
         *arguments[position].value = args[position];
 
-    Py_ssize_t const args_names_count = args_names_tuple ? PyTuple_GET_SIZE(args_names_tuple) : 0;
+    Py_ssize_t const args_names_count = args_names_tuple ? PyTuple_Size(args_names_tuple) : 0;
     for (Py_ssize_t name_index = 0; name_index != args_names_count; ++name_index) {
-        PyObject* const name = PyTuple_GET_ITEM(args_names_tuple, name_index);
+        PyObject* const name = PyTuple_GetItem(args_names_tuple, name_index);
         size_t position = (size_t)positional_only;
         while (position != count && PyUnicode_CompareWithASCIIString(name, arguments[position].name) != 0) ++position;
         if (position == count) {
@@ -327,7 +389,7 @@ int uform_py_ordinals_from_object(PyObject* object, char const* field, int32_t**
     if (!object || object == Py_None) return 0;
     PyObject* const sequence = PySequence_Fast(object, "expected a sequence of integers");
     if (!sequence) return -1;
-    Py_ssize_t const length = PySequence_Fast_GET_SIZE(sequence);
+    Py_ssize_t const length = PySequence_Size(sequence);
     int32_t* const claimed = length ? (int32_t*)PyMem_Malloc((size_t)length * sizeof(int32_t)) : NULL;
     if (length && !claimed) {
         Py_DECREF(sequence);
@@ -335,7 +397,9 @@ int uform_py_ordinals_from_object(PyObject* object, char const* field, int32_t**
         return -1;
     }
     for (Py_ssize_t position = 0; position != length; ++position) {
-        long const ordinal = PyLong_AsLong(PySequence_Fast_GET_ITEM(sequence, position));
+        PyObject* const item = PySequence_GetItem(sequence, position);
+        long const ordinal = item ? PyLong_AsLong(item) : -1;
+        Py_XDECREF(item);
         if ((ordinal == -1 && PyErr_Occurred()) || ordinal < INT32_MIN || ordinal > INT32_MAX) {
             PyMem_Free(claimed);
             Py_DECREF(sequence);
@@ -354,8 +418,8 @@ int uform_py_ordinals_from_object(PyObject* object, char const* field, int32_t**
 int uform_py_path_from_object(PyObject* object, char const* field, uform_bytes_view_t* path, PyObject** decoded) {
     PyObject* bytes_object = NULL;
     if (!PyUnicode_FSConverter(object, &bytes_object)) return -1;
-    path->data = (uint8_t const*)PyBytes_AS_STRING(bytes_object);
-    path->length = (size_t)PyBytes_GET_SIZE(bytes_object);
+    path->data = (uint8_t const*)PyBytes_AsString(bytes_object);
+    path->length = (size_t)PyBytes_Size(bytes_object);
     *decoded = bytes_object;
     return 0;
 }
@@ -369,7 +433,7 @@ PyObject* uform_py_struct_sequence_steal(PyTypeObject* type, PyObject** fields, 
         for (Py_ssize_t field = 0; field != count; ++field) Py_XDECREF(fields[field]);
         return NULL;
     }
-    for (Py_ssize_t field = 0; field != count; ++field) PyStructSequence_SET_ITEM(result, field, fields[field]);
+    for (Py_ssize_t field = 0; field != count; ++field) PyStructSequence_SetItem(result, field, fields[field]);
     return result;
 }
 
@@ -404,15 +468,15 @@ static PyObject* field_accept(uform_py_field_t const* field, PyObject* value) {
         return uform_py_enum_to_object((uform_py_enum_t const*)field->detail, member);
     }
     case uform_py_field_struct_k: {
-        PyTypeObject* const nested = (PyTypeObject*)field->detail;
+        uform_py_fields_t const* const schema = (uform_py_fields_t const*)field->detail;
+        PyTypeObject* const nested = schema->type;
         if (value == Py_None || Py_IS_TYPE(value, nested)) return Py_NewRef(value);
         if (!PyTuple_Check(value)) {
-            PyErr_Format(PyExc_TypeError, "the '%s' field takes a uform.%s or a tuple of its fields, got %S",
-                         field->name, nested->tp_name + sizeof("uform.") - 1, Py_TYPE(value));
+            PyErr_Format(PyExc_TypeError, "the '%s' field takes a %s or a tuple of its fields, got %S", field->name,
+                         schema->name, Py_TYPE(value));
             return NULL;
         }
-        uform_py_fields_t const* const schema = (uform_py_fields_t const*)nested;
-        Py_ssize_t const given = PyTuple_GET_SIZE(value);
+        Py_ssize_t const given = PyTuple_Size(value);
         if ((size_t)given > schema->count) {
             PyErr_Format(PyExc_TypeError, "the '%s' field takes at most %zu values, got %zd", field->name,
                          schema->count, given);
@@ -420,7 +484,7 @@ static PyObject* field_accept(uform_py_field_t const* field, PyObject* value) {
         }
         PyObject* keywords = PyDict_New();
         for (Py_ssize_t position = 0; keywords && position != given; ++position)
-            if (PyDict_SetItemString(keywords, schema->fields[position].name, PyTuple_GET_ITEM(value, position)) != 0)
+            if (PyDict_SetItemString(keywords, schema->fields[position].name, PyTuple_GetItem(value, position)) != 0)
                 Py_CLEAR(keywords);
         PyObject* const empty = keywords ? PyTuple_New(0) : NULL;
         PyObject* const built = empty ? PyObject_Call((PyObject*)nested, empty, keywords) : NULL;
@@ -445,14 +509,25 @@ static PyObject* field_default(uform_py_field_t const* field) {
     }
 }
 
+/** The structures @c uform_py_fields_ready made types of, the last first. */
+static uform_py_fields_t const* fields_readied = NULL;
+
+/** The structure whose type @p type is. */
+static uform_py_fields_t const* fields_of(PyTypeObject* type) {
+    uform_py_fields_t const* schema = fields_readied;
+    while (schema->type != type) schema = schema->next;
+    return schema;
+}
+
 static PyObject* Fields_tp_new(PyTypeObject* type, PyObject* args, PyObject* keywords) {
-    uform_py_fields_t const* const schema = (uform_py_fields_t const*)type;
-    if (PyTuple_GET_SIZE(args) != 0) {
-        PyErr_Format(PyExc_TypeError, "%s() takes keyword arguments only", type->tp_name + sizeof("uform.") - 1);
+    uform_py_fields_t const* const schema = fields_of(type);
+    char const* const name = schema->name + sizeof("uform.") - 1;
+    if (PyTuple_Size(args) != 0) {
+        PyErr_Format(PyExc_TypeError, "%s() takes keyword arguments only", name);
         return NULL;
     }
-    Py_ssize_t const given = keywords ? PyDict_GET_SIZE(keywords) : 0; // owned by this call, so its values stay valid
-    Fields* const instance = (Fields*)type->tp_alloc(type, 0);
+    Py_ssize_t const given = keywords ? PyDict_Size(keywords) : 0; // owned by this call, so its values stay valid
+    Fields* const instance = (Fields*)((allocfunc)PyType_GetSlot(type, Py_tp_alloc))(type, 0);
     if (!instance) return NULL;
     Py_ssize_t matched = 0;
     for (size_t index = 0; index != schema->count; ++index) {
@@ -463,8 +538,7 @@ static PyObject* Fields_tp_new(PyTypeObject* type, PyObject* args, PyObject* key
         if (!instance->values[index]) goto failed;
     }
     if (matched != given) {
-        PyErr_Format(PyExc_TypeError, "%s() got an unexpected keyword argument among %R",
-                     type->tp_name + sizeof("uform.") - 1, keywords);
+        PyErr_Format(PyExc_TypeError, "%s() got an unexpected keyword argument among %R", name, keywords);
         goto failed;
     }
     return (PyObject*)instance;
@@ -476,11 +550,13 @@ failed:
 
 static void Fields_dealloc(Fields* self) {
     for (size_t index = 0; index != uform_py_fields_max_k; ++index) Py_XDECREF(self->values[index]);
-    Py_TYPE(self)->tp_free((PyObject*)self);
+    PyTypeObject* const type = Py_TYPE((PyObject*)self);
+    ((freefunc)PyType_GetSlot(type, Py_tp_free))(self);
+    Py_DECREF(type);
 }
 
 static PyObject* Fields_repr(Fields* self) {
-    uform_py_fields_t const* const schema = (uform_py_fields_t const*)Py_TYPE(self);
+    uform_py_fields_t const* const schema = fields_of(Py_TYPE((PyObject*)self));
     PyObject* const parts = PyList_New(0);
     for (size_t index = 0; parts && index != schema->count; ++index) {
         PyObject* const part = PyUnicode_FromFormat("%s=%R", schema->fields[index].name, self->values[index]);
@@ -493,9 +569,7 @@ static PyObject* Fields_repr(Fields* self) {
     }
     PyObject* const separator = parts ? PyUnicode_FromString(", ") : NULL;
     PyObject* const joined = separator ? PyUnicode_Join(separator, parts) : NULL;
-    PyObject* const repr = joined
-                               ? PyUnicode_FromFormat("%s(%U)", Py_TYPE(self)->tp_name + sizeof("uform.") - 1, joined)
-                               : NULL;
+    PyObject* const repr = joined ? PyUnicode_FromFormat("%s(%U)", schema->name + sizeof("uform.") - 1, joined) : NULL;
     Py_XDECREF(joined);
     Py_XDECREF(separator);
     Py_XDECREF(parts);
@@ -512,20 +586,25 @@ int uform_py_fields_ready(uform_py_fields_t* fields) {
         members[index] = (PyMemberDef) {fields->fields[index].name, Py_T_OBJECT_EX,
                                         (Py_ssize_t)(offsetof(Fields, values) + index * sizeof(PyObject*)), Py_READONLY,
                                         fields->fields[index].doc};
-    fields->type.tp_basicsize = sizeof(Fields);
-    fields->type.tp_flags = Py_TPFLAGS_DEFAULT;
-    fields->type.tp_new = Fields_tp_new;
-    fields->type.tp_dealloc = (destructor)Fields_dealloc;
-    fields->type.tp_repr = (reprfunc)Fields_repr;
-    fields->type.tp_members = members;
-    return PyType_Ready(&fields->type);
+    PyType_Slot slots[] = {
+        {Py_tp_doc, (void*)fields->doc},  {Py_tp_new, (void*)Fields_tp_new}, {Py_tp_dealloc, (void*)Fields_dealloc},
+        {Py_tp_repr, (void*)Fields_repr}, {Py_tp_members, members},          {0, NULL},
+    };
+    PyType_Spec spec = {.name = fields->name,
+                        .basicsize = sizeof(Fields),
+                        .flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_IMMUTABLETYPE,
+                        .slots = slots};
+    fields->type = (PyTypeObject*)PyType_FromSpec(&spec);
+    if (!fields->type) return -1;
+    fields->next = fields_readied;
+    fields_readied = fields;
+    return 0;
 }
 
 int uform_py_fields_write(PyObject* object, char const* field, uform_py_fields_t const* fields, void* target) {
     if (!object || object == Py_None) return 0;
-    if (!Py_IS_TYPE(object, (PyTypeObject*)&fields->type)) {
-        PyErr_Format(PyExc_TypeError, "the '%s' option takes a uform.%s, got %S", field,
-                     fields->type.tp_name + sizeof("uform.") - 1, Py_TYPE(object));
+    if (!Py_IS_TYPE(object, fields->type)) {
+        PyErr_Format(PyExc_TypeError, "the '%s' option takes a %s, got %S", field, fields->name, Py_TYPE(object));
         return -1;
     }
     for (size_t index = 0; index != fields->count; ++index) {
@@ -536,8 +615,8 @@ int uform_py_fields_write(PyObject* object, char const* field, uform_py_fields_t
         case uform_py_field_size_k:
             if (uform_py_size_from_object(value, described->name, (size_t*)(void*)at) != 0) return -1;
             break;
-        case uform_py_field_float_k: *(float*)(void*)at = (float)PyFloat_AS_DOUBLE(value); break;
-        case uform_py_field_double_k: *(double*)(void*)at = PyFloat_AS_DOUBLE(value); break;
+        case uform_py_field_float_k: *(float*)(void*)at = (float)PyFloat_AsDouble(value); break;
+        case uform_py_field_double_k: *(double*)(void*)at = PyFloat_AsDouble(value); break;
         case uform_py_field_enum_k: *(int*)(void*)at = (int)PyLong_AsLong(value); break;
         case uform_py_field_struct_k:
             if (uform_py_fields_write(value, described->name, (uform_py_fields_t const*)described->detail, at) != 0)
@@ -559,7 +638,7 @@ static Deferred* deferred_of(void* call) { return (Deferred*)(void*)((char*)call
 void* uform_py_call_open(uform_py_receiver_t const* receiver, uform_py_verb_t const* verb, void* stack) {
     void* call = stack;
     if (receiver->completion == uform_completion_deferred_k) {
-        Deferred* const deferred = PyObject_GC_NewVar(Deferred, &DeferredType, (Py_ssize_t)verb->call_bytes);
+        Deferred* const deferred = PyObject_GC_NewVar(Deferred, DeferredType, (Py_ssize_t)verb->call_bytes);
         if (!deferred) return NULL;
         deferred->verb = verb;
         deferred->origin = Py_NewRef(receiver->origin);
@@ -637,7 +716,7 @@ void uform_py_call_release(void* call) {
 }
 
 void* uform_py_call_result(uform_py_call_t* call, PyTypeObject* type) {
-    call->result = type->tp_alloc(type, 0);
+    call->result = ((allocfunc)PyType_GetSlot(type, Py_tp_alloc))(type, 0);
     return call->result;
 }
 
@@ -727,15 +806,18 @@ static char const doc_DeferredOn[] =                                            
     "`ContendedError` from an executor another call holds included, raise at `await` or `wait()`.";
 
 int uform_py_receiver_from_object(PyObject* self, PyTypeObject* type, uform_py_receiver_t* receiver) {
-    int const deferred = Py_IS_TYPE(self, &DeferredOnType);
+    int const deferred = Py_IS_TYPE(self, DeferredOnType);
     receiver->origin = self;
     receiver->target = self;
     receiver->executor = NULL;
     receiver->completion = deferred ? uform_completion_deferred_k : uform_completion_blocking_k;
-    if (deferred || Py_IS_TYPE(self, &OnType)) receiver->target = ((On*)self)->target;
+    if (deferred || Py_IS_TYPE(self, OnType)) receiver->target = ((On*)self)->target;
     if (!Py_IS_TYPE(receiver->target, type)) {
-        PyErr_Format(PyExc_TypeError, "the verb addresses a uform.%s, got a receiver over %S",
-                     type->tp_name + sizeof("uform.") - 1, Py_TYPE(receiver->target));
+        PyObject* const name = PyType_GetName(type);
+        if (name)
+            PyErr_Format(PyExc_TypeError, "the verb addresses a uform.%U, got a receiver over %S", name,
+                         Py_TYPE(receiver->target));
+        Py_XDECREF(name);
         return -1;
     }
     if (receiver->target == self) return 0;
@@ -760,12 +842,16 @@ static PyObject* On_tp_new(PyTypeObject* type, PyObject* args, PyObject* keyword
 static void On_dealloc(On* self) {
     Py_XDECREF(self->executor);
     Py_XDECREF(self->target);
-    Py_TYPE(self)->tp_free((PyObject*)self);
+    PyTypeObject* const type = Py_TYPE((PyObject*)self);
+    ((freefunc)PyType_GetSlot(type, Py_tp_free))(self);
+    Py_DECREF(type);
 }
 
 static PyObject* On_repr(On* self) {
-    return PyUnicode_FromFormat("%s(%R, %R)", Py_TYPE(self)->tp_name + sizeof("uform.") - 1, self->target,
-                                self->executor);
+    PyObject* const name = PyType_GetName(Py_TYPE((PyObject*)self));
+    PyObject* const repr = name ? PyUnicode_FromFormat("%U(%R, %R)", name, self->target, self->executor) : NULL;
+    Py_XDECREF(name);
+    return repr;
 }
 
 /** Binds the verb @p name of the target the receiver holds, from the tables its type shares with
@@ -773,7 +859,7 @@ static PyObject* On_repr(On* self) {
 static PyObject* On_getattro(PyObject* self, PyObject* name) {
     PyMethodDef* const model_tables[] = {uform_py_model_verbs, uform_py_encode_verbs, NULL};
     PyMethodDef* const trainer_tables[] = {uform_py_trainer_verbs, NULL};
-    PyMethodDef* const* tables = Py_IS_TYPE(((On*)self)->target, &ModelType) ? model_tables : trainer_tables;
+    PyMethodDef* const* tables = Py_IS_TYPE(((On*)self)->target, ModelType) ? model_tables : trainer_tables;
     for (; PyUnicode_Check(name) && *tables; ++tables)
         for (PyMethodDef* verb = *tables; verb->ml_name; ++verb)
             if (PyUnicode_CompareWithASCIIString(name, verb->ml_name) == 0) return PyCFunction_New(verb, self);
@@ -786,31 +872,43 @@ static PyMethodDef On_methods[] = {
     {NULL, NULL, 0, NULL},
 };
 
-PyTypeObject OnType = {
-    PyVarObject_HEAD_INIT(NULL, 0) //
-        .tp_name = "uform.On",
-    .tp_doc = doc_On,
-    .tp_basicsize = sizeof(On),
-    .tp_flags = Py_TPFLAGS_DEFAULT,
-    .tp_new = On_tp_new,
-    .tp_dealloc = (destructor)On_dealloc,
-    .tp_repr = (reprfunc)On_repr,
-    .tp_getattro = On_getattro,
-    .tp_methods = On_methods,
+static PyType_Slot On_slots[] = {
+    {Py_tp_doc, (void*)doc_On},
+    {Py_tp_new, (void*)On_tp_new},
+    {Py_tp_dealloc, (void*)On_dealloc},
+    {Py_tp_repr, (void*)On_repr},
+    {Py_tp_getattro, (void*)On_getattro},
+    {Py_tp_methods, On_methods},
+    {0, NULL},
 };
 
-PyTypeObject DeferredOnType = {
-    PyVarObject_HEAD_INIT(NULL, 0) //
-        .tp_name = "uform.DeferredOn",
-    .tp_doc = doc_DeferredOn,
-    .tp_basicsize = sizeof(On),
-    .tp_flags = Py_TPFLAGS_DEFAULT,
-    .tp_new = On_tp_new,
-    .tp_dealloc = (destructor)On_dealloc,
-    .tp_repr = (reprfunc)On_repr,
-    .tp_getattro = On_getattro,
-    .tp_methods = On_methods,
+PyType_Spec OnSpec = {
+    .name = "uform.On",
+    .basicsize = sizeof(On),
+    .flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_IMMUTABLETYPE,
+    .slots = On_slots,
 };
+
+PyTypeObject* OnType;
+
+static PyType_Slot DeferredOn_slots[] = {
+    {Py_tp_doc, (void*)doc_DeferredOn},
+    {Py_tp_new, (void*)On_tp_new},
+    {Py_tp_dealloc, (void*)On_dealloc},
+    {Py_tp_repr, (void*)On_repr},
+    {Py_tp_getattro, (void*)On_getattro},
+    {Py_tp_methods, On_methods},
+    {0, NULL},
+};
+
+PyType_Spec DeferredOnSpec = {
+    .name = "uform.DeferredOn",
+    .basicsize = sizeof(On),
+    .flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_IMMUTABLETYPE,
+    .slots = DeferredOn_slots,
+};
+
+PyTypeObject* DeferredOnType;
 
 static char const doc_Deferred[] =                                                              //
     "Deferred[Answer]\n"                                                                        //
@@ -905,7 +1003,7 @@ static PyObject* Deferred_await(PyObject* self) {
     PyObject* const package = PyImport_ImportModule("uform");
     PyObject* const settled = package ? PyObject_GetAttrString(package, "_settled") : NULL;
     Py_XDECREF(package);
-    PyObject* const coroutine = settled ? PyObject_CallOneArg(settled, self) : NULL;
+    PyObject* const coroutine = settled ? PyObject_Vectorcall(settled, &self, 1, NULL) : NULL;
     Py_XDECREF(settled);
     PyObject* const awaiting = coroutine ? PyObject_CallMethod(coroutine, "__await__", NULL) : NULL;
     Py_XDECREF(coroutine);
@@ -922,7 +1020,9 @@ static void Deferred_dealloc(Deferred* self) {
     Py_XDECREF(atomic_load(&self->answer));
     Py_XDECREF(atomic_load(&self->raised));
     Py_XDECREF(self->origin);
-    Py_TYPE(self)->tp_free((PyObject*)self);
+    PyTypeObject* const type = Py_TYPE((PyObject*)self);
+    ((freefunc)PyType_GetSlot(type, Py_tp_free))(self);
+    Py_DECREF(type);
 }
 
 /** Visits what @p self holds; an unfinished call's own objects stay unvisited, so every cycle
@@ -931,6 +1031,7 @@ static void Deferred_dealloc(Deferred* self) {
 static int Deferred_traverse(Deferred* self, visitproc visit, void* arg) {
     PyObject* const answer = atomic_load_explicit(&self->answer, memory_order_relaxed);
     PyObject* const raised = atomic_load_explicit(&self->raised, memory_order_relaxed);
+    Py_VISIT(Py_TYPE((PyObject*)self));
     Py_VISIT(self->origin);
     Py_VISIT(answer);
     Py_VISIT(raised);
@@ -967,24 +1068,28 @@ static PyGetSetDef Deferred_getset[] = {
     {NULL, NULL, NULL, NULL, NULL},
 };
 
-static PyAsyncMethods Deferred_as_async = {.am_await = Deferred_await};
-
-PyTypeObject DeferredType = {
-    PyVarObject_HEAD_INIT(NULL, 0) //
-        .tp_name = "uform.Deferred",
-    .tp_doc = doc_Deferred,
-    .tp_basicsize = sizeof(Deferred),
-    .tp_itemsize = 1,
-    .tp_flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_HAVE_GC,
-    .tp_new = NULL, // Answered by the verbs of a deferred receiver, never constructed by name.
-    .tp_dealloc = (destructor)Deferred_dealloc,
-    .tp_traverse = (traverseproc)Deferred_traverse,
-    .tp_clear = (inquiry)Deferred_clear,
-    .tp_repr = (reprfunc)Deferred_repr,
-    .tp_as_async = &Deferred_as_async,
-    .tp_methods = Deferred_methods,
-    .tp_getset = Deferred_getset,
+static PyType_Slot Deferred_slots[] = {
+    {Py_tp_doc, (void*)doc_Deferred},
+    {Py_tp_dealloc, (void*)Deferred_dealloc},
+    {Py_tp_traverse, (void*)Deferred_traverse},
+    {Py_tp_clear, (void*)Deferred_clear},
+    {Py_tp_repr, (void*)Deferred_repr},
+    {Py_am_await, (void*)Deferred_await},
+    {Py_tp_methods, Deferred_methods},
+    {Py_tp_getset, Deferred_getset},
+    {0, NULL},
 };
+
+/** Answered by the verbs of a deferred receiver, never constructed by name. */
+PyType_Spec DeferredSpec = {
+    .name = "uform.Deferred",
+    .basicsize = sizeof(Deferred),
+    .itemsize = 1,
+    .flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_IMMUTABLETYPE | Py_TPFLAGS_DISALLOW_INSTANTIATION | Py_TPFLAGS_HAVE_GC,
+    .slots = Deferred_slots,
+};
+
+PyTypeObject* DeferredType;
 
 #pragma endregion Receivers and Deferred Calls
 
@@ -1014,13 +1119,12 @@ static char const doc_Executor[] =                                              
 /** Wraps a fresh handle, or frees it when the wrapper cannot be allocated; a new
  *  reference, or NULL. */
 static PyObject* executor_adopt(PyTypeObject* type, uform_executor_t handle) {
-    Executor* const executor = (Executor*)type->tp_alloc(type, 0);
+    Executor* const executor = (Executor*)((allocfunc)PyType_GetSlot(type, Py_tp_alloc))(type, 0);
     if (!executor) {
         uform_executor_free(handle);
         return NULL;
     }
-    atomic_init(&executor->handle, handle);
-    executor->owned = handle;
+    executor->handle = handle;
     return (PyObject*)executor;
 }
 
@@ -1030,37 +1134,42 @@ static PyObject* Executor_tp_new(PyTypeObject* type, PyObject* args, PyObject* k
 }
 
 static void Executor_dealloc(Executor* executor) {
-    uform_status_t freed = uform_status_success_k;
+    // Every Arena holds its Executor, so no Arena outlives the threads this frees
     Py_BEGIN_ALLOW_THREADS;
-    freed = uform_executor_free(executor->owned);
+    uform_executor_free(executor->handle);
     Py_END_ALLOW_THREADS;
-    // Every Arena holds its Executor, so the free never refuses; were it to, the threads leak
-    if (freed != uform_status_success_k) {
-        PyObject* const pending = PyErr_GetRaisedException();
-        uform_py_raise(freed, "an Executor died while an Arena made with it lived, so its threads leak");
-        PyErr_WriteUnraisable(NULL);
-        PyErr_SetRaisedException(pending);
-    }
-    Py_TYPE(executor)->tp_free((PyObject*)executor);
+    PyTypeObject* const type = Py_TYPE((PyObject*)executor);
+    ((freefunc)PyType_GetSlot(type, Py_tp_free))(executor);
+    Py_DECREF(type);
+}
+
+static char const doc_Executor_close[] =                                                       //
+    "close() -> None\n"                                                                        //
+    "\n"                                                                                       //
+    "Waits for the call holding the executor, then releases its threads or streams at once,\n" //
+    "unless an arena made with it is open, whose release does it. A receiver naming it\n"      //
+    "refuses calls afterwards, closing twice is safe, and leaving a `with` block closes it.";
+
+static PyObject* Executor_close(PyObject* self, PyObject* unused) {
+    // Closing waits for the call holding the executor, whose progress handler takes the GIL.
+    Py_BEGIN_ALLOW_THREADS;
+    uform_executor_close(((Executor*)self)->handle);
+    Py_END_ALLOW_THREADS;
+    Py_RETURN_NONE;
 }
 
 static PyObject* Executor_enter(PyObject* self, PyObject* unused) { return Py_NewRef(self); }
 
 static PyObject* Executor_exit(PyObject* self, PyObject* const* args, Py_ssize_t count) {
-    atomic_store(&((Executor*)self)->handle, NULL);
-    Py_RETURN_NONE;
+    return Executor_close(self, NULL);
 }
 
 int uform_py_executor_from_object(PyObject* object, uform_executor_t* executor) {
-    if (!PyObject_TypeCheck(object, &ExecutorType)) {
+    if (!PyObject_TypeCheck(object, ExecutorType)) {
         PyErr_Format(PyExc_TypeError, "expected an Executor, got %S", Py_TYPE(object));
         return -1;
     }
-    // A null executor would quietly run the call on the calling thread
-    if (!atomic_load(&((Executor*)object)->handle))
-        return uform_py_raise(uform_status_uninitialized_k, "the executor is closed");
-    // A close racing the verb past this check stops only later verbs, as dealloc frees the executor
-    *executor = ((Executor*)object)->owned;
+    *executor = ((Executor*)object)->handle;
     return 0;
 }
 
@@ -1132,7 +1241,7 @@ static PyObject* Executor_for_ram(PyTypeObject* type, PyObject* const* args, Py_
 }
 
 static char const doc_Executor_for_vram[] =                                                        //
-    "for_vram(devices=None, *, scratch_limit=0, gpu_class_ceiling=None, "                          //
+    "for_vram(devices=None, *, threads=0, scratch_limit=0, gpu_class_ceiling=None, "               //
     "memory_domains=None, cpu_class_ceiling=None) -> Executor\n"                                   //
     "\n"                                                                                           //
     "Opens one submission stream on every named device, all of them driven by the host\n"          //
@@ -1143,6 +1252,8 @@ static char const doc_Executor_for_vram[] =                                     
     "Args:\n"                                                                                      //
     "  devices (Sequence[int], optional): Positions in `gpu_devices()` to drive; None\n"           //
     "    takes every listed device of the first vendor with a known class.\n"                      //
+    "  threads (int, optional): Host decoder threads, the caller included; 0 takes the\n"          //
+    "    default for their placement.\n"                                                           //
     "  scratch_limit (int, optional): The ceiling on scratch bytes per device; 0 lets\n"           //
     "    scratch grow as batches ask, and a call past the ceiling runs out of memory.\n"           //
     "  gpu_class_ceiling (GPUClass, optional): The newest class every device dispatches as, the\n" //
@@ -1157,20 +1268,23 @@ static char const doc_Executor_for_vram[] =                                     
 
 static PyObject* Executor_for_vram(PyTypeObject* type, PyObject* const* args, Py_ssize_t positional_args_count,
                                    PyObject* args_names_tuple) {
-    PyObject *devices_object, *scratch_limit_object, *gpu_class_object, *memory_domains_object, *cpu_class_object;
+    PyObject *devices_object, *threads_object, *scratch_limit_object, *gpu_class_object, *memory_domains_object,
+        *cpu_class_object;
     uform_py_argument_t const arguments[] = {
         {"devices", &devices_object},
+        {"threads", &threads_object},
         {"scratch_limit", &scratch_limit_object},
         {"gpu_class_ceiling", &gpu_class_object},
         {"memory_domains", &memory_domains_object},
         {"cpu_class_ceiling", &cpu_class_object},
     };
-    size_t scratch_limit = 0;
+    size_t threads = 0, scratch_limit = 0;
     int gpu_class_ceiling = 0, cpu_class_ceiling = 0;
     int32_t *devices = NULL, *memory_domains = NULL;
     size_t devices_count = 0, memory_domains_count = 0;
     if (uform_py_arguments_parse("for_vram", args, positional_args_count, args_names_tuple, 0, 1, arguments,
                                  sizeof(arguments) / sizeof(*arguments)) != 0 ||
+        uform_py_size_from_object(threads_object, "threads", &threads) != 0 ||
         uform_py_size_from_object(scratch_limit_object, "scratch_limit", &scratch_limit) != 0 ||
         uform_py_class_from_object(gpu_class_object, "gpu_class_ceiling", &uform_py_gpu_class, &gpu_class_ceiling) !=
             0 ||
@@ -1191,7 +1305,8 @@ static PyObject* Executor_for_vram(PyTypeObject* type, PyObject* const* args, Py
                                                     .gpu_class_ceiling = (uform_gpu_class_t)gpu_class_ceiling,
                                                     .ram = {memory_domains, memory_domains_count},
                                                     .cpu_class_ceiling = (uform_cpu_class_t)cpu_class_ceiling,
-                                                    .scratch_limit = scratch_limit};
+                                                    .scratch_limit = scratch_limit,
+                                                    .threads = threads};
     Py_BEGIN_ALLOW_THREADS;
     uform_executor_for_vram(&executor_arguments);
     Py_END_ALLOW_THREADS;
@@ -1240,29 +1355,32 @@ static PyObject* Executor_drain(Executor* executor, PyObject* const* args, Py_ss
 }
 
 static PyObject* Executor_repr(Executor* executor) {
-    return PyUnicode_FromFormat("uform.Executor(at=%p)", (void*)atomic_load(&executor->handle));
+    return PyUnicode_FromFormat("uform.Executor(at=%p)", (void*)executor->handle);
 }
 
 static PyMethodDef Executor_methods[] = {
     {"for_ram", (PyCFunction)Executor_for_ram, uform_py_method_flags_k | METH_CLASS, doc_Executor_for_ram},
     {"for_vram", (PyCFunction)Executor_for_vram, uform_py_method_flags_k | METH_CLASS, doc_Executor_for_vram},
     {"drain", (PyCFunction)Executor_drain, uform_py_method_flags_k, doc_Executor_drain},
+    {"close", (PyCFunction)Executor_close, METH_NOARGS, doc_Executor_close},
     {"__enter__", (PyCFunction)Executor_enter, METH_NOARGS, NULL},
     {"__exit__", (PyCFunction)Executor_exit, METH_FASTCALL, NULL},
     {NULL, NULL, 0, NULL},
 };
 
-PyTypeObject ExecutorType = {
-    PyVarObject_HEAD_INIT(NULL, 0) //
-        .tp_name = "uform.Executor",
-    .tp_doc = doc_Executor,
-    .tp_basicsize = sizeof(Executor),
-    .tp_flags = Py_TPFLAGS_DEFAULT,
-    .tp_new = Executor_tp_new,
-    .tp_dealloc = (destructor)Executor_dealloc,
-    .tp_methods = Executor_methods,
-    .tp_repr = (reprfunc)Executor_repr,
+static PyType_Slot Executor_slots[] = {
+    {Py_tp_doc, (void*)doc_Executor},  {Py_tp_new, (void*)Executor_tp_new}, {Py_tp_dealloc, (void*)Executor_dealloc},
+    {Py_tp_methods, Executor_methods}, {Py_tp_repr, (void*)Executor_repr},  {0, NULL},
 };
+
+PyType_Spec ExecutorSpec = {
+    .name = "uform.Executor",
+    .basicsize = sizeof(Executor),
+    .flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_IMMUTABLETYPE,
+    .slots = Executor_slots,
+};
+
+PyTypeObject* ExecutorType;
 
 #pragma endregion Executors
 
@@ -1303,7 +1421,7 @@ static DLDevice uform_py_dlpack_device(uform_arena_description_t const* descript
  *  @return 1 with @p device set, 0 for no arena or host pages, or -1 with an exception set.
  */
 static int arena_device(PyObject* arena, DLDevice* device) {
-    if (!arena || !PyObject_TypeCheck(arena, &ArenaType)) return 0; // a stranger is refused once the call holds it
+    if (!arena || !PyObject_TypeCheck(arena, ArenaType)) return 0; // a stranger is refused once the call holds it
     uform_arena_description_t description = {0};
     uform_outcome_t outcome = {0};
     uform_arena_describe(
@@ -1317,7 +1435,7 @@ static int arena_device(PyObject* arena, DLDevice* device) {
 /** The executor @p arena serves, which it holds, or NULL for an arena of the calling thread. */
 static uform_executor_t arena_executor(PyObject* arena) {
     PyObject* const executor = ((Arena*)arena)->executor;
-    return executor ? ((Executor*)executor)->owned : NULL;
+    return executor ? ((Executor*)executor)->handle : NULL;
 }
 
 /** Orders the first stream of @p arena 's executor after a foreign @p event or @p stream. */
@@ -1368,8 +1486,8 @@ static PyObject* dlpack_stream_argument(PyObject* object, PyObject* arena) {
                                     ? PyObject_CallMethod(object, "__dlpack_device__", NULL)
                                     : Py_NewRef(Py_None);
     if (!placement) return NULL;
-    long const producer = PyTuple_Check(placement) && PyTuple_GET_SIZE(placement) == 2
-                              ? PyLong_AsLong(PyTuple_GET_ITEM(placement, 0))
+    long const producer = PyTuple_Check(placement) && PyTuple_Size(placement) == 2
+                              ? PyLong_AsLong(PyTuple_GetItem(placement, 0))
                               : -1;
     Py_DECREF(placement);
     if (producer == -1 && PyErr_Occurred()) return NULL;
@@ -1408,10 +1526,10 @@ static PyObject* dlpack_capsule_request(PyObject* exporter, PyObject* stream) {
     PyObject* const keywords = PyDict_New();
     PyObject* const version = keywords ? PyTuple_New(2) : NULL;
     if (version) {
-        PyTuple_SET_ITEM(version, 0, PyLong_FromLong(DLPACK_MAJOR_VERSION));
-        PyTuple_SET_ITEM(version, 1, PyLong_FromLong(DLPACK_MINOR_VERSION));
+        PyTuple_SetItem(version, 0, PyLong_FromLong(DLPACK_MAJOR_VERSION));
+        PyTuple_SetItem(version, 1, PyLong_FromLong(DLPACK_MINOR_VERSION));
     }
-    int const packed = version && PyTuple_GET_ITEM(version, 0) && PyTuple_GET_ITEM(version, 1) &&
+    int const packed = version && PyTuple_GetItem(version, 0) && PyTuple_GetItem(version, 1) &&
                        uform_py_dict_steal_item(keywords, "stream", Py_NewRef(stream)) == 0 &&
                        uform_py_dict_steal_item(keywords, "max_version", Py_NewRef(version)) == 0;
     Py_XDECREF(version);
@@ -1547,9 +1665,9 @@ static int cuda_array_interface_acquire(PyObject* object, PyObject* arena, Py_bu
     PyObject* const strides = PyDict_Check(exported) ? PyDict_GetItemString(exported, "strides") : NULL;
     PyObject* const mask = PyDict_Check(exported) ? PyDict_GetItemString(exported, "mask") : NULL;
     PyObject* const stream = PyDict_Check(exported) ? PyDict_GetItemString(exported, "stream") : NULL;
-    char const* const type = typestr && PyUnicode_Check(typestr) ? PyUnicode_AsUTF8(typestr) : NULL;
+    char const* const type = typestr && PyUnicode_Check(typestr) ? PyUnicode_AsUTF8AndSize(typestr, NULL) : NULL;
     int failed = 0;
-    if (!data || !PyTuple_Check(data) || PyTuple_GET_SIZE(data) != 2 || !shape || !PyTuple_Check(shape) || !type)
+    if (!data || !PyTuple_Check(data) || PyTuple_Size(data) != 2 || !shape || !PyTuple_Check(shape) || !type)
         failed = uform_py_raise(uform_status_invalid_argument_k,
                                 "the CUDA Array Interface lacks data, shape or typestr");
     else if ((strides && strides != Py_None) || (mask && mask != Py_None))
@@ -1569,14 +1687,14 @@ static int cuda_array_interface_acquire(PyObject* object, PyObject* arena, Py_bu
         failed = uform_py_raise(uform_status_unsupported_layout_k, "the CUDA array holds items no format names");
     Py_ssize_t const item_bytes = failed ? 0 : (Py_ssize_t)(type[2] - '0');
     Py_ssize_t items = 1;
-    for (Py_ssize_t axis = 0; !failed && axis != PyTuple_GET_SIZE(shape); ++axis) {
-        Py_ssize_t const extent = PyLong_AsSsize_t(PyTuple_GET_ITEM(shape, axis));
+    for (Py_ssize_t axis = 0; !failed && axis != PyTuple_Size(shape); ++axis) {
+        Py_ssize_t const extent = PyLong_AsSsize_t(PyTuple_GetItem(shape, axis));
         failed = extent < 0
                      ? (PyErr_Occurred() ? -1 : uform_py_raise(uform_status_shape_mismatch_k, "a negative extent"))
                      : 0;
         items *= extent;
     }
-    void* const address = failed ? NULL : PyLong_AsVoidPtr(PyTuple_GET_ITEM(data, 0));
+    void* const address = failed ? NULL : PyLong_AsVoidPtr(PyTuple_GetItem(data, 0));
     if (!failed && PyErr_Occurred()) failed = -1;
     if (!failed && producer > (void*)2) { // a handle names its device, unlike the default streams 1 and 2
         uform_outcome_t outcome = {0};
@@ -1638,12 +1756,12 @@ static char const doc_Arena[] =                                                 
     "  (1, 64)";
 
 static PyObject* Arena_tp_new(PyTypeObject* type, PyObject* args, PyObject* keywords) {
-    Py_ssize_t const positional_args_count = PyTuple_GET_SIZE(args);
-    if (positional_args_count > 1 || (keywords && PyDict_GET_SIZE(keywords) != 0)) {
+    Py_ssize_t const positional_args_count = PyTuple_Size(args);
+    if (positional_args_count > 1 || (keywords && PyDict_Size(keywords) != 0)) {
         PyErr_SetString(PyExc_TypeError, "Arena() takes one optional positional argument, the executor");
         return NULL;
     }
-    PyObject* const executor_object = positional_args_count ? PyTuple_GET_ITEM(args, 0) : Py_None;
+    PyObject* const executor_object = positional_args_count ? PyTuple_GetItem(args, 0) : Py_None;
     uform_executor_t executor = NULL;
     if (uform_py_executor_optional(executor_object, &executor) != 0) return NULL;
 
@@ -1652,7 +1770,7 @@ static PyObject* Arena_tp_new(PyTypeObject* type, PyObject* args, PyObject* keyw
     uform_arena_init_t arguments = {.arena = &handle, .executor = executor, .outcome = &outcome};
     uform_arena_init(&arguments);
     if (uform_py_raise_on_outcome(&outcome) != 0) return NULL;
-    Arena* const arena = (Arena*)type->tp_alloc(type, 0);
+    Arena* const arena = (Arena*)((allocfunc)PyType_GetSlot(type, Py_tp_alloc))(type, 0);
     if (!arena) {
         uform_arena_free(handle); // a new arena has no export open, so it frees
         return NULL;
@@ -1665,24 +1783,30 @@ static PyObject* Arena_tp_new(PyTypeObject* type, PyObject* args, PyObject* keyw
 static void Arena_dealloc(Arena* self);
 static uform_status_t arena_follow_unfollowed(Arena* arena);
 
-PyTypeObject ArenaType = {
-    PyVarObject_HEAD_INIT(NULL, 0) //
-        .tp_name = "uform.Arena",
-    .tp_doc = doc_Arena,
-    .tp_basicsize = sizeof(Arena),
-    .tp_flags = Py_TPFLAGS_DEFAULT,
-    .tp_new = Arena_tp_new,
-    .tp_dealloc = (destructor)Arena_dealloc,
+static PyType_Slot Arena_slots[] = {
+    {Py_tp_doc, (void*)doc_Arena},
+    {Py_tp_new, (void*)Arena_tp_new},
+    {Py_tp_dealloc, (void*)Arena_dealloc},
+    {0, NULL},
 };
+
+PyType_Spec ArenaSpec = {
+    .name = "uform.Arena",
+    .basicsize = sizeof(Arena),
+    .flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_IMMUTABLETYPE,
+    .slots = Arena_slots,
+};
+
+PyTypeObject* ArenaType;
 
 int uform_py_call_hold_arena(uform_py_call_t* call, uform_py_receiver_t const* receiver, PyObject* object) {
     if (!object || object == Py_None) {
         int const bound = receiver->origin != receiver->target; // an `On` or `DeferredOn` names its executor
-        call->arena = bound ? PyObject_CallOneArg((PyObject*)&ArenaType, ((On*)receiver->origin)->executor)
-                            : PyObject_CallNoArgs((PyObject*)&ArenaType);
+        call->arena = bound ? PyObject_Vectorcall((PyObject*)ArenaType, &((On*)receiver->origin)->executor, 1, NULL)
+                            : PyObject_CallNoArgs((PyObject*)ArenaType);
         return call->arena ? 0 : -1;
     }
-    if (!PyObject_TypeCheck(object, &ArenaType)) {
+    if (!PyObject_TypeCheck(object, ArenaType)) {
         PyErr_Format(PyExc_TypeError, "the 'arena' argument must be an Arena, got %S", Py_TYPE(object));
         return -1;
     }
@@ -1806,7 +1930,7 @@ static PyObject* extents_to_tuple(Py_ssize_t const* extents, int rank) {
             Py_DECREF(tuple);
             return NULL;
         }
-        PyTuple_SET_ITEM(tuple, axis, extent);
+        PyTuple_SetItem(tuple, axis, extent);
     }
     return tuple;
 }
@@ -1922,7 +2046,9 @@ static void Arena_dealloc(Arena* self) {
     uform_arena_free(self->handle); // every export holds this object or waits on its stack, so none is open
     Py_END_ALLOW_THREADS;
     Py_XDECREF(self->executor);
-    Py_TYPE(self)->tp_free((PyObject*)self);
+    PyTypeObject* const type = Py_TYPE((PyObject*)self);
+    ((freefunc)PyType_GetSlot(type, Py_tp_free))(self);
+    Py_DECREF(type);
 }
 
 /** Closes the export, or leaves it for the arena's next user to follow and close, taking the
@@ -1964,8 +2090,8 @@ static PyObject* ArenaBuffer_dlpack(ArenaBuffer* self, PyObject* const* args, Py
     // The call that wrote the output is final, so `stream` names no work left to order after.
     PyObject *stream = Py_None, *max_version = Py_None, *dl_device = Py_None, *copy = Py_None;
     if (positional) return PyErr_Format(PyExc_TypeError, "__dlpack__() takes keyword arguments only");
-    for (Py_ssize_t keyword = 0; names && keyword != PyTuple_GET_SIZE(names); ++keyword) {
-        PyObject* const name = PyTuple_GET_ITEM(names, keyword);
+    for (Py_ssize_t keyword = 0; names && keyword != PyTuple_Size(names); ++keyword) {
+        PyObject* const name = PyTuple_GetItem(names, keyword);
         PyObject** const slot = PyUnicode_CompareWithASCIIString(name, "stream") == 0        ? &stream
                                 : PyUnicode_CompareWithASCIIString(name, "max_version") == 0 ? &max_version
                                 : PyUnicode_CompareWithASCIIString(name, "dl_device") == 0   ? &dl_device
@@ -2005,10 +2131,10 @@ static PyObject* ArenaBuffer_dlpack(ArenaBuffer* self, PyObject* const* args, Py
         if (handle != -1) consumer_stream = PyLong_AsVoidPtr(stream);
     }
     if (dl_device != Py_None) {
-        if (!PyTuple_Check(dl_device) || PyTuple_GET_SIZE(dl_device) != 2)
+        if (!PyTuple_Check(dl_device) || PyTuple_Size(dl_device) != 2)
             return PyErr_Format(PyExc_TypeError, "dl_device must be a (device_type, device_id) tuple");
-        long const requested_type = PyLong_AsLong(PyTuple_GET_ITEM(dl_device, 0));
-        long const requested_id = PyLong_AsLong(PyTuple_GET_ITEM(dl_device, 1));
+        long const requested_type = PyLong_AsLong(PyTuple_GetItem(dl_device, 0));
+        long const requested_id = PyLong_AsLong(PyTuple_GetItem(dl_device, 1));
         if (PyErr_Occurred()) return NULL;
         if (requested_type != (long)device.device_type || requested_id != (long)device.device_id)
             return PyErr_Format(PyExc_BufferError, "the output lives on DLPack device (%d, %d)",
@@ -2016,9 +2142,9 @@ static PyObject* ArenaBuffer_dlpack(ArenaBuffer* self, PyObject* const* args, Py
     }
     long major = 0;
     if (max_version != Py_None) {
-        if (!PyTuple_Check(max_version) || PyTuple_GET_SIZE(max_version) != 2)
+        if (!PyTuple_Check(max_version) || PyTuple_Size(max_version) != 2)
             return PyErr_Format(PyExc_TypeError, "max_version must be a (major, minor) tuple");
-        major = PyLong_AsLong(PyTuple_GET_ITEM(max_version, 0));
+        major = PyLong_AsLong(PyTuple_GetItem(max_version, 0));
         if (PyErr_Occurred()) return NULL;
     }
     DLDataType dtype = {0, 0, 0};
@@ -2064,9 +2190,9 @@ static PyObject* ArenaBuffer_dlpack_device(ArenaBuffer* self, PyObject* unused) 
     if (arena_buffer_device(self, &device) != 0) return NULL;
     PyObject* const pair = PyTuple_New(2);
     if (!pair) return NULL;
-    PyTuple_SET_ITEM(pair, 0, PyLong_FromLong((long)device.device_type));
-    PyTuple_SET_ITEM(pair, 1, PyLong_FromLong((long)device.device_id));
-    if (PyTuple_GET_ITEM(pair, 0) && PyTuple_GET_ITEM(pair, 1)) return pair;
+    PyTuple_SetItem(pair, 0, PyLong_FromLong((long)device.device_type));
+    PyTuple_SetItem(pair, 1, PyLong_FromLong((long)device.device_id));
+    if (PyTuple_GetItem(pair, 0) && PyTuple_GetItem(pair, 1)) return pair;
     Py_DECREF(pair);
     return NULL;
 }
@@ -2102,7 +2228,7 @@ static void arrow_export_drop(arrow_export_t* exported) {
         uform_arena_export_close(((Arena*)exported->buffer->arena)->handle);
         Py_DECREF(exported->buffer);
     }
-    PyMem_RawFree(exported);
+    free(exported);
     PyGILState_Release(state);
 }
 
@@ -2150,13 +2276,13 @@ static arrow_export_t* arrow_export_new(ArenaBuffer* buffer) {
         PyErr_Format(PyExc_BufferError, "the output's values have no Arrow type");
         return NULL;
     }
-    ArenaBuffer const* const offsets = PyObject_TypeCheck((PyObject*)buffer, &RowsTapeType)
+    ArenaBuffer const* const offsets = PyObject_TypeCheck((PyObject*)buffer, RowsTapeType)
                                            ? (ArenaBuffer const*)((RowsTape*)buffer)->offsets
                                            : NULL;
-    arrow_export_t* const exported = (arrow_export_t*)PyMem_RawCalloc(1, sizeof(arrow_export_t));
+    arrow_export_t* const exported = (arrow_export_t*)calloc(1, sizeof(arrow_export_t));
     if (!exported) return (arrow_export_t*)PyErr_NoMemory();
     if (uform_py_view_export_open(buffer) != 0) {
-        PyMem_RawFree(exported);
+        free(exported);
         return NULL;
     }
     exported->buffer = (ArenaBuffer*)Py_NewRef((PyObject*)buffer);
@@ -2290,8 +2416,8 @@ static PyObject* arrow_export_pair(ArenaBuffer* buffer, DLDevice const* device) 
 static int arrow_export_arguments(char const* method, PyObject* const* args, Py_ssize_t positional, PyObject* names,
                                   int extra_allowed) {
     if (positional > 1) return PyErr_Format(PyExc_TypeError, "%s() takes at most one positional argument", method), -1;
-    for (Py_ssize_t keyword = 0; names && keyword != PyTuple_GET_SIZE(names); ++keyword) {
-        PyObject* const name = PyTuple_GET_ITEM(names, keyword);
+    for (Py_ssize_t keyword = 0; names && keyword != PyTuple_Size(names); ++keyword) {
+        PyObject* const name = PyTuple_GetItem(names, keyword);
         if (PyUnicode_CompareWithASCIIString(name, "requested_schema") == 0 && !positional) continue;
         if (!extra_allowed)
             return PyErr_Format(PyExc_TypeError, "%s() got an unexpected keyword argument '%S'", method, name), -1;
@@ -2376,7 +2502,7 @@ static void arrow_stream_release(struct ArrowArrayStream* stream) {
     PyGILState_STATE const gil = PyGILState_Ensure();
     uform_arena_export_close(((Arena*)state->buffer->arena)->handle);
     Py_DECREF(state->buffer);
-    PyMem_RawFree(state);
+    free(state);
     PyGILState_Release(gil);
     stream->release = NULL;
 }
@@ -2393,17 +2519,17 @@ static PyObject* RowsTape_arrow_c_stream(ArenaBuffer* self, PyObject* const* arg
     if (arrow_export_arguments("__arrow_c_stream__", args, positional, names, 0) != 0 ||
         arrow_export_host_check(self) != 0)
         return NULL;
-    arrow_stream_t* const state = (arrow_stream_t*)PyMem_RawCalloc(1, sizeof(arrow_stream_t));
+    arrow_stream_t* const state = (arrow_stream_t*)calloc(1, sizeof(arrow_stream_t));
     struct ArrowArrayStream* const stream = state ? (struct ArrowArrayStream*)PyMem_Calloc(1, sizeof(*stream)) : NULL;
     if (!stream) {
-        PyMem_RawFree(state);
+        free(state);
         return PyErr_NoMemory();
     }
     int const opened = uform_py_view_export_open(self) == 0;
     PyObject* const capsule = opened ? PyCapsule_New(stream, "arrow_array_stream", arrow_stream_capsule_release) : NULL;
     if (!capsule) {
         if (opened) uform_py_view_export_close(self);
-        PyMem_RawFree(state);
+        free(state);
         PyMem_Free(stream);
         return NULL;
     }
@@ -2458,21 +2584,16 @@ static void ArenaBuffer_dealloc(ArenaBuffer* self) {
     for (; self->cuda_array_interface_reads; --self->cuda_array_interface_reads)
         uform_arena_export_close(((Arena*)self->arena)->handle);
     Py_DECREF(self->arena);
-    Py_TYPE(self)->tp_free((PyObject*)self);
+    PyTypeObject* const type = Py_TYPE((PyObject*)self);
+    ((freefunc)PyType_GetSlot(type, Py_tp_free))(self);
+    Py_DECREF(type);
 }
 
 static Py_ssize_t ArenaBuffer_length(ArenaBuffer* self) { return self->shape[0]; }
 
-static PySequenceMethods ArenaBuffer_as_sequence = {.sq_length = (lenfunc)ArenaBuffer_length};
-
 static void ArenaBuffer_releasebuffer(ArenaBuffer* self, Py_buffer* view) {
     uform_arena_export_close(((Arena*)self->arena)->handle);
 }
-
-static PyBufferProcs ArenaBuffer_as_buffer = {
-    .bf_getbuffer = (getbufferproc)ArenaBuffer_getbuffer,
-    .bf_releasebuffer = (releasebufferproc)ArenaBuffer_releasebuffer,
-};
 
 static PyGetSetDef ArenaBuffer_getset[] = {
     {"__cuda_array_interface__", (getter)ArenaBuffer_get_cuda_array_interface, NULL,
@@ -2489,19 +2610,26 @@ static char const doc_ArenaBuffer[] =                                           
     "outputs the host may read also export the writable buffer protocol, and CUDA device\n"  //
     "and managed ones `__cuda_array_interface__`.";
 
-PyTypeObject ArenaBufferType = {
-    PyVarObject_HEAD_INIT(NULL, 0) //
-        .tp_name = "uform.ArenaBuffer",
-    .tp_doc = doc_ArenaBuffer,
-    .tp_basicsize = sizeof(ArenaBuffer),
-    .tp_flags = Py_TPFLAGS_DEFAULT,
-    .tp_new = NULL, // Behind the results a verb returns, never constructed by name.
-    .tp_dealloc = (destructor)ArenaBuffer_dealloc,
-    .tp_as_sequence = &ArenaBuffer_as_sequence,
-    .tp_as_buffer = &ArenaBuffer_as_buffer,
-    .tp_getset = ArenaBuffer_getset,
-    .tp_methods = ArenaBuffer_methods,
+static PyType_Slot ArenaBuffer_slots[] = {
+    {Py_tp_doc, (void*)doc_ArenaBuffer},
+    {Py_tp_dealloc, (void*)ArenaBuffer_dealloc},
+    {Py_sq_length, (void*)ArenaBuffer_length},
+    {Py_bf_getbuffer, (void*)ArenaBuffer_getbuffer},
+    {Py_bf_releasebuffer, (void*)ArenaBuffer_releasebuffer},
+    {Py_tp_getset, ArenaBuffer_getset},
+    {Py_tp_methods, ArenaBuffer_methods},
+    {0, NULL},
 };
+
+/** Behind the results a verb returns, never constructed by name; @c RowsTape extends it. */
+PyType_Spec ArenaBufferSpec = {
+    .name = "uform.ArenaBuffer",
+    .basicsize = sizeof(ArenaBuffer),
+    .flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_IMMUTABLETYPE | Py_TPFLAGS_DISALLOW_INSTANTIATION | Py_TPFLAGS_BASETYPE,
+    .slots = ArenaBuffer_slots,
+};
+
+PyTypeObject* ArenaBufferType;
 
 static void RowsTape_dealloc(RowsTape* self) {
     Py_XDECREF(self->offsets);
@@ -2535,18 +2663,23 @@ static char const doc_RowsTape[] =                                              
     "A run of one value per row, like the probabilities of `text_choose`, reads as a\n"     //
     "flat (values,) buffer instead.";
 
-PyTypeObject RowsTapeType = {
-    PyVarObject_HEAD_INIT(NULL, 0) //
-        .tp_name = "uform.RowsTape",
-    .tp_doc = doc_RowsTape,
-    .tp_basicsize = sizeof(RowsTape),
-    .tp_flags = Py_TPFLAGS_DEFAULT,
-    .tp_base = &ArenaBufferType,
-    .tp_new = NULL, // Returned as the states of an encoding, never constructed by name.
-    .tp_dealloc = (destructor)RowsTape_dealloc,
-    .tp_members = RowsTape_members,
-    .tp_methods = RowsTape_methods,
+static PyType_Slot RowsTape_slots[] = {
+    {Py_tp_doc, (void*)doc_RowsTape},
+    {Py_tp_dealloc, (void*)RowsTape_dealloc},
+    {Py_tp_members, RowsTape_members},
+    {Py_tp_methods, RowsTape_methods},
+    {0, NULL},
 };
+
+/** The states of an encoding, never constructed by name; @c lib.c makes it over @c ArenaBuffer. */
+PyType_Spec RowsTapeSpec = {
+    .name = "uform.RowsTape",
+    .basicsize = sizeof(RowsTape),
+    .flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_IMMUTABLETYPE | Py_TPFLAGS_DISALLOW_INSTANTIATION,
+    .slots = RowsTape_slots,
+};
+
+PyTypeObject* RowsTapeType;
 
 /** The buffer format of the scalars a @c memoryview can format, and the bytes one value takes. */
 static struct {
@@ -2563,7 +2696,7 @@ static struct {
 static ArenaBuffer* arena_buffer_new(PyTypeObject* type, uform_py_call_t const* call, void const* data,
                                      char const* format, Py_ssize_t item_bytes, Py_ssize_t const* shape, int rank) {
     static char const empty_output = 0; // stands in for a null output, which no exporter may hand out
-    ArenaBuffer* const exporter = (ArenaBuffer*)type->tp_alloc(type, 0);
+    ArenaBuffer* const exporter = (ArenaBuffer*)((allocfunc)PyType_GetSlot(type, Py_tp_alloc))(type, 0);
     if (!exporter) return NULL;
     exporter->arena = Py_NewRef(call->arena);
     exporter->generation = call->generation;
@@ -2598,9 +2731,9 @@ PyObject* uform_py_rows_answer(PyTypeObject* type, uform_py_call_t const* call, 
 PyObject* uform_py_rows_tape_answer(uform_py_call_t const* call, uform_rows_tape_view_t const* states, size_t count,
                                     size_t tokens) {
     Py_ssize_t const offsets_shape[1] = {(Py_ssize_t)count + 1};
-    RowsTape* rows_tape = (RowsTape*)uform_py_rows_answer(&RowsTapeType, call, &states->rows, tokens);
+    RowsTape* rows_tape = (RowsTape*)uform_py_rows_answer(RowsTapeType, call, &states->rows, tokens);
     if (!rows_tape) return NULL;
-    rows_tape->offsets = (PyObject*)arena_buffer_new(&ArenaBufferType, call, states->offsets, "N", sizeof(size_t),
+    rows_tape->offsets = (PyObject*)arena_buffer_new(ArenaBufferType, call, states->offsets, "N", sizeof(size_t),
                                                      offsets_shape, 1);
     if (!rows_tape->offsets) Py_CLEAR(rows_tape);
     return (PyObject*)rows_tape;
@@ -2609,9 +2742,9 @@ PyObject* uform_py_rows_tape_answer(uform_py_call_t const* call, uform_rows_tape
 PyObject* uform_py_tape_answer(uform_py_call_t const* call, uform_tape_view_t const* tape, size_t count,
                                size_t elements) {
     Py_ssize_t const shape[1] = {(Py_ssize_t)elements}, offsets_shape[1] = {(Py_ssize_t)count + 1};
-    RowsTape* rows_tape = (RowsTape*)arena_buffer_new(&RowsTapeType, call, tape->data, "f", sizeof(float), shape, 1);
+    RowsTape* rows_tape = (RowsTape*)arena_buffer_new(RowsTapeType, call, tape->data, "f", sizeof(float), shape, 1);
     if (!rows_tape) return NULL;
-    rows_tape->offsets = (PyObject*)arena_buffer_new(&ArenaBufferType, call, tape->offsets, "N", sizeof(size_t),
+    rows_tape->offsets = (PyObject*)arena_buffer_new(ArenaBufferType, call, tape->offsets, "N", sizeof(size_t),
                                                      offsets_shape, 1);
     if (!rows_tape->offsets) Py_CLEAR(rows_tape);
     return (PyObject*)rows_tape;
@@ -2692,12 +2825,12 @@ static int arrow_buffer_acquire(PyObject* object, PyObject* arena, Py_buffer* vi
     if (!device && !PyObject_HasAttrString(object, "__arrow_c_array__")) return 0;
     PyObject* const pair = arrow_export_call(object, device ? "__arrow_c_device_array__" : "__arrow_c_array__");
     if (!pair) return -1;
-    struct ArrowSchema* const schema = PyTuple_Check(pair) && PyTuple_GET_SIZE(pair) == 2
-                                           ? (struct ArrowSchema*)PyCapsule_GetPointer(PyTuple_GET_ITEM(pair, 0),
+    struct ArrowSchema* const schema = PyTuple_Check(pair) && PyTuple_Size(pair) == 2
+                                           ? (struct ArrowSchema*)PyCapsule_GetPointer(PyTuple_GetItem(pair, 0),
                                                                                        "arrow_schema")
                                            : NULL;
     void* const array =
-        schema ? PyCapsule_GetPointer(PyTuple_GET_ITEM(pair, 1), device ? "arrow_device_array" : "arrow_array") : NULL;
+        schema ? PyCapsule_GetPointer(PyTuple_GetItem(pair, 1), device ? "arrow_device_array" : "arrow_array") : NULL;
     struct ArrowDeviceArray* const imported = array ? (struct ArrowDeviceArray*)PyMem_Calloc(1, sizeof(*imported))
                                                     : NULL;
     PyObject* const owner = imported ? PyCapsule_New(imported, NULL, arrow_import_capsule_release) : NULL;
@@ -2839,7 +2972,7 @@ static int tape_entry_acquire(PyObject* entry, char const* field, Py_ssize_t pos
 /** Gathers the entries of @p sequence into one block @p tape owns; returns 0 or -1 with
  *  an exception set. */
 static int tape_gather(PyObject* sequence, char const* field, uform_py_element_t element, uform_py_tape_t* tape) {
-    Py_ssize_t const count = PySequence_Fast_GET_SIZE(sequence);
+    Py_ssize_t const count = PySequence_Size(sequence);
     Py_buffer* const views = (Py_buffer*)PyMem_Calloc(count ? (size_t)count : 1, sizeof(Py_buffer));
     if (!views) {
         PyErr_NoMemory();
@@ -2849,11 +2982,10 @@ static int tape_gather(PyObject* sequence, char const* field, uform_py_element_t
     size_t total = 0;
     int failed = 0;
     for (; acquired != count; ++acquired) {
-        if (tape_entry_acquire(PySequence_Fast_GET_ITEM(sequence, acquired), field, acquired, element,
-                               &views[acquired]) != 0) {
-            failed = 1;
-            break;
-        }
+        PyObject* const entry = PySequence_GetItem(sequence, acquired);
+        failed = !entry || tape_entry_acquire(entry, field, acquired, element, &views[acquired]) != 0;
+        Py_XDECREF(entry);
+        if (failed) break;
         total += (size_t)views[acquired].len;
     }
 
@@ -3018,12 +3150,12 @@ static int arrow_tape_from_array(PyObject* object, int device, char const* field
                                  PyObject* arena, uform_py_tape_t* tape) {
     PyObject* const pair = arrow_export_call(object, device ? "__arrow_c_device_array__" : "__arrow_c_array__");
     if (!pair) return -1;
-    struct ArrowSchema* const schema = PyTuple_Check(pair) && PyTuple_GET_SIZE(pair) == 2
-                                           ? (struct ArrowSchema*)PyCapsule_GetPointer(PyTuple_GET_ITEM(pair, 0),
+    struct ArrowSchema* const schema = PyTuple_Check(pair) && PyTuple_Size(pair) == 2
+                                           ? (struct ArrowSchema*)PyCapsule_GetPointer(PyTuple_GetItem(pair, 0),
                                                                                        "arrow_schema")
                                            : NULL;
     void* const array =
-        schema ? PyCapsule_GetPointer(PyTuple_GET_ITEM(pair, 1), device ? "arrow_device_array" : "arrow_array") : NULL;
+        schema ? PyCapsule_GetPointer(PyTuple_GetItem(pair, 1), device ? "arrow_device_array" : "arrow_array") : NULL;
     if (!array) {
         if (!PyErr_Occurred())
             PyErr_Format(PyExc_TypeError, "the '%s' Arrow export is no pair of a schema and an array", field);
@@ -3152,9 +3284,9 @@ int uform_py_tape_from_object(PyObject* object, char const* field, uform_py_elem
                      Py_TYPE(object));
         return -1;
     }
-    if (element != uform_py_element_pixels_k && PyTuple_Check(object) && PyTuple_GET_SIZE(object) == 2 &&
-        tape_offsets_acquire(PyTuple_GET_ITEM(object, 1), tape))
-        return tape_data_acquire(PyTuple_GET_ITEM(object, 0), field, element, arena, tape);
+    if (element != uform_py_element_pixels_k && PyTuple_Check(object) && PyTuple_Size(object) == 2 &&
+        tape_offsets_acquire(PyTuple_GetItem(object, 1), tape))
+        return tape_data_acquire(PyTuple_GetItem(object, 0), field, element, arena, tape);
     if (element != uform_py_element_pixels_k) {
         int const imported = arrow_tape_acquire(object, field, element, arena, tape);
         if (imported) return imported > 0 ? 0 : -1;
@@ -3185,7 +3317,7 @@ int uform_py_words_from_object(PyObject* object, char const* field, size_t count
     PyErr_Clear();
     PyObject* const sequence = PySequence_Fast(object, "expected a buffer of uint32 or a sequence of integers");
     if (!sequence) return -1;
-    if ((size_t)PySequence_Fast_GET_SIZE(sequence) != count) {
+    if ((size_t)PySequence_Size(sequence) != count) {
         Py_DECREF(sequence);
         return uform_py_raise(uform_status_shape_mismatch_k, "the '%s' option must hold %zu entries", field, count);
     }
@@ -3194,7 +3326,9 @@ int uform_py_words_from_object(PyObject* object, char const* field, size_t count
     if (failed) PyErr_NoMemory();
     for (size_t position = 0; !failed && position != count; ++position) {
         size_t value = 0;
-        failed = uform_py_size_from_object(PySequence_Fast_GET_ITEM(sequence, position), field, &value) != 0;
+        PyObject* const item = PySequence_GetItem(sequence, (Py_ssize_t)position);
+        failed = !item || uform_py_size_from_object(item, field, &value) != 0;
+        Py_XDECREF(item);
         if (!failed && value > UINT32_MAX)
             failed = uform_py_raise(uform_status_invalid_argument_k, "the '%s' option exceeds 32 bits", field);
         if (!failed) words->gathered[position] = (uint32_t)value;
@@ -3291,16 +3425,22 @@ static PyObject* GPUDevice_repr(GPUDevice* self) {
                                 (unsigned)self->device.vendor_ordinal, (unsigned long long)self->device.memory_bytes);
 }
 
-PyTypeObject GPUDeviceType = {
-    PyVarObject_HEAD_INIT(NULL, 0) //
-        .tp_name = "uform.GPUDevice",
-    .tp_doc = "One GPU this process can drive, its position in `gpu_devices()` being its ordinal.",
-    .tp_basicsize = sizeof(GPUDevice),
-    .tp_flags = Py_TPFLAGS_DEFAULT,
-    .tp_repr = (reprfunc)GPUDevice_repr,
-    .tp_members = GPUDevice_members,
-    .tp_getset = GPUDevice_getset,
+static PyType_Slot GPUDevice_slots[] = {
+    {Py_tp_doc, "One GPU this process can drive, its position in `gpu_devices()` being its ordinal."},
+    {Py_tp_repr, (void*)GPUDevice_repr},
+    {Py_tp_members, GPUDevice_members},
+    {Py_tp_getset, GPUDevice_getset},
+    {0, NULL},
 };
+
+PyType_Spec GPUDeviceSpec = {
+    .name = "uform.GPUDevice",
+    .basicsize = sizeof(GPUDevice),
+    .flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_IMMUTABLETYPE | Py_TPFLAGS_DISALLOW_INSTANTIATION,
+    .slots = GPUDevice_slots,
+};
+
+PyTypeObject* GPUDeviceType;
 
 char const doc_gpu_devices[] =                                                                      //
     "gpu_devices() -> tuple[GPUDevice, ...]\n"                                                      //
@@ -3332,11 +3472,11 @@ PyObject* api_gpu_devices(PyObject* self, PyObject* unused) {
     if (!devices) return PyErr_NoMemory();
     Py_ssize_t const listed = gpu_devices_list(devices, (size_t)counted);
     PyObject* tuple = listed < 0 ? NULL : PyTuple_New(listed < counted ? listed : counted);
-    for (Py_ssize_t index = 0; tuple && index != PyTuple_GET_SIZE(tuple); ++index) {
-        GPUDevice* const entry = (GPUDevice*)GPUDeviceType.tp_alloc(&GPUDeviceType, 0);
+    for (Py_ssize_t index = 0; tuple && index != PyTuple_Size(tuple); ++index) {
+        GPUDevice* const entry = (GPUDevice*)((allocfunc)PyType_GetSlot(GPUDeviceType, Py_tp_alloc))(GPUDeviceType, 0);
         if (entry) entry->device = devices[index];
         if (!entry) Py_CLEAR(tuple);
-        else PyTuple_SET_ITEM(tuple, index, (PyObject*)entry);
+        else PyTuple_SetItem(tuple, index, (PyObject*)entry);
     }
     PyMem_Free(devices);
     return tuple;

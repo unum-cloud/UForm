@@ -17,8 +17,8 @@
 /** A describe call: the shared header, then the report the library fills. */
 typedef struct uform_js_describe_call_t {
 
-    /** The outcome, the answer builder and the held values. */
-    uform_js_call_t call;
+    /** The outcome, the answer builder and the held handles. */
+    uform_js_call_t header;
 
     /** The report @c uform_model_describe fills. */
     uform_model_description_t description;
@@ -155,6 +155,15 @@ static napi_value uform_js_model_load_vram_buffer(napi_env env, napi_callback_in
     return uform_js_model_load(env, info, uform_js_load_vram_buffer_k);
 }
 
+/** @c close() - waits for the calls naming the model, then releases its weights, while every later
+ *  verb refuses; @c free or the collector frees what remains; idempotent and never throws. */
+static napi_value uform_js_model_close(napi_env env, napi_callback_info info) {
+    uform_js_model_t* const model = (uform_js_model_t*)uform_js_self(env, info, 0, NULL, NULL);
+    if (!model) return NULL;
+    uform_model_close(model->handle);
+    return uform_js_undefined(env);
+}
+
 /** @c free() - releases the handle now, waiting for every deferred call naming it; idempotent. */
 static napi_value uform_js_model_release(napi_env env, napi_callback_info info) {
     uform_js_model_t* const model = (uform_js_model_t*)uform_js_self(env, info, 0, NULL, NULL);
@@ -164,7 +173,7 @@ static napi_value uform_js_model_release(napi_env env, napi_callback_info info) 
     return uform_js_undefined(env);
 }
 
-static napi_value uform_js_finish_describe(napi_env env, uform_js_call_t* call, napi_value const* slots) {
+static napi_value uform_js_finish_describe(napi_env env, uform_js_call_t* call, napi_value arena) {
     uform_model_description_t const* const description = &((uform_js_describe_call_t*)call)->description;
     static char const* const names[] = {"dimensions", "context",  "quantization", "memoryUsage",
                                         "cpuClass",   "gpuClass", "tokenWidth",   "choiceTemperatureGroups"};
@@ -176,7 +185,7 @@ static napi_value uform_js_finish_describe(napi_env env, uform_js_call_t* call, 
                                  uform_js_class_name(env, uform_gpu_class_name(description->gpu_class)),
                                  uform_js_number(env, description->token_width),
                                  uform_js_number(env, description->choice_temperature_groups)};
-    (void)slots;
+    (void)arena;
     return uform_js_object(env, sizeof(names) / sizeof(names[0]), names, values);
 }
 
@@ -189,21 +198,22 @@ static napi_value uform_js_model_describe(napi_env env, napi_callback_info info)
     uform_js_describe_call_t local;
     uform_model_describe_t describe = {.model = model->handle};
     uform_js_describe_call_t* const call = (uform_js_describe_call_t*)uform_js_call_open_on(
-        env, arguments, &local.call, sizeof(local), &describe.executor, &describe.completion);
+        env, arguments, &local.header, sizeof(local), &describe.executor, &describe.completion);
     if (!call) return NULL;
-    napi_value const slots[uform_js_slots_k] = {self, arguments[0]};
-    call->call.finish = uform_js_finish_describe;
-    describe.outcome = &call->call.outcome;
+    call->header.finish = uform_js_finish_describe;
+    describe.outcome = &call->header.outcome;
     describe.description = &call->description;
-    if (!uform_js_call_hold(env, &call->call, &local.call, slots, &deferred)) return NULL;
+    if (!uform_js_call_hold(env, &call->header, &local.header, self, arguments[0], NULL, NULL, 0, &deferred))
+        return NULL;
     uform_model_describe(&describe);
-    return uform_js_call_answer(env, &call->call, &local.call, slots, deferred);
+    return uform_js_call_answer(env, &call->header, &local.header, NULL, deferred);
 }
 
 #pragma endregion Lifecycle
 
 napi_value uform_js_model_define(napi_env env) {
     static napi_property_descriptor const lifecycle[] = {
+        {"close", NULL, uform_js_model_close, NULL, NULL, NULL, napi_default_method, NULL},
         {"free", NULL, uform_js_model_release, NULL, NULL, NULL, napi_default_method, NULL},
         {"describe", NULL, uform_js_model_describe, NULL, NULL, NULL, napi_default_method, NULL},
         {"loadRam", NULL, uform_js_model_load_ram, NULL, NULL, NULL, napi_static, NULL},

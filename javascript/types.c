@@ -594,7 +594,7 @@ static void uform_js_executor_finalize(napi_env env, void* data, void* hint) {
     (void)env;
     (void)hint;
     if (!executor) return;
-    uform_executor_free(executor->handle);
+    uform_executor_free(executor->owned);
     free(executor);
 }
 
@@ -611,7 +611,7 @@ static napi_value uform_js_executor_adopt(napi_env env, uform_outcome_t const* o
         uform_js_throw(env, uform_status_internal_k, "Could not instantiate the Executor");
         return NULL;
     }
-    executor->handle = handle;
+    executor->handle = executor->owned = handle;
     return instance;
 }
 
@@ -649,8 +649,8 @@ static napi_value uform_js_executor_for_ram(napi_env env, napi_callback_info inf
     return uform_js_executor_adopt(env, &outcome, handle);
 }
 
-/** <tt>forVram({devices, gpuClassCeiling, memoryDomains, cpuClassCeiling, streams, scratchLimit})</tt>
- *  → a stream per device and host decoders over NUMA nodes. */
+/** <tt>forVram({devices, gpuClassCeiling, memoryDomains, cpuClassCeiling, streams, scratchLimit,
+ *  threads})</tt> → a stream per device and host decoders over NUMA nodes. */
 static napi_value uform_js_executor_for_vram(napi_env env, napi_callback_info info) {
     napi_value config = NULL;
     uform_outcome_t outcome = {uform_status_success_k, NULL};
@@ -664,6 +664,7 @@ static napi_value uform_js_executor_for_vram(napi_env env, napi_callback_info in
                                        &for_vram.cpu_class_ceiling) ||
         !uform_js_size_from_value(env, uform_js_property(env, config, "scratchLimit"), "scratchLimit",
                                   &for_vram.scratch_limit) ||
+        !uform_js_size_from_value(env, uform_js_property(env, config, "threads"), "threads", &for_vram.threads) ||
         !uform_js_ordinals_from_value(env, uform_js_property(env, config, "devices"), "devices", &ordinals,
                                       &for_vram.vram.devices_count))
         return NULL;
@@ -729,15 +730,21 @@ static napi_value uform_js_executor_drain(napi_env env, napi_callback_info info)
     return uform_js_undefined(env);
 }
 
-/** @c free() - runs every deferred call and joins the threads now; a second call is a no-op. */
+/** @c close() - waits for the call holding the executor, then releases its threads or streams,
+ *  refusing later verbs; a second call is a no-op. */
+static napi_value uform_js_executor_close(napi_env env, napi_callback_info info) {
+    uform_js_executor_t* const executor = (uform_js_executor_t*)uform_js_self(env, info, 0, NULL, NULL);
+    if (!executor) return NULL;
+    uform_executor_close(executor->owned);
+    return uform_js_undefined(env);
+}
+
+/** @c free() - closes the executor and lets go of the wrapper's handle; the collector frees the
+ *  shell after every arena, mesh and trainer holding it; a second call is a no-op. */
 static napi_value uform_js_executor_release(napi_env env, napi_callback_info info) {
     uform_js_executor_t* const executor = (uform_js_executor_t*)uform_js_self(env, info, 0, NULL, NULL);
     if (!executor) return NULL;
-    uform_status_t const freed = uform_executor_free(executor->handle);
-    if (freed != uform_status_success_k) {
-        uform_js_throw(env, freed, "Free the Arenas made on the Executor before it");
-        return NULL;
-    }
+    uform_executor_close(executor->owned);
     executor->handle = NULL;
     return uform_js_undefined(env);
 }
@@ -768,6 +775,7 @@ bool uform_js_executor_from_value(napi_env env, napi_value value, uform_executor
 napi_value uform_js_executor_define(napi_env env) {
     static napi_property_descriptor const properties[] = {
         {"drain", NULL, uform_js_executor_drain, NULL, NULL, NULL, napi_default_method, NULL},
+        {"close", NULL, uform_js_executor_close, NULL, NULL, NULL, napi_default_method, NULL},
         {"free", NULL, uform_js_executor_release, NULL, NULL, NULL, napi_default_method, NULL},
         {"forRam", NULL, uform_js_executor_for_ram, NULL, NULL, NULL, napi_static, NULL},
         {"forVram", NULL, uform_js_executor_for_vram, NULL, NULL, NULL, napi_static, NULL},
@@ -853,7 +861,7 @@ static napi_value uform_js_arena_construct(napi_env env, napi_callback_info info
         free(arena);
         return NULL;
     }
-    if (executor) { // the engine refuses to free an executor under its arena, so the arena holds it
+    if (executor) { // the executor must outlive the arena, so the arena holds it
         if (napi_create_reference(env, argument, 1, &arena->executor_reference) != napi_ok) {
             uform_arena_free(arena->handle);
             free(arena);
@@ -871,18 +879,24 @@ static napi_value uform_js_arena_construct(napi_env env, napi_callback_info info
     return self;
 }
 
+/** @c close() - releases the memory once every deferred call writing it is final, detaching every
+ *  view still held into it and refusing later calls; a second call is a no-op, and every export
+ *  must close first. */
+static napi_value uform_js_arena_close(napi_env env, napi_callback_info info) {
+    uform_js_arena_t* const arena = (uform_js_arena_t*)uform_js_self(env, info, 0, NULL, NULL);
+    if (!arena) return NULL;
+    uform_arena_close(arena->handle);
+    uform_js_arena_detach(env, arena);
+    return uform_js_undefined(env);
+}
+
 /** @c free() - releases the memory now, once every deferred call writing it is final, detaching
- *  every view still held into it; a second call is a no-op. While an export of the outputs is open
- *  it throws @c uform_status_contended_k and frees nothing, so a later @c free retries. */
+ *  every view still held into it; a second call is a no-op, and every export must close first. */
 static napi_value uform_js_arena_release(napi_env env, napi_callback_info info) {
     uform_js_arena_t* const arena = (uform_js_arena_t*)uform_js_self(env, info, 0, NULL, NULL);
     if (!arena) return NULL;
     if (!arena->handle) return uform_js_undefined(env);
-    uform_status_t const status = uform_arena_free(arena->handle);
-    if (status != uform_status_success_k) {
-        uform_js_throw(env, status, "an export of the arena's outputs is still open");
-        return NULL;
-    }
+    uform_arena_free(arena->handle);
     uform_js_arena_detach(env, arena);
     uform_js_arena_unbind(env, arena);
     arena->handle = NULL;
@@ -1013,6 +1027,7 @@ static napi_value uform_js_arena_describe(napi_env env, napi_callback_info info)
 napi_value uform_js_arena_define(napi_env env) {
     static napi_property_descriptor const properties[] = {
         {"describe", NULL, uform_js_arena_describe, NULL, NULL, NULL, napi_default_method, NULL},
+        {"close", NULL, uform_js_arena_close, NULL, NULL, NULL, napi_default_method, NULL},
         {"free", NULL, uform_js_arena_release, NULL, NULL, NULL, napi_default_method, NULL},
     };
     napi_value arena_class = NULL;
@@ -1029,12 +1044,17 @@ napi_value uform_js_arena_define(napi_env env) {
 
 #pragma region Deferred Calls and Library Probes
 
+void uform_js_reference_drop(napi_env env, napi_ref* reference) {
+    if (*reference) napi_delete_reference(env, *reference);
+    *reference = NULL;
+}
+
 /** Drops what a final call holds and owns, keeping its outcome readable; safe to repeat. */
 static void uform_js_call_release(napi_env env, uform_js_call_t* call) {
-    for (size_t slot = 0; slot != uform_js_slots_k; ++slot) {
-        if (call->held[slot]) napi_delete_reference(env, call->held[slot]);
-        call->held[slot] = NULL;
-    }
+    uform_js_reference_drop(env, &call->receiver_reference);
+    uform_js_reference_drop(env, &call->executor_reference);
+    uform_js_reference_drop(env, &call->arena_reference);
+    if (call->release) call->release(env, call);
     for (size_t block = 0; block != uform_js_owned_k; ++block) {
         free(call->owned[block]);
         call->owned[block] = NULL;
@@ -1072,14 +1092,14 @@ static napi_value uform_js_deferred_wait(napi_env env, napi_callback_info info) 
 }
 
 /** Builds a final call's answer, or throws its failure or stale arena. */
-static napi_value uform_js_call_finish(napi_env env, uform_js_call_t* call, napi_value const* slots) {
+static napi_value uform_js_call_finish(napi_env env, uform_js_call_t* call, napi_value arena) {
     if (!uform_js_succeeded(env, &call->outcome)) return NULL;
     if (call->arena && call->arena->holder != call) {
         uform_js_throw(env, uform_status_invalid_argument_k,
                        "The arena was rewound or freed since this call wrote into it");
         return NULL;
     }
-    return call->finish(env, call, slots);
+    return call->finish(env, call, arena);
 }
 
 /** @c result() → the verb's answer once the call is final, or its failure thrown; answers once. */
@@ -1094,10 +1114,9 @@ static napi_value uform_js_deferred_result(napi_env env, napi_callback_info info
         uform_js_throw(env, uform_status_internal_k, "The call already answered");
         return NULL;
     }
-    napi_value slots[uform_js_slots_k] = {NULL};
-    for (size_t slot = 0; slot != uform_js_slots_k; ++slot)
-        if (call->held[slot]) napi_get_reference_value(env, call->held[slot], &slots[slot]);
-    napi_value const result = uform_js_call_finish(env, call, slots);
+    napi_value arena = NULL;
+    if (call->arena_reference) napi_get_reference_value(env, call->arena_reference, &arena);
+    napi_value const result = uform_js_call_finish(env, call, arena);
     call->finish = NULL;
     uform_js_call_release(env, call);
     return result;
@@ -1138,15 +1157,22 @@ uform_js_call_t* uform_js_call_open_on(napi_env env, napi_value const* arguments
     return uform_js_call_open(env, *completion, local, bytes);
 }
 
-bool uform_js_call_hold(napi_env env, uform_js_call_t* call, uform_js_call_t const* local, napi_value const* slots,
+/** Holds @p value in @p reference unless it is absent; @c false if Node-API refused. */
+static bool uform_js_reference_hold(napi_env env, napi_value value, napi_ref* reference) {
+    return uform_js_value_absent(env, value) || napi_create_reference(env, value, 1, reference) == napi_ok;
+}
+
+bool uform_js_call_hold(napi_env env, uform_js_call_t* call, uform_js_call_t const* local, napi_value receiver,
+                        napi_value executor, napi_value arena, uform_js_input_t const* inputs, size_t inputs_count,
                         napi_value* deferred) {
     if (call == local) return true;
     uform_js_addon_t* const addon = uform_js_addon(env);
     napi_value const instance = addon ? uform_js_instantiate(env, addon->deferred_class) : NULL;
-    bool held = instance != NULL;
-    for (size_t slot = 0; held && slot != uform_js_slots_k; ++slot)
-        if (!uform_js_value_absent(env, slots[slot]))
-            held = napi_create_reference(env, slots[slot], 1, &call->held[slot]) == napi_ok;
+    bool held = instance != NULL && uform_js_reference_hold(env, receiver, &call->receiver_reference) &&
+                uform_js_reference_hold(env, executor, &call->executor_reference) &&
+                uform_js_reference_hold(env, arena, &call->arena_reference);
+    for (size_t input = 0; held && input != inputs_count; ++input)
+        held = uform_js_reference_hold(env, inputs[input].value, inputs[input].reference);
     if (held && napi_wrap(env, instance, call, uform_js_deferred_finalize, NULL, NULL) == napi_ok) {
         *deferred = instance;
         return true;
@@ -1157,15 +1183,15 @@ bool uform_js_call_hold(napi_env env, uform_js_call_t* call, uform_js_call_t con
     return false;
 }
 
-napi_value uform_js_call_answer(napi_env env, uform_js_call_t* call, uform_js_call_t const* local,
-                                napi_value const* slots, napi_value deferred) {
-    uform_js_arena_t* const arena = call->arena;
-    if (arena && uform_outcome_status(&call->outcome) != uform_status_contended_k) {
-        uform_js_arena_detach(env, arena);
-        arena->holder = call;
+napi_value uform_js_call_answer(napi_env env, uform_js_call_t* call, uform_js_call_t const* local, napi_value arena,
+                                napi_value deferred) {
+    uform_js_arena_t* const written = call->arena;
+    if (written && uform_outcome_status(&call->outcome) != uform_status_contended_k) {
+        uform_js_arena_detach(env, written);
+        written->holder = call;
     }
     if (call != local) return deferred;
-    napi_value const result = uform_js_call_finish(env, call, slots);
+    napi_value const result = uform_js_call_finish(env, call, arena);
     uform_js_call_release(env, call);
     return result;
 }

@@ -18,8 +18,13 @@
 /** An encode call: the shared header, then every output an encode verb lands. */
 typedef struct uform_js_encode_call_t {
 
-    /** The outcome, the answer builder and the held values. */
-    uform_js_call_t call;
+    /** The outcome, the answer builder and the held handles. */
+    uform_js_call_t header;
+
+    /** The inputs a deferred call holds until it is final, each @c NULL when absent. */
+    struct {
+        napi_ref contents_data, contents_offsets, heights, widths;
+    } inputs;
 
     /** The pooled embeddings, one row per item. */
     uform_rows_view_t embeddings;
@@ -76,9 +81,16 @@ static bool uform_js_rows_tape_set(napi_env env, napi_value object, char const* 
            napi_set_named_property(env, object, name, viewed) == napi_ok;
 }
 
-static napi_value uform_js_finish_encode(napi_env env, uform_js_call_t* call, napi_value const* slots) {
+static void uform_js_release_encode(napi_env env, uform_js_call_t* call) {
+    uform_js_encode_call_t* const encode = (uform_js_encode_call_t*)call;
+    uform_js_reference_drop(env, &encode->inputs.contents_data);
+    uform_js_reference_drop(env, &encode->inputs.contents_offsets);
+    uform_js_reference_drop(env, &encode->inputs.heights);
+    uform_js_reference_drop(env, &encode->inputs.widths);
+}
+
+static napi_value uform_js_finish_encode(napi_env env, uform_js_call_t* call, napi_value arena) {
     uform_js_encode_call_t const* const encode = (uform_js_encode_call_t const*)call;
-    napi_value const arena = slots[uform_js_slot_arena_k];
     napi_value object = NULL, stats = NULL, embeddings = NULL;
     if (!(stats = uform_js_stats_object(env, &encode->stats.text)) || napi_create_object(env, &object) != napi_ok ||
         napi_set_named_property(env, object, "stats", stats) != napi_ok) {
@@ -114,20 +126,21 @@ static uform_js_encode_call_t* uform_js_encode_open(napi_env env, napi_callback_
     if (!wrapped || !wrapped->handle) return NULL;
     *model = wrapped->handle;
     uform_js_encode_call_t* const call = (uform_js_encode_call_t*)uform_js_call_open_on(
-        env, arguments, &local->call, sizeof(*local), &parsed->executor, &parsed->completion);
+        env, arguments, &local->header, sizeof(*local), &parsed->executor, &parsed->completion);
     if (!call) return NULL;
     size_t outputs = 0;
-    if (!uform_js_tape_from_value(env, arguments[2], arguments[3], "inputs", element_type, &call->call, &call->count,
+    if (!uform_js_tape_from_value(env, arguments[2], arguments[3], "inputs", element_type, &call->header, &call->count,
                                   &parsed->tape) ||
         !uform_js_size_from_value(env, arguments[tail + 1], "outputs", &outputs) ||
         !uform_js_scalar_from_value(env, arguments[tail + 2], "outputsScalar", &parsed->outputs_scalar) ||
-        !uform_js_progress_from_value(env, arguments[tail + 3], parsed->executor, &call->call, &parsed->progress) ||
-        !uform_js_arena_from_value(env, arguments[tail], &call->call, &parsed->arena)) {
-        uform_js_call_abandon(&call->call, &local->call);
+        !uform_js_progress_from_value(env, arguments[tail + 3], parsed->executor, &call->header, &parsed->progress) ||
+        !uform_js_arena_from_value(env, arguments[tail], &call->header, &parsed->arena)) {
+        uform_js_call_abandon(&call->header, &local->header);
         return NULL;
     }
     call->outputs = (uint32_t)outputs;
-    call->call.finish = uform_js_finish_encode;
+    call->header.finish = uform_js_finish_encode;
+    call->header.release = uform_js_release_encode;
     parsed->embeddings = outputs & uform_js_outputs_embeddings_k ? &call->embeddings : NULL;
     parsed->states = outputs & uform_js_outputs_states_k ? &call->states : NULL;
     parsed->token_vectors = outputs & uform_js_outputs_token_vectors_k ? &call->token_vectors : NULL;
@@ -157,9 +170,12 @@ static napi_value uform_js_encode_files(napi_env env, napi_callback_info info, u
     uform_js_encode_call_t* const call = uform_js_encode_open(env, info, 8, arguments, &self, &local, napi_uint8_array,
                                                               4, &model, &parsed);
     if (!call) return NULL;
-    napi_value const slots[uform_js_slots_k] = {self, arguments[0], arguments[4], arguments[2], arguments[3]};
-    if (!uform_js_call_hold(env, &call->call, &local.call, slots, &deferred)) return NULL;
-    uform_outcome_t* const outcome = &call->call.outcome;
+    uform_js_input_t const inputs[] = {{arguments[2], &call->inputs.contents_data},
+                                       {arguments[3], &call->inputs.contents_offsets}};
+    if (!uform_js_call_hold(env, &call->header, &local.header, self, arguments[0], arguments[4], inputs,
+                            sizeof(inputs) / sizeof(inputs[0]), &deferred))
+        return NULL;
+    uform_outcome_t* const outcome = &call->header.outcome;
     switch (verb) {
     case uform_js_files_text_k: {
         uform_text_encode_t encode = {.model = model,
@@ -226,7 +242,7 @@ static napi_value uform_js_encode_files(napi_env env, napi_callback_info info, u
         uform_audio_encode(&encode);
     } break;
     }
-    return uform_js_call_answer(env, &call->call, &local.call, slots, deferred);
+    return uform_js_call_answer(env, &call->header, &local.header, arguments[4], deferred);
 }
 
 static napi_value uform_js_text_encode(napi_env env, napi_callback_info info) {
@@ -259,20 +275,24 @@ static napi_value uform_js_image_encode_pixels(napi_env env, napi_callback_info 
     size_t heights_count = 0, widths_count = 0;
     if (!uform_js_array_from_value(env, arguments[4], "heights", napi_uint32_array, &heights, &heights_count) ||
         !uform_js_array_from_value(env, arguments[5], "widths", napi_uint32_array, &widths, &widths_count)) {
-        uform_js_call_abandon(&call->call, &local.call);
+        uform_js_call_abandon(&call->header, &local.header);
         return NULL;
     }
     if (heights_count != call->count || widths_count != call->count) {
-        uform_js_call_abandon(&call->call, &local.call);
+        uform_js_call_abandon(&call->header, &local.header);
         uform_js_throw(env, uform_status_shape_mismatch_k, "Every image needs one height and one width");
         return NULL;
     }
-    napi_value const slots[uform_js_slots_k] = {self,         arguments[0], arguments[6], arguments[2],
-                                                arguments[3], arguments[4], arguments[5]};
-    if (!uform_js_call_hold(env, &call->call, &local.call, slots, &deferred)) return NULL;
+    uform_js_input_t const inputs[] = {{arguments[2], &call->inputs.contents_data},
+                                       {arguments[3], &call->inputs.contents_offsets},
+                                       {arguments[4], &call->inputs.heights},
+                                       {arguments[5], &call->inputs.widths}};
+    if (!uform_js_call_hold(env, &call->header, &local.header, self, arguments[0], arguments[6], inputs,
+                            sizeof(inputs) / sizeof(inputs[0]), &deferred))
+        return NULL;
     uform_image_encode_pixels_t encode = {.model = model,
                                           .executor = parsed.executor,
-                                          .outcome = &call->call.outcome,
+                                          .outcome = &call->header.outcome,
                                           .completion = parsed.completion,
                                           .count = call->count,
                                           .pixels = parsed.tape,
@@ -286,7 +306,7 @@ static napi_value uform_js_image_encode_pixels(napi_env env, napi_callback_info 
                                           .progress = parsed.progress,
                                           .stats = &call->stats.image};
     uform_image_encode_pixels(&encode);
-    return uform_js_call_answer(env, &call->call, &local.call, slots, deferred);
+    return uform_js_call_answer(env, &call->header, &local.header, arguments[6], deferred);
 }
 
 /** @c audioEncodeSamples(executor, completion, samples, offsets, sampleRate, arena, outputs,
@@ -303,14 +323,17 @@ static napi_value uform_js_audio_encode_samples(napi_env env, napi_callback_info
     bool const read = uform_js_size_from_value(env, arguments[4], "sampleRate", &sample_rate) &&
                       (sample_rate <= UINT32_MAX || uform_js_throw_field(env, "sampleRate", "must fit 32 bits"));
     if (!read) {
-        uform_js_call_abandon(&call->call, &local.call);
+        uform_js_call_abandon(&call->header, &local.header);
         return NULL;
     }
-    napi_value const slots[uform_js_slots_k] = {self, arguments[0], arguments[5], arguments[2], arguments[3]};
-    if (!uform_js_call_hold(env, &call->call, &local.call, slots, &deferred)) return NULL;
+    uform_js_input_t const inputs[] = {{arguments[2], &call->inputs.contents_data},
+                                       {arguments[3], &call->inputs.contents_offsets}};
+    if (!uform_js_call_hold(env, &call->header, &local.header, self, arguments[0], arguments[5], inputs,
+                            sizeof(inputs) / sizeof(inputs[0]), &deferred))
+        return NULL;
     uform_audio_encode_samples_t encode = {.model = model,
                                            .executor = parsed.executor,
-                                           .outcome = &call->call.outcome,
+                                           .outcome = &call->header.outcome,
                                            .completion = parsed.completion,
                                            .count = call->count,
                                            .samples = parsed.tape,
@@ -323,14 +346,19 @@ static napi_value uform_js_audio_encode_samples(napi_env env, napi_callback_info
                                            .progress = parsed.progress,
                                            .stats = &call->stats.audio};
     uform_audio_encode_samples(&encode);
-    return uform_js_call_answer(env, &call->call, &local.call, slots, deferred);
+    return uform_js_call_answer(env, &call->header, &local.header, arguments[5], deferred);
 }
 
 /** A choose call: the shared header, then the probabilities and the report it lands. */
 typedef struct uform_js_choose_call_t {
 
-    /** The outcome, the answer builder and the held values. */
-    uform_js_call_t call;
+    /** The outcome, the answer builder and the held handles. */
+    uform_js_call_t header;
+
+    /** The inputs a deferred call holds until it is final, each @c NULL when absent. */
+    struct {
+        napi_ref texts_data, texts_offsets, choices_data, choices_offsets, temperature_groups;
+    } inputs;
 
     /** One probability per choice, in the choices' order. */
     uform_tape_view_t probabilities;
@@ -345,9 +373,17 @@ typedef struct uform_js_choose_call_t {
     size_t choices;
 } uform_js_choose_call_t;
 
-static napi_value uform_js_finish_choose(napi_env env, uform_js_call_t* call, napi_value const* slots) {
+static void uform_js_release_choose(napi_env env, uform_js_call_t* call) {
+    uform_js_choose_call_t* const choose = (uform_js_choose_call_t*)call;
+    uform_js_reference_drop(env, &choose->inputs.texts_data);
+    uform_js_reference_drop(env, &choose->inputs.texts_offsets);
+    uform_js_reference_drop(env, &choose->inputs.choices_data);
+    uform_js_reference_drop(env, &choose->inputs.choices_offsets);
+    uform_js_reference_drop(env, &choose->inputs.temperature_groups);
+}
+
+static napi_value uform_js_finish_choose(napi_env env, uform_js_call_t* call, napi_value arena) {
     uform_js_choose_call_t const* const choose = (uform_js_choose_call_t const*)call;
-    napi_value const arena = slots[uform_js_slot_arena_k];
     napi_value const offsets = uform_js_offsets_view(env, arena, choose->probabilities.offsets, choose->count);
     napi_value const probabilities = offsets ? uform_js_arena_view(env, arena, napi_float32_array,
                                                                    choose->probabilities.data,
@@ -370,34 +406,40 @@ static napi_value uform_js_text_choose(napi_env env, napi_callback_info info) {
     uform_js_choose_call_t local;
     uform_text_choose_t choose = {.model = model->handle};
     uform_js_choose_call_t* const call = (uform_js_choose_call_t*)uform_js_call_open_on(
-        env, arguments, &local.call, sizeof(local), &choose.executor, &choose.completion);
+        env, arguments, &local.header, sizeof(local), &choose.executor, &choose.completion);
     if (!call) return NULL;
     size_t choices_count = 0;
     bool const parsed =
-        uform_js_tape_from_value(env, arguments[2], arguments[3], "texts", napi_uint8_array, &call->call, &call->count,
-                                 &choose.texts) &&
-        uform_js_tape_from_value(env, arguments[4], arguments[5], "choices", napi_uint8_array, &call->call,
+        uform_js_tape_from_value(env, arguments[2], arguments[3], "texts", napi_uint8_array, &call->header,
+                                 &call->count, &choose.texts) &&
+        uform_js_tape_from_value(env, arguments[4], arguments[5], "choices", napi_uint8_array, &call->header,
                                  &choices_count, &choose.choices) &&
         (choices_count == call->count ||
          uform_js_throw(env, uform_status_shape_mismatch_k, "Every text needs one run of choices")) &&
         uform_js_per_item_from_value(env, arguments[6], "temperatureGroups", call->count, &choose.temperature_groups) &&
-        uform_js_progress_from_value(env, arguments[8], choose.executor, &call->call, &choose.progress) &&
-        uform_js_arena_from_value(env, arguments[7], &call->call, &choose.arena);
+        uform_js_progress_from_value(env, arguments[8], choose.executor, &call->header, &choose.progress) &&
+        uform_js_arena_from_value(env, arguments[7], &call->header, &choose.arena);
     if (!parsed) {
-        uform_js_call_abandon(&call->call, &local.call);
+        uform_js_call_abandon(&call->header, &local.header);
         return NULL;
     }
-    napi_value const slots[uform_js_slots_k] = {self,         arguments[0], arguments[7], arguments[2],
-                                                arguments[3], arguments[4], arguments[5], arguments[6]};
-    call->call.finish = uform_js_finish_choose;
+    uform_js_input_t const inputs[] = {{arguments[2], &call->inputs.texts_data},
+                                       {arguments[3], &call->inputs.texts_offsets},
+                                       {arguments[4], &call->inputs.choices_data},
+                                       {arguments[5], &call->inputs.choices_offsets},
+                                       {arguments[6], &call->inputs.temperature_groups}};
+    call->header.finish = uform_js_finish_choose;
+    call->header.release = uform_js_release_choose;
     call->choices = choose.choices.offsets[choices_count];
     choose.count = call->count;
-    choose.outcome = &call->call.outcome;
+    choose.outcome = &call->header.outcome;
     choose.probabilities = &call->probabilities;
     choose.stats = &call->stats;
-    if (!uform_js_call_hold(env, &call->call, &local.call, slots, &deferred)) return NULL;
+    if (!uform_js_call_hold(env, &call->header, &local.header, self, arguments[0], arguments[7], inputs,
+                            sizeof(inputs) / sizeof(inputs[0]), &deferred))
+        return NULL;
     uform_text_choose(&choose);
-    return uform_js_call_answer(env, &call->call, &local.call, slots, deferred);
+    return uform_js_call_answer(env, &call->header, &local.header, arguments[7], deferred);
 }
 
 #pragma endregion Verbs

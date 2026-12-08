@@ -73,11 +73,17 @@ settings(
     # Paths no check judges: the selftest carries one violation per check by design, and the vendored
     # `c/<lib>/arrow_abi.h` and `python/dlpack.h` are Arrow's and DLPack's own text, kept verbatim.
     judging_exempt = [".githooks/selftest", ".githooks/*.star", "c/*/arrow_abi.h", "python/dlpack.h"],
-    # The shared checks this hook never ran: its own tree checks leave out the Zig formatter.
-    replaced_checks = ["zig_fmt_clean"],
+    # Shared checks this hook narrows or never runs: its own tree checks leave out the Zig formatter, and the
+    # void-cast check is re-registered below for the inputs its rule was written for.
+    replaced_checks = ["zig_fmt_clean", "void_discards"],
 )
 
 # region UForm Rules
+
+# The JavaScript and Python glue compiles as C11, where `[[maybe_unused]]` needs C23.
+check("void_discards", paths = C_SOURCES, exclude = ["javascript/*.c", "python/*.c"], view = "code", **VOID_DISCARDS)
+example(rejects = "void_discards", path = "c/probe.c", text = source_file("c/probe.c", "static void probe(int value) { (void)value; }\n"))
+example(accepts = "void_discards", path = "javascript/probe.c", text = source_file("javascript/probe.c", "static void probe(int value) { (void)value; }\n"))
 
 C_AND_CPP_SOURCES = ["*.c", "*.h", "*.hpp", "*.cpp", "*.cc", "*.cxx", "*.cu", "*.cuh", "*.hip"]
 CPP_FAMILY = ["*.hpp", "*.cpp", "*.cc", "*.cxx", "*.cu", "*.cuh", "*.hip"]

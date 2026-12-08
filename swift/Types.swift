@@ -405,8 +405,8 @@ final class Landing {
     let outcome = UnsafeMutablePointer<uform_outcome_t>.allocate(capacity: 1)
     /// The trivial values the call reads or writes through, freed with the landing.
     private var slots: [UnsafeMutableRawPointer] = []
-    /// The callback states the call reads.
-    private var anchors: [AnyObject] = []
+    /// The progress handler the call reports to, nil when it takes none.
+    private var progress: ProgressState?
 
     init(_ completion: uform_completion_t = uform_completion_blocking_k) {
         self.completion = completion
@@ -487,7 +487,7 @@ final class Landing {
     func progress(_ progress: Progress?, steps: Int) -> uform_progress_t {
         guard let progress else { return uform_progress_t(callback: nil, state: nil, steps: steps) }
         let state = ProgressState(progress)
-        anchors.append(state)
+        self.progress = state
         return uform_progress_t(
             callback: progressTrampoline,
             state: Unmanaged.passUnretained(state).toOpaque(),
@@ -644,8 +644,9 @@ public final class Executor: @unchecked Sendable {
     /// reference while the caller keeps and releases theirs. An empty list drives every listed
     /// device of a known class from the first vendor that has one. A zero `scratchLimit` lets
     /// per-device scratch grow as batches ask. A `gpuClassCeiling` dispatches every device as the
-    /// best class all of them load at or under it; nil sets no ceiling. The host decoders take
-    /// 7/8 of the cores local to `memoryDomains` and dispatch under `cpuClassCeiling` likewise.
+    /// best class all of them load at or under it; nil sets no ceiling. The host decoders, the
+    /// caller included, number `threads`, where zero takes the default near the one domain
+    /// `memoryDomains` names, and dispatch under `cpuClassCeiling` likewise.
     /// Calls `uform_executor_for_vram`.
     public static func forVram(
         devices: [Int32] = [],
@@ -653,7 +654,8 @@ public final class Executor: @unchecked Sendable {
         memoryDomains: [Int32] = [],
         cpuClassCeiling: CPUClass? = nil,
         streams: [UnsafeMutableRawPointer?]? = nil,
-        scratchLimit: Int = 0
+        scratchLimit: Int = 0,
+        threads: Int = 0
     ) throws(UFormError) -> Executor {
         // The C side reads one stream per device behind a pointer that has no count.
         if let streams, streams.count != devices.count {
@@ -670,15 +672,16 @@ public final class Executor: @unchecked Sendable {
             ram: landing.ram(memoryDomains),
             cpu_class_ceiling: cpuClassCeiling?.raw ?? uform_cpu_class_unknown_k,
             streams: streamHandles,
-            scratch_limit: scratchLimit
+            scratch_limit: scratchLimit,
+            threads: threads
         )
         uform_executor_for_vram(&arguments)
         return try landing.read { () throws(UFormError) in Executor(raw: try created(executor)) }
     }
 
-    /// Every arena made with it holds it, so ARC frees it after them and the refusal never arises.
+    /// Every arena, mesh and trainer made with it holds it, so ARC frees it after them.
     /// Calls `uform_executor_free`.
-    deinit { _ = uform_executor_free(raw) }
+    deinit { uform_executor_free(raw) }
 
     /// Waits until no call holds the executor, then applies `mood` until its next call; a
     /// failure is the executor's own, never one of a drained call. Calls `uform_executor_drain`.
@@ -753,8 +756,8 @@ public struct ArenaDescription: Hashable, Sendable {
 /// arena serves one call at a time, deferred ones included, and a call naming it while another
 /// holds it is refused with `contended`. An arena never outlives the executor that made it: it
 /// holds that executor, so ARC releases the arena first. Where `placement` refuses host access, any
-/// read of a view traps, as an out-of-bounds index does. `deinit` cannot report a refused free, so
-/// the arena must outlive every export opened on it.
+/// read of a view traps, as an out-of-bounds index does. The arena must outlive every export opened
+/// on it.
 public final class Arena {
     /// The native handle, released by `deinit`.
     let raw: uform_arena_t
@@ -782,7 +785,7 @@ public final class Arena {
     }
 
     /// Calls `uform_arena_free`.
-    deinit { _ = uform_arena_free(raw) }
+    deinit { uform_arena_free(raw) }
 }
 
 /// The arena a view reads, and which of the calls given it wrote the view.

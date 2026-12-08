@@ -81,7 +81,8 @@ export class Mesh implements Disposable {
     return this.compiled.describe();
   }
 
-  /** Leaves the mesh, which lives on while a trainer holds it. Calls `uform_mesh_free`. */
+  /** Refuses every later call on the mesh; it is released once it and every trainer made over it
+   *  are collected. A second `free` does nothing. */
   free(): void {
     this.compiled.free();
   }
@@ -390,12 +391,19 @@ export class Trainer implements Disposable {
     return new TrainerDeferredOn(this.#trainer, this.executor);
   }
 
+  /** Waits for the calls already naming the trainer, then releases its run at once, while every
+   *  later step or save refuses; a second `close` does nothing, and `free` or the collector frees
+   *  what remains. Never throws. Calls `uform_trainer_close`. */
+  close(): void {
+    this.#trainer.close();
+  }
+
   /** Frees the trainer and lets go of its mesh. Calls `uform_trainer_free`. */
   free(): void {
     this.#trainer.free();
   }
 
   [Symbol.dispose](): void {
-    this.free();
+    this.close();
   }
 }

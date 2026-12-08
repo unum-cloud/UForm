@@ -43,6 +43,7 @@ from uform.types import (
     RamOptions,
     RamOptionsArguments,
     ScalarKind,
+    Status,
     Tape,
     TapeView,
     Verb,

@@ -388,6 +388,13 @@ export class Model implements Disposable {
     return block(modelAudioEncodeSamples(this.#model, undefined, recordings, sampleRate, arena, config));
   }
 
+  /** Waits for the calls already naming the model, then releases its weights at once, while every
+   *  later verb refuses; a second `close` does nothing, and `free` or the collector frees what
+   *  remains. Never throws. Calls `uform_model_close`. */
+  close(): void {
+    this.#model.close();
+  }
+
   /** Releases the weights now, waiting for every deferred call naming the model; a second `free`
    *  does nothing. Calls `uform_model_free`. */
   free(): void {
@@ -395,7 +402,7 @@ export class Model implements Disposable {
   }
 
   [Symbol.dispose](): void {
-    this.free();
+    this.close();
   }
 
   /**

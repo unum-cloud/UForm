@@ -6,7 +6,10 @@
 
 package uform
 
-import "unsafe"
+import (
+	"runtime"
+	"unsafe"
+)
 
 /*
 // The loads report through a progress handler, so they claim only that they retain no pointer.
@@ -16,6 +19,8 @@ import "unsafe"
 #cgo noescape uform_model_load_vram_buffer
 #cgo noescape uform_model_describe
 #cgo nocallback uform_model_describe
+#cgo noescape uform_model_close
+#cgo nocallback uform_model_close
 
 #include "uform/model.h"
 */
@@ -107,9 +112,16 @@ func blocks(quantization Scalar) C.uform_scalar_t {
 // attention runs on, shared by every executor of its residency. Its embedded ModelOn runs every
 // verb on the calling goroutine.
 //
-// Mirrors uform_model_t; Close calls uform_model_free.
+// Mirrors uform_model_t; Close calls uform_model_close, and the collector's finalizer calls
+// uform_model_free.
 type Model struct {
 	ModelOn
+	held *modelHandle
+}
+
+// modelHandle holds the handle every receiver of a Model points at, apart from the Model, whose
+// receiver pointing back into it would keep a finalizer on it from ever running.
+type modelHandle struct {
 	handle C.uform_model_t
 }
 
@@ -118,9 +130,9 @@ func modelOf(handle C.uform_model_t, err error) (*Model, error) {
 	if err != nil {
 		return nil, err
 	}
-	model := &Model{handle: handle}
-	model.ModelOn = ModelOn{modelReceiver{receiver[C.uform_model_t]{handle: &model.handle}}}
-	return model, nil
+	held := &modelHandle{handle: handle}
+	runtime.SetFinalizer(held, func(held *modelHandle) { C.uform_model_free(held.handle) })
+	return &Model{ModelOn{modelReceiver{receiver[C.uform_model_t]{handle: &held.handle}}}, held}, nil
 }
 
 // ModelLoadRam copies a safetensors checkpoint file into host memory and packs it for the CPU.
@@ -226,14 +238,13 @@ func ModelLoadVramBuffer(buffer []byte, config *ModelLoadVramConfig) (*Model, er
 	return modelOf(block(&call, nil))
 }
 
-// Close frees the model, waiting for every deferred call naming it. It is idempotent, and a closed
-// model refuses every later verb with StatusUninitialized.
+// Close waits for every call already naming the model, then releases its weights at once; every
+// later verb refuses with StatusUninitialized, and the collector frees what remains. It is
+// idempotent and never fails.
 func (model *Model) Close() error {
-	if model == nil || model.handle == nil {
-		return nil
+	if model != nil {
+		C.uform_model_close(model.held.handle)
 	}
-	C.uform_model_free(model.handle)
-	model.handle = nil
 	return nil
 }
 

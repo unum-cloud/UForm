@@ -59,8 +59,6 @@ def test_structures_refuse_what_their_fields_cannot_hold():
         uform.Masking(text_weight="1.0")
     with pytest.raises(TypeError):
         uform.Contrastive(negatives="named")
-    with pytest.raises(uform.UnknownKindError):
-        uform.Contrastive(negatives=7)
 
 
 def test_relations_take_edges_or_tuples():

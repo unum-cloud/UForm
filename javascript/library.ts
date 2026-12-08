@@ -31,6 +31,7 @@ export type Offsets = BigUint64Array | Uint32Array;
 /** The threads or streams a verb runs on. */
 export interface CompiledExecutor {
   drain(mood?: string): void;
+  close(): void;
   free(): void;
 }
 
@@ -38,6 +39,7 @@ export interface CompiledExecutor {
  *  its executor computes. */
 export interface CompiledArena {
   describe(): ArenaDescription;
+  close(): void;
   free(): void;
 }
 
@@ -149,6 +151,7 @@ type Encoding = CompiledEncoded | CompiledDeferred;
 
 /** One model handle; every verb answers its result, or a `CompiledDeferred` of it when deferred. */
 export interface CompiledModel {
+  close(): void;
   free(): void;
   describe(...on: On): CompiledDescription | CompiledDeferred;
   textEncode(...arguments_: [...On, bytes: Uint8Array, offsets: Offsets, ...Landing]): Encoding;
@@ -220,6 +223,7 @@ export interface CompiledMeshConstructor {
 
 /** One trainer handle. */
 export interface CompiledTrainer {
+  close(): void;
   free(): void;
   step(
     ...arguments_: [

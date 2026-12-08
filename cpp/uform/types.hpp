@@ -530,17 +530,11 @@ class progress_t {
     uform_progress_t raw() const noexcept { return raw_; }
 };
 
-/** Frees @p executor as its owner dies, which every arena made with it refuses while it lives;
- *  declaring the executor before its arenas destroys them first. */
-inline void free_executor(uform_executor_t executor) noexcept {
-    [[maybe_unused]] uform_status_t const freed = uform_executor_free(executor);
-    assert(freed == uform_status_success_k && "Every arena made with the executor dies before it");
-}
-
 /** Owns one executor: the host threads or device streams every call runs on, apart from any model;
- *  an empty one runs every call on the caller's own thread. It outlives every arena it made. */
+ *  an empty one runs every call on the caller's own thread. It outlives every arena, mesh and
+ *  trainer it made, so declare it before them and they are destroyed first. */
 class executor_t {
-    owner<uform_executor_t, free_executor> owner_;
+    owner<uform_executor_t, uform_executor_free> owner_;
 
   public:
     uform_executor_t handle() const noexcept { return owner_.handle(); }
@@ -569,18 +563,12 @@ class executor_t {
     }
 };
 
-/** Frees @p arena as its owner dies, which an open export of its outputs refuses, leaving it to the
- *  export's holder, who closes every export before the owner dies. */
-inline void free_arena(uform_arena_t arena) noexcept {
-    [[maybe_unused]] uform_status_t const freed = uform_arena_free(arena);
-}
-
 /** Owns one arena; every call writing outputs into it rewinds it first, ending the previous
  *  call's views. It must not outlive the executor that made it, so declare that executor first;
- *  one made with no executor lives until it is destroyed. It must outlive every export opened on
- *  its outputs: a free those refuse leaves the arena allocated with no owner left to free it. */
+ *  one made with no executor lives until it is destroyed. Close every export opened on its outputs
+ *  before it is destroyed. */
 class arena_t {
-    owner<uform_arena_t, free_arena> owner_;
+    owner<uform_arena_t, uform_arena_free> owner_;
 
   public:
     /** The C handle, for @c uform_arena_export_open among others; close every export opened

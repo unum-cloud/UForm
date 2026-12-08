@@ -43,9 +43,10 @@
  *
  *  @section python_naming Naming
  *
- *  A Python object's structure takes its class name, @c Model for @c uform.Model, and its type
- *  object @c ModelType. A C helper shared through this header takes the @c uform_py_ prefix and the
- *  @c _t suffix, since C has no namespaces. A helper one file keeps to itself takes only @c _t.
+ *  A Python object's structure takes its class name, @c Model for @c uform.Model, its type
+ *  object @c ModelType, and the spec that type is made from @c ModelSpec. A C helper shared
+ *  through this header takes the @c uform_py_ prefix and the @c _t suffix, since C has no
+ *  namespaces. A helper one file keeps to itself takes only @c _t.
  */
 #ifndef UNUM_UFORM_PYTHON_LIB_H
 #define UNUM_UFORM_PYTHON_LIB_H
@@ -55,10 +56,13 @@
 #define PY_SSIZE_T_CLEAN
 #include <Python.h>
 
+#include <errno.h>     // `EIO` - the failure an Arrow stream reports
 #include <stdarg.h>    // `va_list` - the formatted raise
 #include <stdatomic.h> // `atomic_load_explicit`, `atomic_compare_exchange_strong`
 #include <stddef.h>    // `size_t`, `offsetof`
 #include <stdint.h>    // `uint32_t`, `uint64_t`, `PTRDIFF_MAX`
+#include <stdio.h>     // `snprintf` - the Arrow format strings
+#include <stdlib.h>    // `calloc`, `free` - the Arrow exports a consumer releases from any thread
 #include <string.h>    // `memcpy`, `memset`
 
 #include <dlpack.h> // the DLPack ABI, vendored beside this header byte-identical in every engine
@@ -109,31 +113,36 @@ int uform_py_arguments_parse(char const* verb, PyObject* const* args, Py_ssize_t
 
 #pragma region Shared Types
 
-extern PyTypeObject ExecutorType;
-extern PyTypeObject ArenaType;
-extern PyTypeObject ArenaBufferType;
-extern PyTypeObject RowsTapeType;
-extern PyTypeObject DeferredType;
-extern PyTypeObject OnType;
-extern PyTypeObject DeferredOnType;
+/** Every type is a heap type, as the stable ABI requires, made from its spec once by @c lib.c. */
+extern PyTypeObject* ExecutorType;
+extern PyTypeObject* ArenaType;
+extern PyTypeObject* ArenaBufferType;
+extern PyTypeObject* RowsTapeType;
+extern PyTypeObject* DeferredType;
+extern PyTypeObject* OnType;
+extern PyTypeObject* DeferredOnType;
 
-extern PyTypeObject GPUDeviceType;
+extern PyTypeObject* GPUDeviceType;
 
-extern PyTypeObject ModelType;
-extern PyTypeObject ModelDescriptionType;
+extern PyTypeObject* ModelType;
+extern PyTypeObject* ModelDescriptionType;
 
-extern PyTypeObject EncodedType;
-extern PyTypeObject TextEncodeStatsType;
-extern PyTypeObject ImageEncodeStatsType;
-extern PyTypeObject VideoEncodeStatsType;
-extern PyTypeObject AudioEncodeStatsType;
+extern PyTypeObject* EncodedType;
+extern PyTypeObject* TextEncodeStatsType;
+extern PyTypeObject* ImageEncodeStatsType;
+extern PyTypeObject* VideoEncodeStatsType;
+extern PyTypeObject* AudioEncodeStatsType;
 
-extern PyTypeObject MeshType;
-extern PyTypeObject MeshDescriptionType;
-extern PyTypeObject TrainerType;
-extern PyTypeObject TrainerStepStatsType;
+extern PyTypeObject* MeshType;
+extern PyTypeObject* MeshDescriptionType;
+extern PyTypeObject* TrainerType;
+extern PyTypeObject* TrainerStepStatsType;
 
-/** The layout of the one struct sequence, which @c lib.c readies through its own initializer. */
+extern PyType_Spec ExecutorSpec, ArenaSpec, ArenaBufferSpec, RowsTapeSpec, DeferredSpec, OnSpec, DeferredOnSpec,
+    GPUDeviceSpec, ModelSpec, ModelDescriptionSpec, TextEncodeStatsSpec, ImageEncodeStatsSpec, VideoEncodeStatsSpec,
+    AudioEncodeStatsSpec, MeshSpec, MeshDescriptionSpec, TrainerSpec, TrainerStepStatsSpec;
+
+/** The layout of the one struct sequence, which @c lib.c makes its type from. */
 extern PyStructSequence_Desc uform_py_encoded_desc;
 
 /** The base of the one exception class per failing status, subclassing @c RuntimeError. */
@@ -144,12 +153,9 @@ extern PyObject* ErrorType;
 typedef struct Executor {
     PyObject ob_base;
 
-    /** The library's executor as verbs read it, @c NULL once a @c with block closed it. */
-    _Atomic(uform_executor_t) handle;
-
-    /** The library's executor, freed as this object dies, which no verb, arena or result can race,
-     *  as each holds the object. */
-    uform_executor_t owned;
+    /** The library's executor, closed by @c close and freed as this object dies, which no verb,
+     *  arena or result can race, as each holds the object. */
+    uform_executor_t handle;
 } Executor;
 
 struct dlpack_export_t;
@@ -208,14 +214,14 @@ extern uform_py_enum_t uform_py_status, uform_py_scalar, uform_py_mood, uform_py
 int uform_py_register_enums(PyObject* module);
 
 /**
- *  @brief Reads a member of @p mirrored from an `int`, refusing a `bool`, text and values
- *      no member holds.
+ *  @brief Reads any @c int as a value of @p mirrored, refusing a @c bool and text; the library
+ *      refuses a value no member holds.
  *  @return 0 on success, -1 with an exception set otherwise.
  */
 int uform_py_enum_from_object(PyObject* object, char const* field, uform_py_enum_t const* mirrored, int* value);
 
-/** The member of @p mirrored valued @p value; returns a new reference, or @c NULL with
- *  an exception set. */
+/** The member of @p mirrored valued @p value, or a plain @c int for a value no member holds;
+ *  returns a new reference, or @c NULL with an exception set. */
 PyObject* uform_py_enum_to_object(uform_py_enum_t const* mirrored, int value);
 
 /**
@@ -265,12 +271,18 @@ typedef struct uform_py_field_t {
     char const* doc;
 } uform_py_field_t;
 
-/** The type of a keyword-built structure, leading with the type object so an instance
- *  finds its fields. */
+/** A keyword-built structure: its type's name and doc, its fields, and the type made of them. */
 typedef struct uform_py_fields_t {
-    PyTypeObject type;
+    char const* name;
+    char const* doc;
     uform_py_field_t const* fields;
     size_t count;
+
+    /** The type @c uform_py_fields_ready made, kept apart as the stable ABI embeds none. */
+    PyTypeObject* type;
+
+    /** The structure readied before this one, through which an instance's type finds its fields. */
+    struct uform_py_fields_t const* next;
 } uform_py_fields_t;
 
 /** An instance of a keyword-built structure: the value of each field, in the order its
@@ -283,8 +295,8 @@ typedef struct Fields {
 extern uform_py_fields_t ImageShapeType, VideoShapeType, AudioShapeType, BatchShapeType, MaskingType, ContrastiveType,
     LateInteractionType, ChoicesType, ScheduleType, MeshOptionsType, EdgesType, RelationsType;
 
-/** Readies @p fields, its members generated from its field table and kept as long as the process,
- *  like the module; returns 0 or -1 with an exception set. */
+/** Makes the type of @p fields, its members generated from its field table and kept as long as the
+ *  process, like the module; returns 0 or -1 with an exception set. */
 int uform_py_fields_ready(uform_py_fields_t* fields);
 
 /**
@@ -329,6 +341,10 @@ extern PyMethodDef uform_py_trainer_verbs[];
 /** The constructors and receivers a model or trainer alone offers. */
 extern PyMethodDef uform_py_model_methods[];
 extern PyMethodDef uform_py_trainer_methods[];
+
+/** The methods of the model and trainer types, which @c lib.c merges from the tables above before
+ *  it makes the types. */
+extern PyMethodDef Model_methods[], Trainer_methods[];
 
 /**
  *  @brief Reads what @p self names, a model or trainer on the calling thread, or an @c On or a

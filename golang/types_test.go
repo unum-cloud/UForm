@@ -103,15 +103,16 @@ func TestExecutorsAndArenas(t *testing.T) {
 	if _, err := uform.GPUDevices(devices); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := uform.ExecutorForVram(nil, uform.GPUClassUnknown, nil, uform.CPUClassUnknown, nil, 0); err == nil {
+	if _, err := uform.ExecutorForVram(nil, uform.GPUClassUnknown, nil, uform.CPUClassUnknown, nil, 0, 0); err == nil {
 		t.Fatal("the stub carries no GPU")
 	}
 
-	if err := executor.Close(); !errors.Is(err, uform.StatusContended) {
-		t.Fatalf("an executor under a live arena closes with %v", err)
-	}
-
+	// An executor closed before the arena it made refuses later calls, and the arena still closes.
 	closed, err := uform.ExecutorForRam(nil, uform.CPUClassUnknown, 1, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	kept, err := uform.NewArena(closed)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -123,6 +124,39 @@ func TestExecutorsAndArenas(t *testing.T) {
 	if _, err := uform.NewArena(closed); !errors.Is(err, uform.StatusUninitialized) {
 		t.Fatalf("an arena on a closed executor answers %v", err)
 	}
+	if err := kept.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// An executor dropped together with an arena and a closed model made over it frees once the
+// collector runs, each child's finalizer before its executor's, and the library serves again.
+func TestDroppedHandlesFinalizeChildrenFirst(t *testing.T) {
+	if !keeps(uform.ScalarBF16) {
+		t.Skip("needs bf16 in UFORM_ENCODER_DTYPES")
+	}
+	for range 3 {
+		executor, err := uform.ExecutorForRam(nil, uform.CPUClassUnknown, 2, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		arena, err := uform.NewArena(executor)
+		if err != nil {
+			t.Fatal(err)
+		}
+		model, err := uform.ModelLoadRamBuffer([]byte("uform"), &uform.ModelLoadRamConfig{Executor: executor})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := model.On(executor).TextEncode(uform.TapeOf([]string{"a"}), uform.EncodeOutputsEmbeddings, uform.ScalarF32, arena, nil); err != nil {
+			t.Fatal(err)
+		}
+		model.Close()
+	}
+	for range 4 {
+		runtime.GC()
+	}
+	newFixture(t)
 }
 
 func TestProgress(t *testing.T) {

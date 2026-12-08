@@ -131,10 +131,21 @@ def encoder_dtype_compiled(scalar: uform.Scalar) -> bool:
     return bool(uform.encoder_dtypes_compiled() >> scalar & 1)
 
 
-requires_cpu_only_build = pytest.mark.skipif(
-    "serial" not in uform.capabilities_compiled(), reason="needs a build without GPU backends"
+gpu_vendors_compiled = {
+    vendor
+    for name, vendor in (
+        ("cuda", uform.GPUVendor.NVIDIA),
+        ("rocm", uform.GPUVendor.AMD),
+        ("metal", uform.GPUVendor.APPLE),
+    )
+    if name in uform.capabilities_compiled().split(",")
+}
+"""The GPU vendors this build drives, as the capabilities it was compiled with name them."""
+
+requires_no_gpu_device = pytest.mark.skipif(
+    bool(uform.gpu_devices()), reason="needs no drivable GPU: a build without GPU backends or a machine without GPUs"
 )
-"""Marks a test of the refusals a build without GPUs answers in place of the device verbs."""
+"""Marks a test of the refusals the device verbs answer where no GPU is listed, whatever backends the build has."""
 
 
 def png(side: int = 8) -> bytes:

@@ -157,7 +157,7 @@ threads, err := uform.ExecutorForRam(nil, uform.CPUClassUnknown, 8, 0)          
 nearby, err := uform.ExecutorForRam([]int32{1}, uform.CPUClassUnknown, 0, 0)         // threads spawned near NUMA node 1
 serial, err := uform.ExecutorForRam(nil, uform.CPUClassSerial, 0, 0)                 // dispatches as the portable floor
 capped, err := uform.ExecutorForRam(nil, uform.CPUClassUnknown, 0, 64<<20)           // 64 MB of scratch per thread, past which calls fail
-streams, err := uform.ExecutorForVram([]int32{0, 1}, uform.GPUClassUnknown, nil, uform.CPUClassUnknown, nil, 0)
+streams, err := uform.ExecutorForVram([]int32{0, 1}, uform.GPUClassUnknown, nil, uform.CPUClassUnknown, nil, 0, 0)
 var local *uform.Executor                                                            // owns nothing, runs on the calling goroutine
 
 err = threads.Drain(uform.MoodSpinning) // waits until no call holds it, then keeps spinning
@@ -180,7 +180,7 @@ A slice or segment an accessor returned is valid only until the arena's next cal
 To keep a result past the next call, pass that call another arena; an arena serves one call at a time, so each deferred call needs its own.
 An arena from a VRAM executor holds device memory, which `Describe` reports as `ResidencyVram`; where its `HostAccess` is `HostAccessRefused` no Go code may read it, so a verb given that arena fails with `StatusDevice` before it runs, while managed memory and Apple's shared memory read like host pages.
 The Go binding has no pointer accessor or device export that could hand device outputs on unread, so CUDA and HIP device arenas are not usable from Go.
-An arena never outlives the executor that made it, so `defer executor.Close()` comes before `defer arena.Close()`, and an arena from `uform.NewArena(nil)` lives until it is closed.
+An arena holds the executor that made it, which is freed only after the arena, so they close in any order, and an arena from `uform.NewArena(nil)` lives until it is closed.
 
 ```go
 arena, err := uform.NewArena(executor)
@@ -269,7 +269,7 @@ Training is GPU-only.
 The configuration arrives as structs mirroring the C ones field by field, so a field left at zero is derived by the library:
 
 ```go
-executor, err := uform.ExecutorForVram([]int32{0, 1}, uform.GPUClassUnknown, nil, uform.CPUClassUnknown, nil, 0)
+executor, err := uform.ExecutorForVram([]int32{0, 1}, uform.GPUClassUnknown, nil, uform.CPUClassUnknown, nil, 0, 0)
 mesh, err := uform.MeshBootstrap(executor, &uform.MeshOptions{
 	HostDomainIndex: rank,
 	HostDomainCount: nodes,

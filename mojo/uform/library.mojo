@@ -186,13 +186,13 @@ struct Symbols:
     """`uform_executor_for_vram`."""
     var executor_drain: ExecutorDrain
     """`uform_executor_drain`."""
-    var executor_free: StatusRelease
+    var executor_free: Release
     """`uform_executor_free`."""
     var arena_init: ArenaInit
     """`uform_arena_init`."""
     var arena_describe: ArenaDescribe
     """`uform_arena_describe`."""
-    var arena_free: StatusRelease
+    var arena_free: Release
     """`uform_arena_free`."""
     var arena_export_open: StatusRelease
     """`uform_arena_export_open`."""
@@ -303,10 +303,10 @@ struct Symbols:
         self.executor_for_ram = _resolve[ExecutorForRam](handle, "uform_executor_for_ram")
         self.executor_for_vram = _resolve[ExecutorForVram](handle, "uform_executor_for_vram")
         self.executor_drain = _resolve[ExecutorDrain](handle, "uform_executor_drain")
-        self.executor_free = _resolve[StatusRelease](handle, "uform_executor_free")
+        self.executor_free = _resolve[Release](handle, "uform_executor_free")
         self.arena_init = _resolve[ArenaInit](handle, "uform_arena_init")
         self.arena_describe = _resolve[ArenaDescribe](handle, "uform_arena_describe")
-        self.arena_free = _resolve[StatusRelease](handle, "uform_arena_free")
+        self.arena_free = _resolve[Release](handle, "uform_arena_free")
         self.arena_export_open = _resolve[StatusRelease](handle, "uform_arena_export_open")
         self.arena_export_close = _resolve[Release](handle, "uform_arena_export_close")
         self.arena_generation = _resolve[ArenaGeneration](handle, "uform_arena_generation")

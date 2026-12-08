@@ -68,10 +68,10 @@ static uform_py_field_t const ImageShape_fields[] = {
 };
 
 uform_py_fields_t ImageShapeType = {
-    {PyVarObject_HEAD_INIT(NULL, 0).tp_name = "uform.ImageShape",
-     .tp_doc = "ImageShape(*, patch_side=0, channels=0)\n\nThe image slice of a `BatchShape`."},
-    ImageShape_fields,
-    sizeof(ImageShape_fields) / sizeof(*ImageShape_fields),
+    .name = "uform.ImageShape",
+    .doc = "ImageShape(*, patch_side=0, channels=0)\n\nThe image slice of a `BatchShape`.",
+    .fields = ImageShape_fields,
+    .count = sizeof(ImageShape_fields) / sizeof(*ImageShape_fields),
 };
 
 static uform_py_field_t const VideoShape_fields[] = {
@@ -86,11 +86,11 @@ static uform_py_field_t const VideoShape_fields[] = {
 };
 
 uform_py_fields_t VideoShapeType = {
-    {PyVarObject_HEAD_INIT(NULL, 0).tp_name = "uform.VideoShape",
-     .tp_doc = "VideoShape(*, patch_side=0, tube_frames=0, frame_stride=0, channels=0)\n\n" //
-               "The video slice of a `BatchShape`."},
-    VideoShape_fields,
-    sizeof(VideoShape_fields) / sizeof(*VideoShape_fields),
+    .name = "uform.VideoShape",
+    .doc = "VideoShape(*, patch_side=0, tube_frames=0, frame_stride=0, channels=0)\n\n" //
+           "The video slice of a `BatchShape`.",
+    .fields = VideoShape_fields,
+    .count = sizeof(VideoShape_fields) / sizeof(*VideoShape_fields),
 };
 
 static uform_py_field_t const AudioShape_fields[] = {
@@ -101,10 +101,10 @@ static uform_py_field_t const AudioShape_fields[] = {
 };
 
 uform_py_fields_t AudioShapeType = {
-    {PyVarObject_HEAD_INIT(NULL, 0).tp_name = "uform.AudioShape",
-     .tp_doc = "AudioShape(*, chunk_samples=0, sample_rate=0)\n\nThe audio slice of a `BatchShape`."},
-    AudioShape_fields,
-    sizeof(AudioShape_fields) / sizeof(*AudioShape_fields),
+    .name = "uform.AudioShape",
+    .doc = "AudioShape(*, chunk_samples=0, sample_rate=0)\n\nThe audio slice of a `BatchShape`.",
+    .fields = AudioShape_fields,
+    .count = sizeof(AudioShape_fields) / sizeof(*AudioShape_fields),
 };
 
 static uform_py_field_t const BatchShape_fields[] = {
@@ -127,13 +127,13 @@ static uform_py_field_t const BatchShape_fields[] = {
 };
 
 uform_py_fields_t BatchShapeType = {
-    {PyVarObject_HEAD_INIT(NULL, 0).tp_name = "uform.BatchShape",
-     .tp_doc = "BatchShape(*, max_rows_per_device=0, max_segments_per_device=0, max_columns_per_row=0, " //
-               "max_bags_per_device=0, max_choices_per_item=0, image=None, video=None, audio=None)\n\n"  //
-               "What one device's step holds at most, whatever the modality mix, fixed at creation.\n"   //
-               "A nested shape takes its own structure or a tuple of its fields in order."},
-    BatchShape_fields,
-    sizeof(BatchShape_fields) / sizeof(*BatchShape_fields),
+    .name = "uform.BatchShape",
+    .doc = "BatchShape(*, max_rows_per_device=0, max_segments_per_device=0, max_columns_per_row=0, " //
+           "max_bags_per_device=0, max_choices_per_item=0, image=None, video=None, audio=None)\n\n"  //
+           "What one device's step holds at most, whatever the modality mix, fixed at creation.\n"   //
+           "A nested shape takes its own structure or a tuple of its fields in order.",
+    .fields = BatchShape_fields,
+    .count = sizeof(BatchShape_fields) / sizeof(*BatchShape_fields),
 };
 
 static uform_py_field_t const Masking_fields[] = {
@@ -162,11 +162,11 @@ static uform_py_field_t const Masking_fields[] = {
 };
 
 uform_py_fields_t MaskingType = {
-    {PyVarObject_HEAD_INIT(NULL, 0).tp_name = "uform.Masking",
-     .tp_doc = "Masking(*, token_mask_probability=0.0, ..., audio_weight=0.0)\n\n" //
-               "How the masked objective corrupts a batch and weighs its heads; every zero derives."},
-    Masking_fields,
-    sizeof(Masking_fields) / sizeof(*Masking_fields),
+    .name = "uform.Masking",
+    .doc = "Masking(*, token_mask_probability=0.0, ..., audio_weight=0.0)\n\n" //
+           "How the masked objective corrupts a batch and weighs its heads; every zero derives.",
+    .fields = Masking_fields,
+    .count = sizeof(Masking_fields) / sizeof(*Masking_fields),
 };
 
 /** The index of `matryoshka_dimensions` among the fields of `Contrastive`, which the
@@ -193,13 +193,13 @@ static uform_py_field_t const Contrastive_fields[] = {
 };
 
 uform_py_fields_t ContrastiveType = {
-    {PyVarObject_HEAD_INIT(NULL, 0).tp_name = "uform.Contrastive",
-     .tp_doc = "Contrastive(*, matryoshka_dimensions=None, temperature_groups=0, inverse_temperature=0.0, "    //
-               "bias=0.0, negatives=Negatives.AMBIENT, ambient_repulsion_weight=0.0, max_edges_per_device=0, " //
-               "pair_loss=PairLossForm.DERIVED)\n\n"                                                           //
-               "How the contrastive loss scores the pooled embeddings; every zero derives."},
-    Contrastive_fields,
-    sizeof(Contrastive_fields) / sizeof(*Contrastive_fields),
+    .name = "uform.Contrastive",
+    .doc = "Contrastive(*, matryoshka_dimensions=None, temperature_groups=0, inverse_temperature=0.0, "    //
+           "bias=0.0, negatives=Negatives.AMBIENT, ambient_repulsion_weight=0.0, max_edges_per_device=0, " //
+           "pair_loss=PairLossForm.DERIVED)\n\n"                                                           //
+           "How the contrastive loss scores the pooled embeddings; every zero derives.",
+    .fields = Contrastive_fields,
+    .count = sizeof(Contrastive_fields) / sizeof(*Contrastive_fields),
 };
 
 static uform_py_field_t const LateInteraction_fields[] = {
@@ -226,14 +226,14 @@ static uform_py_field_t const LateInteraction_fields[] = {
 };
 
 uform_py_fields_t LateInteractionType = {
-    {PyVarObject_HEAD_INIT(NULL, 0).tp_name = "uform.LateInteraction",
-     .tp_doc = "LateInteraction(*, weight=0.0, width=0, inverse_temperature=0.0, bias=0.0, max_query_span=0, " //
-               "max_query_tokens_per_device=0, max_documents_per_device=0, "                                   //
-               "max_document_tokens_per_device=0, pair_loss=PairLossForm.DERIVED)\n\n"                         //
-               "How the late-interaction loss scores the token vectors of query and document items, read\n"    //
-               "when its weight is positive; every zero derives."},
-    LateInteraction_fields,
-    sizeof(LateInteraction_fields) / sizeof(*LateInteraction_fields),
+    .name = "uform.LateInteraction",
+    .doc = "LateInteraction(*, weight=0.0, width=0, inverse_temperature=0.0, bias=0.0, max_query_span=0, " //
+           "max_query_tokens_per_device=0, max_documents_per_device=0, "                                   //
+           "max_document_tokens_per_device=0, pair_loss=PairLossForm.DERIVED)\n\n"                         //
+           "How the late-interaction loss scores the token vectors of query and document items, read\n"    //
+           "when its weight is positive; every zero derives.",
+    .fields = LateInteraction_fields,
+    .count = sizeof(LateInteraction_fields) / sizeof(*LateInteraction_fields),
 };
 
 static uform_py_field_t const Choices_fields[] = {
@@ -244,12 +244,12 @@ static uform_py_field_t const Choices_fields[] = {
 };
 
 uform_py_fields_t ChoicesType = {
-    {PyVarObject_HEAD_INIT(NULL, 0).tp_name = "uform.Choices",
-     .tp_doc = "Choices(*, weight=0.0, brier_weight=0.0)\n\n"                                             //
-               "Calibrated choices over the byte decoder, its logits read at a mask byte appended to a\n" //
-               "state and restricted to the item's legal bytes; needs the batch's `max_choices_per_item`."},
-    Choices_fields,
-    sizeof(Choices_fields) / sizeof(*Choices_fields),
+    .name = "uform.Choices",
+    .doc = "Choices(*, weight=0.0, brier_weight=0.0)\n\n"                                             //
+           "Calibrated choices over the byte decoder, its logits read at a mask byte appended to a\n" //
+           "state and restricted to the item's legal bytes; needs the batch's `max_choices_per_item`.",
+    .fields = Choices_fields,
+    .count = sizeof(Choices_fields) / sizeof(*Choices_fields),
 };
 
 static uform_py_field_t const Schedule_fields[] = {
@@ -264,11 +264,11 @@ static uform_py_field_t const Schedule_fields[] = {
 };
 
 uform_py_fields_t ScheduleType = {
-    {PyVarObject_HEAD_INIT(NULL, 0).tp_name = "uform.Schedule",
-     .tp_doc = "Schedule(*, learning_rate=0.0, min_learning_rate=0.0, warmup_steps=0, steps=0)\n\n" //
-               "The learning-rate schedule: a linear warmup to the peak, then a cosine decay to the floor."},
-    Schedule_fields,
-    sizeof(Schedule_fields) / sizeof(*Schedule_fields),
+    .name = "uform.Schedule",
+    .doc = "Schedule(*, learning_rate=0.0, min_learning_rate=0.0, warmup_steps=0, steps=0)\n\n" //
+           "The learning-rate schedule: a linear warmup to the peak, then a cosine decay to the floor.",
+    .fields = Schedule_fields,
+    .count = sizeof(Schedule_fields) / sizeof(*Schedule_fields),
 };
 
 /** The indices of the two paths among the fields of `MeshOptions`, which the
@@ -291,12 +291,12 @@ static uform_py_field_t const MeshOptions_fields[] = {
 };
 
 uform_py_fields_t MeshOptionsType = {
-    {PyVarObject_HEAD_INIT(NULL, 0).tp_name = "uform.MeshOptions",
-     .tp_doc = "MeshOptions(*, host_domain_index=0, host_domain_count=0, gpus_per_multimem_domain=0, " //
-               "directory=None, job=None, timeout_seconds=0.0)\n\n"                                    //
-               "Where this process sits among the processes training one model, and how they meet."},
-    MeshOptions_fields,
-    sizeof(MeshOptions_fields) / sizeof(*MeshOptions_fields),
+    .name = "uform.MeshOptions",
+    .doc = "MeshOptions(*, host_domain_index=0, host_domain_count=0, gpus_per_multimem_domain=0, " //
+           "directory=None, job=None, timeout_seconds=0.0)\n\n"                                    //
+           "Where this process sits among the processes training one model, and how they meet.",
+    .fields = MeshOptions_fields,
+    .count = sizeof(MeshOptions_fields) / sizeof(*MeshOptions_fields),
 };
 
 /** The indices of the three buffers among the fields of `Edges`. */
@@ -311,12 +311,12 @@ static uform_py_field_t const Edges_fields[] = {
 };
 
 uform_py_fields_t EdgesType = {
-    {PyVarObject_HEAD_INIT(NULL, 0).tp_name = "uform.Edges",
-     .tp_doc = "Edges(*, offsets=None, ids=None, weights=None)\n\n"                                      //
-               "One edge set over a step's items, as compressed sparse rows of buffers that must stay\n" //
-               "alive and unchanged until the step is final."},
-    Edges_fields,
-    sizeof(Edges_fields) / sizeof(*Edges_fields),
+    .name = "uform.Edges",
+    .doc = "Edges(*, offsets=None, ids=None, weights=None)\n\n"                                      //
+           "One edge set over a step's items, as compressed sparse rows of buffers that must stay\n" //
+           "alive and unchanged until the step is final.",
+    .fields = Edges_fields,
+    .count = sizeof(Edges_fields) / sizeof(*Edges_fields),
 };
 
 /** The indices of the three edge sets among the fields of `Relations`. */
@@ -331,13 +331,13 @@ static uform_py_field_t const Relations_fields[] = {
 };
 
 uform_py_fields_t RelationsType = {
-    {PyVarObject_HEAD_INIT(NULL, 0).tp_name = "uform.Relations",
-     .tp_doc = "Relations(*, attract=None, repel=None, ignore=None)\n\n"                                      //
-               "The contrastive targets of one step: a pair `ignore` names is skipped, one `attract` names\n" //
-               "pulls together, one `repel` names pushes apart, and every other pair follows the run's\n"     //
-               "`negatives`."},
-    Relations_fields,
-    sizeof(Relations_fields) / sizeof(*Relations_fields),
+    .name = "uform.Relations",
+    .doc = "Relations(*, attract=None, repel=None, ignore=None)\n\n"                                      //
+           "The contrastive targets of one step: a pair `ignore` names is skipped, one `attract` names\n" //
+           "pulls together, one `repel` names pushes apart, and every other pair follows the run's\n"     //
+           "`negatives`.",
+    .fields = Relations_fields,
+    .count = sizeof(Relations_fields) / sizeof(*Relations_fields),
 };
 
 #pragma endregion Keyword Structures
@@ -370,7 +370,9 @@ static void Mesh_dealloc(Mesh* self) {
     uform_mesh_free(self->handle);
     Py_END_ALLOW_THREADS;
     Py_XDECREF(self->executor);
-    Py_TYPE(self)->tp_free((PyObject*)self);
+    PyTypeObject* const type = Py_TYPE((PyObject*)self);
+    ((freefunc)PyType_GetSlot(type, Py_tp_free))(self);
+    Py_DECREF(type);
 }
 
 /** Reads an optional path field into @p view, keeping its encoding in @p decoded; returns
@@ -440,7 +442,7 @@ static PyObject* Mesh_bootstrap(PyTypeObject* type, PyObject* const* args, Py_ss
         uform_mesh_free(handle);
         goto release;
     }
-    Mesh* const mesh = (Mesh*)type->tp_alloc(type, 0);
+    Mesh* const mesh = (Mesh*)((allocfunc)PyType_GetSlot(type, Py_tp_alloc))(type, 0);
     if (!mesh) {
         uform_mesh_free(handle);
         goto release;
@@ -486,14 +488,20 @@ static PyGetSetDef MeshDescription_getset[] = {
     {NULL, NULL, NULL, NULL, NULL},
 };
 
-PyTypeObject MeshDescriptionType = {
-    PyVarObject_HEAD_INIT(NULL, 0) //
-        .tp_name = "uform.MeshDescription",
-    .tp_doc = "What a mesh reports about itself, as `uform_mesh_description_t` holds it.",
-    .tp_basicsize = sizeof(MeshDescription),
-    .tp_flags = Py_TPFLAGS_DEFAULT,
-    .tp_getset = MeshDescription_getset,
+static PyType_Slot MeshDescription_slots[] = {
+    {Py_tp_doc, "What a mesh reports about itself, as `uform_mesh_description_t` holds it."},
+    {Py_tp_getset, MeshDescription_getset},
+    {0, NULL},
 };
+
+PyType_Spec MeshDescriptionSpec = {
+    .name = "uform.MeshDescription",
+    .basicsize = sizeof(MeshDescription),
+    .flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_IMMUTABLETYPE | Py_TPFLAGS_DISALLOW_INSTANTIATION,
+    .slots = MeshDescription_slots,
+};
+
+PyTypeObject* MeshDescriptionType;
 
 static char const doc_Mesh_describe[] =                          //
     "describe() -> MeshDescription\n"                            //
@@ -502,7 +510,8 @@ static char const doc_Mesh_describe[] =                          //
     "Calls `uform_mesh_describe`.";
 
 static PyObject* Mesh_describe(Mesh* self, PyObject* unused) {
-    MeshDescription* const report = (MeshDescription*)MeshDescriptionType.tp_alloc(&MeshDescriptionType, 0);
+    MeshDescription* const report = (MeshDescription*)((allocfunc)PyType_GetSlot(MeshDescriptionType, Py_tp_alloc))(
+        MeshDescriptionType, 0);
     if (!report) return NULL;
     uform_outcome_t outcome = {0};
     uform_mesh_describe_t arguments = {.mesh = self->handle, .outcome = &outcome, .description = &report->description};
@@ -520,16 +529,22 @@ static PyMethodDef Mesh_methods[] = {
     {NULL, NULL, 0, NULL},
 };
 
-PyTypeObject MeshType = {
-    PyVarObject_HEAD_INIT(NULL, 0) //
-        .tp_name = "uform.Mesh",
-    .tp_doc = doc_Mesh,
-    .tp_basicsize = sizeof(Mesh),
-    .tp_flags = Py_TPFLAGS_DEFAULT,
-    .tp_new = Mesh_tp_new,
-    .tp_dealloc = (destructor)Mesh_dealloc,
-    .tp_methods = Mesh_methods,
+static PyType_Slot Mesh_slots[] = {
+    {Py_tp_doc, (void*)doc_Mesh},
+    {Py_tp_new, (void*)Mesh_tp_new},
+    {Py_tp_dealloc, (void*)Mesh_dealloc},
+    {Py_tp_methods, Mesh_methods},
+    {0, NULL},
 };
+
+PyType_Spec MeshSpec = {
+    .name = "uform.Mesh",
+    .basicsize = sizeof(Mesh),
+    .flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_IMMUTABLETYPE,
+    .slots = Mesh_slots,
+};
+
+PyTypeObject* MeshType;
 
 #pragma endregion Mesh
 
@@ -538,6 +553,7 @@ PyTypeObject MeshType = {
 /** A training run on the devices of the executor it was created on. */
 typedef struct Trainer {
     PyObject ob_base;
+
     uform_trainer_t handle;
 
     /** The @c Executor the trainer was created on, held, which its own verbs block on. */
@@ -563,13 +579,37 @@ static PyObject* Trainer_tp_new(PyTypeObject* type, PyObject* args, PyObject* ke
     return NULL;
 }
 
+static char const doc_Trainer_close[] =                                                             //
+    "close() -> None\n"                                                                             //
+    "\n"                                                                                            //
+    "Waits out the calls in flight, then releases the trainer's state at once, leaving its mesh.\n" //
+    "Its later verbs, and those of the `on` and `deferred` receivers made from it, raise\n"         //
+    "`UninitializedError`; a second call does nothing, it never raises, and leaving a `with`\n"     //
+    "block closes it.";
+
+static PyObject* Trainer_close(Trainer* self, PyObject* unused) {
+    // Closing waits for the calls naming the trainer, whose progress handlers take the GIL.
+    Py_BEGIN_ALLOW_THREADS;
+    uform_trainer_close(self->handle);
+    Py_END_ALLOW_THREADS;
+    Py_RETURN_NONE;
+}
+
+static PyObject* Trainer_enter(PyObject* self, PyObject* unused) { return Py_NewRef(self); }
+
+static PyObject* Trainer_exit(Trainer* self, PyObject* const* args, Py_ssize_t count) {
+    return Trainer_close(self, NULL);
+}
+
 static void Trainer_dealloc(Trainer* self) {
     Py_BEGIN_ALLOW_THREADS;
     uform_trainer_free(self->handle);
     Py_END_ALLOW_THREADS;
     Py_XDECREF(self->mesh);
     Py_XDECREF(self->executor);
-    Py_TYPE(self)->tp_free((PyObject*)self);
+    PyTypeObject* const type = Py_TYPE((PyObject*)self);
+    ((freefunc)PyType_GetSlot(type, Py_tp_free))(self);
+    Py_DECREF(type);
 }
 
 /** Reads a sequence of positive widths into a @c PyMem array; NULL and zero for None. Returns
@@ -580,12 +620,15 @@ static int widths_from_object(PyObject* object, char const* field, size_t** widt
     if (!object || object == Py_None) return 0;
     PyObject* const sequence = PySequence_Fast(object, "expected a sequence of widths");
     if (!sequence) return -1;
-    Py_ssize_t const length = PySequence_Fast_GET_SIZE(sequence);
+    Py_ssize_t const length = PySequence_Size(sequence);
     *widths = (size_t*)PyMem_Malloc((length ? (size_t)length : 1) * sizeof(size_t));
     int failed = !*widths;
     if (failed) PyErr_NoMemory();
-    for (Py_ssize_t position = 0; !failed && position != length; ++position)
-        failed = uform_py_size_from_object(PySequence_Fast_GET_ITEM(sequence, position), field, &(*widths)[position]);
+    for (Py_ssize_t position = 0; !failed && position != length; ++position) {
+        PyObject* const width = PySequence_GetItem(sequence, position);
+        failed = !width || uform_py_size_from_object(width, field, &(*widths)[position]) != 0;
+        Py_XDECREF(width);
+    }
     Py_DECREF(sequence);
     if (failed) {
         PyMem_Free(*widths);
@@ -669,7 +712,7 @@ static PyObject* Trainer_init_vram(PyTypeObject* type, PyObject* const* args, Py
         optional_path(resume_object, "resume", &init.resume, &resume_decoded) != 0 ||
         uform_py_callable_from_object(progress_object, "progress", &progress) != 0)
         goto release;
-    if (mesh_object && mesh_object != Py_None && !Py_IS_TYPE(mesh_object, &MeshType)) {
+    if (mesh_object && mesh_object != Py_None && !Py_IS_TYPE(mesh_object, MeshType)) {
         PyErr_Format(PyExc_TypeError, "the 'mesh' option must be a Mesh or None, got %S", Py_TYPE(mesh_object));
         goto release;
     }
@@ -696,7 +739,7 @@ static PyObject* Trainer_init_vram(PyTypeObject* type, PyObject* const* args, Py
         uform_trainer_free(handle);
         goto release;
     }
-    Trainer* const trainer = (Trainer*)type->tp_alloc(type, 0);
+    Trainer* const trainer = (Trainer*)((allocfunc)PyType_GetSlot(type, Py_tp_alloc))(type, 0);
     if (!trainer) {
         uform_trainer_free(handle);
         goto release;
@@ -716,15 +759,15 @@ release:
 /** Reads the receiver of a trainer verb: the trainer itself blocks on the executor it
  *  was created on. */
 static int trainer_receiver(PyObject* self, uform_py_receiver_t* receiver) {
-    if (uform_py_receiver_from_object(self, &TrainerType, receiver) != 0) return -1;
+    if (uform_py_receiver_from_object(self, TrainerType, receiver) != 0) return -1;
     if (receiver->target != self) return 0;
     return uform_py_executor_from_object(((Trainer*)self)->executor, &receiver->executor);
 }
 
-static PyObject* Trainer_on(PyObject* self, PyObject* executor) { return uform_py_on_new(&OnType, self, executor); }
+static PyObject* Trainer_on(PyObject* self, PyObject* executor) { return uform_py_on_new(OnType, self, executor); }
 
 static PyObject* Trainer_deferred(PyObject* self, PyObject* executor) {
-    return uform_py_on_new(&DeferredOnType, self, executor);
+    return uform_py_on_new(DeferredOnType, self, executor);
 }
 
 #pragma endregion Trainer
@@ -738,14 +781,18 @@ typedef struct TrainerStepStats {
 } TrainerStepStats;
 
 static PyObject* TrainerStepStats_tp_new(PyTypeObject* type, PyObject* args, PyObject* keywords) {
-    if (PyTuple_GET_SIZE(args) != 0 || (keywords && PyDict_Size(keywords) != 0)) {
+    if (PyTuple_Size(args) != 0 || (keywords && PyDict_Size(keywords) != 0)) {
         PyErr_SetString(PyExc_TypeError, "TrainerStepStats() takes no arguments");
         return NULL;
     }
-    return type->tp_alloc(type, 0);
+    return ((allocfunc)PyType_GetSlot(type, Py_tp_alloc))(type, 0);
 }
 
-static void TrainerStepStats_dealloc(TrainerStepStats* self) { Py_TYPE(self)->tp_free((PyObject*)self); }
+static void TrainerStepStats_dealloc(TrainerStepStats* self) {
+    PyTypeObject* const type = Py_TYPE((PyObject*)self);
+    ((freefunc)PyType_GetSlot(type, Py_tp_free))(self);
+    Py_DECREF(type);
+}
 
 /** Reads the @c float at the byte offset @p closure names inside the report. */
 static PyObject* TrainerStepStats_get_float(PyObject* self, void* closure) {
@@ -788,16 +835,22 @@ static char const doc_TrainerStepStats[] =                                      
     "What `step` reports, overwritten by every call it is passed to, every loss its world\n" //
     "mean. Passing none skips the readback of the losses.";
 
-PyTypeObject TrainerStepStatsType = {
-    PyVarObject_HEAD_INIT(NULL, 0) //
-        .tp_name = "uform.TrainerStepStats",
-    .tp_doc = doc_TrainerStepStats,
-    .tp_basicsize = sizeof(TrainerStepStats),
-    .tp_flags = Py_TPFLAGS_DEFAULT,
-    .tp_new = TrainerStepStats_tp_new,
-    .tp_dealloc = (destructor)TrainerStepStats_dealloc,
-    .tp_getset = TrainerStepStats_getset,
+static PyType_Slot TrainerStepStats_slots[] = {
+    {Py_tp_doc, (void*)doc_TrainerStepStats},
+    {Py_tp_new, (void*)TrainerStepStats_tp_new},
+    {Py_tp_dealloc, (void*)TrainerStepStats_dealloc},
+    {Py_tp_getset, TrainerStepStats_getset},
+    {0, NULL},
 };
+
+PyType_Spec TrainerStepStatsSpec = {
+    .name = "uform.TrainerStepStats",
+    .basicsize = sizeof(TrainerStepStats),
+    .flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_IMMUTABLETYPE,
+    .slots = TrainerStepStats_slots,
+};
+
+PyTypeObject* TrainerStepStatsType;
 
 /** One edge set's buffers, held and read in place until the step is final. */
 typedef struct edges_t {
@@ -890,7 +943,7 @@ static void step_submit(void* call) { uform_trainer_step(&((step_call_t*)call)->
 static PyObject* step_answer(void* erased) {
     step_call_t* const call = (step_call_t*)erased;
     if (!call->call.arena) Py_RETURN_NONE;
-    return uform_py_rows_answer(&ArenaBufferType, erased, &call->embeddings, call->contents.count);
+    return uform_py_rows_answer(ArenaBufferType, erased, &call->embeddings, call->contents.count);
 }
 
 static void step_release(void* erased) {
@@ -923,7 +976,7 @@ static uform_py_verb_t const step_verb = {sizeof(step_call_t), step_submit, step
 static int modalities_from_object(PyObject* object, size_t count, uform_modality_t** modalities) {
     PyObject* const sequence = PySequence_Fast(object, "expected a sequence of uform.Modality");
     if (!sequence) return -1;
-    if ((size_t)PySequence_Fast_GET_SIZE(sequence) != count) {
+    if ((size_t)PySequence_Size(sequence) != count) {
         Py_DECREF(sequence);
         return uform_py_raise(uform_status_shape_mismatch_k, "the 'modalities' need one entry per item, %zu", count);
     }
@@ -932,8 +985,9 @@ static int modalities_from_object(PyObject* object, size_t count, uform_modality
     if (failed) PyErr_NoMemory();
     for (size_t position = 0; !failed && position != count; ++position) {
         int modality = 0;
-        failed = uform_py_enum_from_object(PySequence_Fast_GET_ITEM(sequence, position), "modalities",
-                                           &uform_py_modality, &modality) != 0;
+        PyObject* const item = PySequence_GetItem(sequence, (Py_ssize_t)position);
+        failed = !item || uform_py_enum_from_object(item, "modalities", &uform_py_modality, &modality) != 0;
+        Py_XDECREF(item);
         if (!failed) (*modalities)[position] = (uform_modality_t)modality;
     }
     Py_DECREF(sequence);
@@ -946,7 +1000,7 @@ static int sides_from_object(PyObject* object, size_t count, uform_late_interact
     if (!object || object == Py_None) return 0;
     PyObject* const sequence = PySequence_Fast(object, "expected a sequence of uform.LateInteractionSide");
     if (!sequence) return -1;
-    if ((size_t)PySequence_Fast_GET_SIZE(sequence) != count) {
+    if ((size_t)PySequence_Size(sequence) != count) {
         Py_DECREF(sequence);
         return uform_py_raise(uform_status_shape_mismatch_k, "the 'sides' need one entry per item, %zu", count);
     }
@@ -955,8 +1009,9 @@ static int sides_from_object(PyObject* object, size_t count, uform_late_interact
     if (failed) PyErr_NoMemory();
     for (size_t position = 0; !failed && position != count; ++position) {
         int side = 0;
-        failed = uform_py_enum_from_object(PySequence_Fast_GET_ITEM(sequence, position), "sides",
-                                           &uform_py_late_interaction_side, &side) != 0;
+        PyObject* const item = PySequence_GetItem(sequence, (Py_ssize_t)position);
+        failed = !item || uform_py_enum_from_object(item, "sides", &uform_py_late_interaction_side, &side) != 0;
+        Py_XDECREF(item);
         if (!failed) (*sides)[position] = (uform_late_interaction_side_t)side;
     }
     Py_DECREF(sequence);
@@ -1025,12 +1080,12 @@ static PyObject* Trainer_step(PyObject* self, PyObject* const* args, Py_ssize_t 
         trainer_receiver(self, &receiver) != 0 ||
         uform_py_scalar_from_object(outputs_scalar_object, "outputs_scalar", &outputs_scalar) != 0)
         return NULL;
-    if (stats_object && stats_object != Py_None && !Py_IS_TYPE(stats_object, &TrainerStepStatsType)) {
+    if (stats_object && stats_object != Py_None && !Py_IS_TYPE(stats_object, TrainerStepStatsType)) {
         PyErr_Format(PyExc_TypeError, "the 'stats' option must be a TrainerStepStats or None, got %S",
                      Py_TYPE(stats_object));
         return NULL;
     }
-    if (relations_object && relations_object != Py_None && !Py_IS_TYPE(relations_object, &RelationsType.type)) {
+    if (relations_object && relations_object != Py_None && !Py_IS_TYPE(relations_object, RelationsType.type)) {
         PyErr_Format(PyExc_TypeError, "the 'relations' option must be a Relations or None, got %S",
                      Py_TYPE(relations_object));
         return NULL;
@@ -1168,15 +1223,25 @@ PyMethodDef uform_py_trainer_methods[] = {
      "on(executor) -> On[Trainer]\n\nA receiver whose verbs block on `executor`. Python-only."},
     {"deferred", (PyCFunction)Trainer_deferred, METH_O,
      "deferred(executor) -> DeferredOn[Trainer]\n\nA receiver whose verbs answer a `Deferred`. Python-only."},
+    {"close", (PyCFunction)Trainer_close, METH_NOARGS, doc_Trainer_close},
+    {"__enter__", (PyCFunction)Trainer_enter, METH_NOARGS, NULL},
+    {"__exit__", (PyCFunction)Trainer_exit, METH_FASTCALL, NULL},
     {NULL, NULL, 0, NULL},
 };
 
-PyTypeObject TrainerType = {
-    PyVarObject_HEAD_INIT(NULL, 0) //
-        .tp_name = "uform.Trainer",
-    .tp_doc = doc_Trainer,
-    .tp_basicsize = sizeof(Trainer),
-    .tp_flags = Py_TPFLAGS_DEFAULT,
-    .tp_new = Trainer_tp_new,
-    .tp_dealloc = (destructor)Trainer_dealloc,
+static PyType_Slot Trainer_slots[] = {
+    {Py_tp_doc, (void*)doc_Trainer},
+    {Py_tp_new, (void*)Trainer_tp_new},
+    {Py_tp_dealloc, (void*)Trainer_dealloc},
+    {Py_tp_methods, Trainer_methods},
+    {0, NULL},
 };
+
+PyType_Spec TrainerSpec = {
+    .name = "uform.Trainer",
+    .basicsize = sizeof(Trainer),
+    .flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_IMMUTABLETYPE,
+    .slots = Trainer_slots,
+};
+
+PyTypeObject* TrainerType;

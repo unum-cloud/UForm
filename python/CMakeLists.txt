@@ -1,18 +1,23 @@
 # The CPython boundary lives in `python/*.c` and links the C interface as an archive, so the wheel carries one shared
 # object. `scikit-build-core` drives this from `pyproject.toml`.
 
-set(uform_python_library_ uform_static)
+set(uform_python_library_ uform::static)
 if (UFORM_BUILD_STUB)
-    set(uform_python_library_ uform_static_stub)
+    set(uform_python_library_ uform::static_stub)
 endif ()
 
-find_package(Python 3.12 REQUIRED COMPONENTS Interpreter Development.Module)
+# scikit-build-core names the stable-ABI component for GIL interpreters and leaves it empty for free-threaded ones.
+find_package(Python 3.12 REQUIRED COMPONENTS Interpreter Development.Module ${SKBUILD_SABI_COMPONENT})
+if (SKBUILD_SABI_VERSION)
+    set(uform_python_sabi_ USE_SABI ${SKBUILD_SABI_VERSION})
+endif ()
 
 # Module glue first, then the shared vocabulary, then one file per header of the C interface.
 python_add_library(
     uform_python
     MODULE
     WITH_SOABI
+    ${uform_python_sabi_}
     lib.c
     types.c
     model.c

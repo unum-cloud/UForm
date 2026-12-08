@@ -49,6 +49,7 @@ export interface WasmModule {
   _malloc(bytes: number): number;
   _free(pointer: number): void;
   _uform_arena_init(arguments_: number): void;
+  _uform_arena_close(arena: number): void;
   _uform_arena_free(arena: number): void;
   _uform_status_name(status: number): number;
   _uform_scalar_name(scalar: number): number;
@@ -64,6 +65,7 @@ export interface WasmModule {
   _uform_capabilities_available(): number;
   _uform_model_load_ram_buffer(arguments_: number): void;
   _uform_model_describe(arguments_: number): void;
+  _uform_model_close(model: number): void;
   _uform_model_free(model: number): void;
   _uform_text_encode(arguments_: number): void;
   _uform_image_encode_pixels(arguments_: number): void;
@@ -296,12 +298,13 @@ function wasmBackend(module: WasmModule): Compiled {
       throw fail(Status.Unsupported, "The WebAssembly build has no VRAM residency.");
     }
     drain(): void {}
+    close(): void {}
     free(): void {}
   }
 
   class WasmArena implements CompiledArena {
     handle = 0;
-    readonly #views: ArrayBuffer[] = [];
+    readonly #views: WeakRef<ArrayBuffer>[] = [];
 
     constructor(executor?: CompiledExecutor) {
       if (executor !== undefined && !(executor instanceof WasmExecutor))
@@ -329,13 +332,13 @@ function wasmBackend(module: WasmModule): Compiled {
     /** Detaches every copy handed out since the last rewind, as a call rewinding the
      *  arena invalidates them. */
     rewind(): void {
-      for (const buffer of this.#views) buffer.transfer();
+      for (const view of this.#views) view.deref()?.transfer();
       this.#views.length = 0;
     }
 
     /** Remembers `buffer`, so the next rewind or free detaches it. */
     adopt(buffer: ArrayBuffer): ArrayBuffer {
-      this.#views.push(buffer);
+      this.#views.push(new WeakRef(buffer));
       return buffer;
     }
 
@@ -343,6 +346,12 @@ function wasmBackend(module: WasmModule): Compiled {
      *  its next rewind. */
     copy(address: number, bytes: number): ArrayBuffer {
       return this.adopt(module.HEAPU8.slice(address, address + bytes).buffer);
+    }
+
+    close(): void {
+      if (!this.handle) return;
+      this.rewind();
+      module._uform_arena_close(this.handle);
     }
 
     free(): void {
@@ -543,6 +552,10 @@ function wasmBackend(module: WasmModule): Compiled {
     #live(): number {
       if (!this.handle) throw fail(Status.Uninitialized, "The model was freed");
       return this.handle;
+    }
+
+    close(): void {
+      module._uform_model_close(this.handle);
     }
 
     free(): void {

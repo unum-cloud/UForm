@@ -35,8 +35,8 @@ namespace unum::uform {
 /** Whether the linked library was built with training. */
 inline bool training_compiled() noexcept { return uform_training_compiled() != 0; }
 
-/** Owns one process's place among the processes of a run; each trainer made over it holds it, so
- *  either may be freed first. */
+/** Owns one process's place among the processes of a run, which outlives every trainer made over
+ *  it. */
 class mesh_t {
     owner<uform_mesh_t, uform_mesh_free> owner_;
 

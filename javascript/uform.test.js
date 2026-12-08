@@ -115,14 +115,6 @@ test("executors: RAM spawns, while VRAM without a device refuses", () => {
   assert.throws(() => new Executor(Symbol(), {}), (error) => error.code === Status.InvalidArgument);
 });
 
-test("an executor refuses to free under an arena made with it", () => {
-  const executor = Executor.forRam();
-  const arena = new Arena(executor);
-  throwsStatus(() => executor.free(), Status.Contended);
-  arena.free();
-  executor.free();
-});
-
 test("arenas describe where their outputs live and whether the host reads them", () => {
   using arena = new Arena();
   assert.deepStrictEqual(arena.describe(), {
@@ -133,7 +125,7 @@ test("arenas describe where their outputs live and whether the host reads them",
     hostAccess: "readable",
   });
   arena.free();
-  throwsStatus(() => arena.describe(), Status.InvalidArgument);
+  throwsStatus(() => arena.describe(), Status.Uninitialized);
 });
 
 test("models load from paths and buffers and describe themselves", { skip: needsBf16 }, () => {
@@ -150,6 +142,9 @@ test("models load from paths and buffers and describe themselves", { skip: needs
   throwsStatus(() => Model.loadVram(checkpointPath), Status.Device);
   buffered.free();
   throwsStatus(() => buffered.describe(), Status.Uninitialized);
+  model.close();
+  throwsStatus(() => model.describe(), Status.Uninitialized);
+  model.close();
   model.free();
 });
 

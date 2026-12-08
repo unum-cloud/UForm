@@ -100,8 +100,12 @@ struct uform_js_call_t;
  *  executor serves many. */
 typedef struct uform_js_executor_t {
 
-    /** The library handle, freed by @c free or when the JavaScript wrapper is collected. */
+    /** The library handle every verb is handed, cleared by @c free so later verbs refuse. */
     uform_executor_t handle;
+
+    /** The same handle, freed once the wrapper is collected, after every arena, mesh and trainer
+     *  holding the wrapper was. */
+    uform_executor_t owned;
 
 } uform_js_executor_t;
 
@@ -139,8 +143,15 @@ typedef struct uform_js_model_t {
 /** An owned mesh handle, one per @c CompiledMesh instance. */
 typedef struct uform_js_mesh_t {
 
-    /** The library handle, freed by @c free or the collector. */
+    /** The library handle every verb is handed, cleared by @c free so later verbs refuse. */
     uform_mesh_t handle;
+
+    /** The same handle, freed once the wrapper is collected, after every trainer holding it was. */
+    uform_mesh_t owned;
+
+    /** The strong reference keeping its executor's wrapper alive until the mesh is collected, as
+     *  the executor must outlive it. */
+    napi_ref executor_reference;
 } uform_js_mesh_t;
 
 /** An owned trainer handle, one per @c CompiledTrainer instance. */
@@ -152,38 +163,37 @@ typedef struct uform_js_trainer_t {
     /** The strong reference keeping the mesh's wrapper alive until the trainer is freed;
      *  @c NULL for a run without peers. */
     napi_ref mesh_reference;
+
+    /** The strong reference keeping its executor's wrapper alive until the trainer is freed, as
+     *  the executor must outlive it. */
+    napi_ref executor_reference;
 } uform_js_trainer_t;
 
-/** The JavaScript values a call reads or writes; a deferred call holds every one until
- *  it is final. */
-typedef enum uform_js_slot_t {
+/** Builds a verb's answer from a successful call's outputs, viewing them inside @p arena;
+ *  @c NULL with an exception pending. */
+typedef napi_value (*uform_js_finish_t)(napi_env env, struct uform_js_call_t* call, napi_value arena);
 
-    /** The handle the verb runs on. */
-    uform_js_slot_receiver_k = 0,
+/** Lets go of the inputs a deferred verb holds in its named fields; safe to repeat. */
+typedef void (*uform_js_release_t)(napi_env env, struct uform_js_call_t* call);
 
-    /** The @c Executor it runs on, absent for the calling thread. */
-    uform_js_slot_executor_k,
+/** An input a deferred call holds until it is final, and the named field holding it. */
+typedef struct uform_js_input_t {
 
-    /** The @c Arena its outputs land in. */
-    uform_js_slot_arena_k,
+    /** The caller's value, skipped when absent. */
+    napi_value value;
 
-    /** The first input, every later slot holding one more. */
-    uform_js_slot_inputs_k,
-
-    /** Slots in every call: the three above and up to eighteen inputs. */
-    uform_js_slots_k = 21,
-} uform_js_slot_t;
-
-/** Builds a verb's answer from a successful call's outputs; @c NULL with an exception pending. */
-typedef napi_value (*uform_js_finish_t)(napi_env env, struct uform_js_call_t* call, napi_value const* slots);
+    /** The field of the verb's call the strong reference lands in. */
+    napi_ref* reference;
+} uform_js_input_t;
 
 /**
  *  @brief One call submitted to the library: its outcome, how its answer is built, what it holds.
  *
- *  Every verb family extends it with the outputs its verbs land, keeping this header first, so one
- *  @c CompiledDeferred serves them all. A blocking call lives on the stack of its verb and holds
- *  nothing, since its arguments are reachable for as long as it runs; a deferred one lives on the
- *  heap and holds strong references to every slot until it is final and settled.
+ *  Every verb family extends it with the outputs its verbs land and the inputs they read, keeping
+ *  this header first, so one @c CompiledDeferred serves them all. A blocking call lives on the
+ *  stack of its verb and holds nothing, since its arguments are reachable for as long as it runs;
+ *  a deferred one lives on the heap and holds strong references to its receiver, executor, arena
+ *  and inputs until it is final and settled.
  */
 typedef struct uform_js_call_t {
 
@@ -193,9 +203,17 @@ typedef struct uform_js_call_t {
     /** Builds the answer of a call that succeeded; @c NULL once the answer was built. */
     uform_js_finish_t finish;
 
-    /** Strong references to the slots a deferred call reads or writes; @c NULL for an empty
-     *  slot. */
-    napi_ref held[uform_js_slots_k];
+    /** Lets go of the verb's own inputs; @c NULL for a verb holding none. */
+    uform_js_release_t release;
+
+    /** The handle the verb runs on, held by a deferred call. */
+    napi_ref receiver_reference;
+
+    /** The @c Executor it runs on, held by a deferred call; @c NULL for the calling thread. */
+    napi_ref executor_reference;
+
+    /** The @c Arena its outputs land in, held by a deferred call; @c NULL for none. */
+    napi_ref arena_reference;
 
     /** Heap blocks the call reads, freed once it is final. */
     void* owned[uform_js_owned_k];
@@ -430,14 +448,19 @@ napi_value uform_js_class_define(napi_env env, char const* name, size_t count,
 uform_js_call_t* uform_js_call_open(napi_env env, uform_completion_t completion, uform_js_call_t* local, size_t bytes);
 
 /**
- *  @brief Readies a deferred call: holds @p slots and wraps the call in a @c CompiledDeferred.
+ *  @brief Readies a deferred call: holds its receiver, executor, arena and @p inputs, and wraps the
+ *      call in a @c CompiledDeferred.
  *  @param[out] deferred The wrapper the verb answers once submitted; untouched for a blocking call.
  *  @return @c true on success, @c false with an exception pending and the call released otherwise.
  *
  *  Runs before the submission, so a failure here leaves nothing in flight.
  */
-bool uform_js_call_hold(napi_env env, uform_js_call_t* call, uform_js_call_t const* local, napi_value const* slots,
+bool uform_js_call_hold(napi_env env, uform_js_call_t* call, uform_js_call_t const* local, napi_value receiver,
+                        napi_value executor, napi_value arena, uform_js_input_t const* inputs, size_t inputs_count,
                         napi_value* deferred);
+
+/** Deletes the strong reference in @p reference, if any, and clears it. */
+void uform_js_reference_drop(napi_env env, napi_ref* reference);
 
 /**
  *  @brief Answers a submitted call: a blocking one's finished result, a deferred one's wrapper.
@@ -445,8 +468,8 @@ bool uform_js_call_hold(napi_env env, uform_js_call_t* call, uform_js_call_t con
  *  Unless the library refused it as contended, the call rewound its arena, so the views of the call
  *  before it are detached here and the arena remembers this one as its holder.
  */
-napi_value uform_js_call_answer(napi_env env, uform_js_call_t* call, uform_js_call_t const* local,
-                                napi_value const* slots, napi_value deferred);
+napi_value uform_js_call_answer(napi_env env, uform_js_call_t* call, uform_js_call_t const* local, napi_value arena,
+                                napi_value deferred);
 
 /** Releases a call that never reached the library, after its arguments failed to parse. */
 void uform_js_call_abandon(uform_js_call_t* call, uform_js_call_t const* local);

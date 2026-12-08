@@ -95,12 +95,12 @@ One executor serves any number of models of its residency, so several models sha
 ```swift
 let hostThreads = try Executor.forRam(memoryDomains: [0, 1], threads: 0)
 let cappedThreads = try Executor.forRam(scratchLimit: 64 << 20)  // 64 MB of scratch per thread, past which calls fail
-let deviceStreams = try Executor.forVram(devices: [0, 1], streams: nil, scratchLimit: 1 << 30)
+let deviceStreams = try Executor.forVram(devices: [0, 1], streams: nil, scratchLimit: 1 << 30, threads: 0)
 try hostThreads.drain(mood: .parked)
 ```
 
 Each factory takes every argument its C constructor has, and only those.
-A thread count of zero takes 7/8 of the cores the memory domains span, and `forVram` takes no thread count at all, since the submitting thread drives one stream per device.
+A thread count of zero takes the default for the cores near the one memory domain named, or the whole machine, and the submitting thread drives `forVram`'s streams beside its decoder threads, counting itself among them.
 `drain(mood:)` waits until no call holds the executor and its devices are idle, then picks whether its threads park or spin.
 
 ## Arenas

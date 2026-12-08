@@ -16,10 +16,10 @@
 
 static void uform_js_mesh_finalize(napi_env env, void* data, void* hint) {
     uform_js_mesh_t* const mesh = (uform_js_mesh_t*)data;
-    (void)env;
     (void)hint;
     if (!mesh) return;
-    uform_mesh_free(mesh->handle);
+    uform_mesh_free(mesh->owned); // every trainer holds its mesh, so all of them were freed first
+    if (mesh->executor_reference) napi_delete_reference(env, mesh->executor_reference);
     free(mesh);
 }
 
@@ -60,13 +60,15 @@ static napi_value uform_js_mesh_bootstrap(napi_env env, napi_callback_info info)
     uform_js_addon_t* const addon = uform_js_addon(env);
     napi_value const instance = addon ? uform_js_instantiate(env, addon->mesh_class) : NULL;
     uform_js_mesh_t* const mesh = (uform_js_mesh_t*)calloc(1, sizeof(uform_js_mesh_t));
-    if (!instance || !mesh || napi_wrap(env, instance, mesh, uform_js_mesh_finalize, NULL, NULL) != napi_ok) {
+    bool const held = mesh && napi_create_reference(env, arguments[0], 1, &mesh->executor_reference) == napi_ok;
+    if (!instance || !held || napi_wrap(env, instance, mesh, uform_js_mesh_finalize, NULL, NULL) != napi_ok) {
+        if (mesh && mesh->executor_reference) napi_delete_reference(env, mesh->executor_reference);
         free(mesh);
         uform_mesh_free(handle);
         uform_js_throw(env, uform_status_internal_k, "Could not instantiate the CompiledMesh");
         return NULL;
     }
-    mesh->handle = handle;
+    mesh->handle = mesh->owned = handle;
     return instance;
 }
 
@@ -92,11 +94,11 @@ static napi_value uform_js_mesh_describe(napi_env env, napi_callback_info info) 
     return uform_js_object(env, sizeof(names) / sizeof(names[0]), names, values);
 }
 
-/** @c free() - leaves the mesh now; every trainer holding it must be freed first; idempotent. */
+/** @c free() - refuses later verbs; the collector frees the mesh after every trainer holding it;
+ *  idempotent. */
 static napi_value uform_js_mesh_release(napi_env env, napi_callback_info info) {
     uform_js_mesh_t* const mesh = (uform_js_mesh_t*)uform_js_self(env, info, 0, NULL, NULL);
     if (!mesh) return NULL;
-    uform_mesh_free(mesh->handle);
     mesh->handle = NULL;
     return uform_js_undefined(env);
 }
@@ -117,8 +119,17 @@ napi_value uform_js_mesh_define(napi_env env) {
 /** A trainer call: the shared header, then the outputs a step lands. */
 typedef struct uform_js_trainer_call_t {
 
-    /** The outcome, the answer builder and the held values. */
-    uform_js_call_t call;
+    /** The outcome, the answer builder and the held handles. */
+    uform_js_call_t header;
+
+    /** The inputs a deferred call holds until it is final, each @c NULL when absent. */
+    struct {
+        napi_ref modalities, contents_data, contents_offsets, bags, temperature_groups, sides;
+        napi_ref choices_data, choices_offsets, choice_targets_data, choice_targets_offsets;
+        napi_ref attract_offsets, attract_ids, attract_weights;
+        napi_ref repel_offsets, repel_ids, repel_weights;
+        napi_ref ignore_offsets, ignore_ids;
+    } inputs;
 
     /** The pooled embeddings the contrastive loss scored, one row per item. */
     uform_rows_view_t embeddings;
@@ -136,6 +147,7 @@ static void uform_js_trainer_finalize(napi_env env, void* data, void* hint) {
     if (!trainer) return;
     uform_trainer_free(trainer->handle);
     if (trainer->mesh_reference) napi_delete_reference(env, trainer->mesh_reference);
+    if (trainer->executor_reference) napi_delete_reference(env, trainer->executor_reference);
     free(trainer);
 }
 
@@ -276,6 +288,10 @@ static napi_value uform_js_trainer_init_vram(napi_env env, napi_callback_info in
         uform_js_mesh_t const* const mesh = (uform_js_mesh_t const*)uform_js_unwrap_instance(
             env, arguments[1], addon->mesh_class, "mesh", "must be a Mesh");
         if (!mesh) return NULL;
+        if (!mesh->handle) {
+            uform_js_throw(env, uform_status_uninitialized_k, "The Mesh was already freed");
+            return NULL;
+        }
         init.mesh = mesh->handle;
     }
     napi_value const config = arguments[2];
@@ -316,11 +332,11 @@ static napi_value uform_js_trainer_init_vram(napi_env env, napi_callback_info in
 
     napi_value const instance = uform_js_instantiate(env, addon->trainer_class);
     uform_js_trainer_t* const trainer = (uform_js_trainer_t*)calloc(1, sizeof(uform_js_trainer_t));
-    bool const held = !init.mesh ||
-                      (trainer && napi_create_reference(env, arguments[1], 1, &trainer->mesh_reference) == napi_ok);
-    if (!instance || !trainer || !held ||
-        napi_wrap(env, instance, trainer, uform_js_trainer_finalize, NULL, NULL) != napi_ok) {
+    bool const held = trainer && napi_create_reference(env, arguments[0], 1, &trainer->executor_reference) == napi_ok &&
+                      (!init.mesh || napi_create_reference(env, arguments[1], 1, &trainer->mesh_reference) == napi_ok);
+    if (!instance || !held || napi_wrap(env, instance, trainer, uform_js_trainer_finalize, NULL, NULL) != napi_ok) {
         if (trainer && trainer->mesh_reference) napi_delete_reference(env, trainer->mesh_reference);
+        if (trainer && trainer->executor_reference) napi_delete_reference(env, trainer->executor_reference);
         free(trainer);
         uform_trainer_free(handle);
         uform_js_throw(env, uform_status_internal_k, "Could not instantiate the CompiledTrainer");
@@ -341,7 +357,22 @@ static uform_js_trainer_t* uform_js_trainer_live(napi_env env, napi_callback_inf
     return trainer;
 }
 
-static napi_value uform_js_finish_step(napi_env env, uform_js_call_t* call, napi_value const* slots) {
+static void uform_js_release_step(napi_env env, uform_js_call_t* call) {
+    uform_js_trainer_call_t* const step = (uform_js_trainer_call_t*)call;
+    napi_ref* const inputs[] = {&step->inputs.modalities,          &step->inputs.contents_data,
+                                &step->inputs.contents_offsets,    &step->inputs.bags,
+                                &step->inputs.temperature_groups,  &step->inputs.sides,
+                                &step->inputs.choices_data,        &step->inputs.choices_offsets,
+                                &step->inputs.choice_targets_data, &step->inputs.choice_targets_offsets,
+                                &step->inputs.attract_offsets,     &step->inputs.attract_ids,
+                                &step->inputs.attract_weights,     &step->inputs.repel_offsets,
+                                &step->inputs.repel_ids,           &step->inputs.repel_weights,
+                                &step->inputs.ignore_offsets,      &step->inputs.ignore_ids};
+    for (size_t input = 0; input != sizeof(inputs) / sizeof(inputs[0]); ++input)
+        uform_js_reference_drop(env, inputs[input]);
+}
+
+static napi_value uform_js_finish_step(napi_env env, uform_js_call_t* call, napi_value arena) {
     uform_js_trainer_call_t const* const step = (uform_js_trainer_call_t const*)call;
     uform_trainer_step_stats_t const* const stats = &step->stats;
     static char const* const names[] = {"step",
@@ -373,9 +404,8 @@ static napi_value uform_js_finish_step(napi_env env, uform_js_call_t* call, napi
     if (!report || napi_create_object(env, &object) != napi_ok ||
         napi_set_named_property(env, object, "stats", report) != napi_ok)
         return NULL;
-    if (!uform_js_value_absent(env, slots[uform_js_slot_arena_k])) {
-        napi_value const embeddings = uform_js_rows_object(env, slots[uform_js_slot_arena_k], &step->embeddings,
-                                                           step->count);
+    if (!uform_js_value_absent(env, arena)) {
+        napi_value const embeddings = uform_js_rows_object(env, arena, &step->embeddings, step->count);
         if (!embeddings || napi_set_named_property(env, object, "embeddings", embeddings) != napi_ok) return NULL;
     }
     return object;
@@ -429,7 +459,7 @@ static napi_value uform_js_trainer_step(napi_env env, napi_callback_info info) {
     uform_js_trainer_call_t local;
     uform_trainer_step_t step = {.trainer = trainer->handle};
     uform_js_trainer_call_t* const call = (uform_js_trainer_call_t*)uform_js_call_open_on(
-        env, arguments, &local.call, sizeof(local), &step.executor, &step.completion);
+        env, arguments, &local.header, sizeof(local), &step.executor, &step.completion);
     if (!call) return NULL;
     void* modalities = NULL;
     size_t modalities_count = 0;
@@ -437,42 +467,52 @@ static napi_value uform_js_trainer_step(napi_env env, napi_callback_info info) {
     bool const with_arena = !uform_js_value_absent(env, arguments[20]);
     bool const with_sides = !uform_js_value_absent(env, arguments[7]);
     bool parsed =
-        uform_js_tape_from_value(env, arguments[3], arguments[4], "contents", napi_uint8_array, &call->call,
+        uform_js_tape_from_value(env, arguments[3], arguments[4], "contents", napi_uint8_array, &call->header,
                                  &step.count, &step.contents) &&
         uform_js_array_from_value(env, arguments[2], "modalities", napi_int32_array, &modalities, &modalities_count) &&
         (modalities_count == step.count || uform_js_throw_field(env, "modalities", "must hold one entry per item")) &&
         uform_js_per_item_from_value(env, arguments[5], "bags", step.count, &step.bags) &&
         uform_js_per_item_from_value(env, arguments[6], "temperatureGroups", step.count, &step.temperature_groups) &&
-        (!with_sides || uform_js_sides_from_value(env, arguments[7], &call->call, step.count, &step.sides)) &&
-        uform_js_choices_from_value(env, arguments + 8, step.count, &call->call, &step.choices, &step.choice_targets) &&
-        uform_js_edges_from_value(env, arguments + 12, &call->call, &step.relations.attract) &&
-        uform_js_edges_from_value(env, arguments + 15, &call->call, &step.relations.repel) &&
-        uform_js_edges_from_value(env, ignore, &call->call, &step.relations.ignore);
+        (!with_sides || uform_js_sides_from_value(env, arguments[7], &call->header, step.count, &step.sides)) &&
+        uform_js_choices_from_value(env, arguments + 8, step.count, &call->header, &step.choices,
+                                    &step.choice_targets) &&
+        uform_js_edges_from_value(env, arguments + 12, &call->header, &step.relations.attract) &&
+        uform_js_edges_from_value(env, arguments + 15, &call->header, &step.relations.repel) &&
+        uform_js_edges_from_value(env, ignore, &call->header, &step.relations.ignore);
     if (parsed && with_arena)
         parsed = uform_js_scalar_from_value(env, arguments[21], "outputsScalar", &step.outputs_scalar) &&
-                 uform_js_arena_from_value(env, arguments[20], &call->call, &step.arena);
+                 uform_js_arena_from_value(env, arguments[20], &call->header, &step.arena);
     if (!parsed) {
-        uform_js_call_abandon(&call->call, &local.call);
+        uform_js_call_abandon(&call->header, &local.header);
         return NULL;
     }
-    napi_value const slots[uform_js_slots_k] = {
-        self,          arguments[0],  arguments[20], arguments[3],  arguments[4],  arguments[2],  arguments[5],
-        arguments[6],  arguments[7],  arguments[8],  arguments[9],  arguments[10], arguments[11], arguments[12],
-        arguments[13], arguments[14], arguments[15], arguments[16], arguments[17], arguments[18], arguments[19]};
-    call->call.finish = uform_js_finish_step;
+    uform_js_input_t const inputs[] = {
+        {arguments[2], &call->inputs.modalities},           {arguments[3], &call->inputs.contents_data},
+        {arguments[4], &call->inputs.contents_offsets},     {arguments[5], &call->inputs.bags},
+        {arguments[6], &call->inputs.temperature_groups},   {arguments[7], &call->inputs.sides},
+        {arguments[8], &call->inputs.choices_data},         {arguments[9], &call->inputs.choices_offsets},
+        {arguments[10], &call->inputs.choice_targets_data}, {arguments[11], &call->inputs.choice_targets_offsets},
+        {arguments[12], &call->inputs.attract_offsets},     {arguments[13], &call->inputs.attract_ids},
+        {arguments[14], &call->inputs.attract_weights},     {arguments[15], &call->inputs.repel_offsets},
+        {arguments[16], &call->inputs.repel_ids},           {arguments[17], &call->inputs.repel_weights},
+        {arguments[18], &call->inputs.ignore_offsets},      {arguments[19], &call->inputs.ignore_ids}};
+    call->header.finish = uform_js_finish_step;
+    call->header.release = uform_js_release_step;
     call->count = step.count;
     step.modalities = (uform_modality_t const*)modalities;
-    step.outcome = &call->call.outcome;
+    step.outcome = &call->header.outcome;
     step.embeddings = with_arena ? &call->embeddings : NULL;
     step.stats = &call->stats;
-    if (!uform_js_call_hold(env, &call->call, &local.call, slots, &deferred)) return NULL;
+    if (!uform_js_call_hold(env, &call->header, &local.header, self, arguments[0], arguments[20], inputs,
+                            sizeof(inputs) / sizeof(inputs[0]), &deferred))
+        return NULL;
     uform_trainer_step(&step);
-    return uform_js_call_answer(env, &call->call, &local.call, slots, deferred);
+    return uform_js_call_answer(env, &call->header, &local.header, arguments[20], deferred);
 }
 
-static napi_value uform_js_finish_nothing(napi_env env, uform_js_call_t* call, napi_value const* slots) {
+static napi_value uform_js_finish_nothing(napi_env env, uform_js_call_t* call, napi_value arena) {
     (void)call;
-    (void)slots;
+    (void)arena;
     return uform_js_undefined(env);
 }
 
@@ -490,15 +530,23 @@ static napi_value uform_js_trainer_save(napi_env env, napi_callback_info info) {
         uform_js_call_abandon(call, &local);
         return NULL;
     }
-    napi_value const slots[uform_js_slots_k] = {self, arguments[0]};
     call->finish = uform_js_finish_nothing;
     save.outcome = &call->outcome;
-    if (!uform_js_call_hold(env, call, &local, slots, &deferred)) return NULL;
+    if (!uform_js_call_hold(env, call, &local, self, arguments[0], NULL, NULL, 0, &deferred)) return NULL;
     uform_trainer_save(&save);
-    return uform_js_call_answer(env, call, &local, slots, deferred);
+    return uform_js_call_answer(env, call, &local, NULL, deferred);
 }
 
-/** @c free() - releases the trainer and lets go of its mesh; idempotent. */
+/** @c close() - waits for the calls naming the trainer, then releases its run, while later steps
+ *  and saves refuse; @c free or the collector frees what remains; idempotent and never throws. */
+static napi_value uform_js_trainer_close(napi_env env, napi_callback_info info) {
+    uform_js_trainer_t* const trainer = (uform_js_trainer_t*)uform_js_self(env, info, 0, NULL, NULL);
+    if (!trainer) return NULL;
+    uform_trainer_close(trainer->handle);
+    return uform_js_undefined(env);
+}
+
+/** @c free() - releases the trainer and lets go of its mesh and executor; idempotent. */
 static napi_value uform_js_trainer_release(napi_env env, napi_callback_info info) {
     uform_js_trainer_t* const trainer = (uform_js_trainer_t*)uform_js_self(env, info, 0, NULL, NULL);
     if (!trainer) return NULL;
@@ -506,11 +554,14 @@ static napi_value uform_js_trainer_release(napi_env env, napi_callback_info info
     trainer->handle = NULL;
     if (trainer->mesh_reference) napi_delete_reference(env, trainer->mesh_reference);
     trainer->mesh_reference = NULL;
+    if (trainer->executor_reference) napi_delete_reference(env, trainer->executor_reference);
+    trainer->executor_reference = NULL;
     return uform_js_undefined(env);
 }
 
 napi_value uform_js_trainer_define(napi_env env) {
     static napi_property_descriptor const properties[] = {
+        {"close", NULL, uform_js_trainer_close, NULL, NULL, NULL, napi_default_method, NULL},
         {"free", NULL, uform_js_trainer_release, NULL, NULL, NULL, napi_default_method, NULL},
         {"step", NULL, uform_js_trainer_step, NULL, NULL, NULL, napi_default_method, NULL},
         {"save", NULL, uform_js_trainer_save, NULL, NULL, NULL, napi_default_method, NULL},

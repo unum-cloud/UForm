@@ -70,7 +70,7 @@ PyStructSequence_Desc uform_py_encoded_desc = {
     "the arena until a later call rewinds it, and raises `ValueError` after.",
     Encoded_fields, 3};
 
-PyTypeObject EncodedType;
+PyTypeObject* EncodedType;
 
 #pragma endregion Outputs
 
@@ -92,18 +92,28 @@ typedef struct EncodeStats {
 } EncodeStats;
 
 static PyObject* EncodeStats_tp_new(PyTypeObject* type, PyObject* args, PyObject* keywords) {
-    if (PyTuple_GET_SIZE(args) != 0 || (keywords && PyDict_Size(keywords) != 0)) {
-        PyErr_Format(PyExc_TypeError, "%s() takes no arguments", type->tp_name + sizeof("uform.") - 1);
+    if (PyTuple_Size(args) != 0 || (keywords && PyDict_Size(keywords) != 0)) {
+        PyObject* const name = PyType_GetName(type);
+        if (name) PyErr_Format(PyExc_TypeError, "%U() takes no arguments", name);
+        Py_XDECREF(name);
         return NULL;
     }
-    return type->tp_alloc(type, 0); // Zeroed, so a fresh report has counted nothing.
+    return ((allocfunc)PyType_GetSlot(type, Py_tp_alloc))(type, 0); // Zeroed, so a fresh report has counted nothing.
 }
 
-static void EncodeStats_dealloc(EncodeStats* self) { Py_TYPE(self)->tp_free((PyObject*)self); }
+static void EncodeStats_dealloc(EncodeStats* self) {
+    PyTypeObject* const type = Py_TYPE((PyObject*)self);
+    ((freefunc)PyType_GetSlot(type, Py_tp_free))(self);
+    Py_DECREF(type);
+}
 
 static PyObject* EncodeStats_repr(EncodeStats* self) {
-    return PyUnicode_FromFormat("%s(truncated=%zu, tokens=%zu)", Py_TYPE(self)->tp_name + sizeof("uform.") - 1,
-                                self->stats.text.truncated, self->stats.text.tokens);
+    PyObject* const name = PyType_GetName(Py_TYPE((PyObject*)self));
+    PyObject* const repr = name ? PyUnicode_FromFormat("%U(truncated=%zu, tokens=%zu)", name,
+                                                       self->stats.text.truncated, self->stats.text.tokens)
+                                : NULL;
+    Py_XDECREF(name);
+    return repr;
 }
 
 static PyGetSetDef EncodeStats_getset[] = {
@@ -120,17 +130,20 @@ static char const doc_TextEncodeStats[] =                                       
     "What `text_encode` and `text_choose` report, overwritten by every call it is passed to:\n" //
     "`truncated` items and `tokens` bytes encoded.";
 
-PyTypeObject TextEncodeStatsType = {
-    PyVarObject_HEAD_INIT(NULL, 0) //
-        .tp_name = "uform.TextEncodeStats",
-    .tp_doc = doc_TextEncodeStats,
-    .tp_basicsize = sizeof(EncodeStats),
-    .tp_flags = Py_TPFLAGS_DEFAULT,
-    .tp_new = EncodeStats_tp_new,
-    .tp_dealloc = (destructor)EncodeStats_dealloc,
-    .tp_repr = (reprfunc)EncodeStats_repr,
-    .tp_getset = EncodeStats_getset,
+static PyType_Slot TextEncodeStats_slots[] = {
+    {Py_tp_doc, (void*)doc_TextEncodeStats},     {Py_tp_new, (void*)EncodeStats_tp_new},
+    {Py_tp_dealloc, (void*)EncodeStats_dealloc}, {Py_tp_repr, (void*)EncodeStats_repr},
+    {Py_tp_getset, EncodeStats_getset},          {0, NULL},
 };
+
+PyType_Spec TextEncodeStatsSpec = {
+    .name = "uform.TextEncodeStats",
+    .basicsize = sizeof(EncodeStats),
+    .flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_IMMUTABLETYPE,
+    .slots = TextEncodeStats_slots,
+};
+
+PyTypeObject* TextEncodeStatsType;
 
 static char const doc_ImageEncodeStats[] =                                                               //
     "ImageEncodeStats()\n"                                                                               //
@@ -138,17 +151,20 @@ static char const doc_ImageEncodeStats[] =                                      
     "What `image_encode` and `image_encode_pixels` report, overwritten by every call it is passed to:\n" //
     "`truncated` items and `tokens` patches encoded.";
 
-PyTypeObject ImageEncodeStatsType = {
-    PyVarObject_HEAD_INIT(NULL, 0) //
-        .tp_name = "uform.ImageEncodeStats",
-    .tp_doc = doc_ImageEncodeStats,
-    .tp_basicsize = sizeof(EncodeStats),
-    .tp_flags = Py_TPFLAGS_DEFAULT,
-    .tp_new = EncodeStats_tp_new,
-    .tp_dealloc = (destructor)EncodeStats_dealloc,
-    .tp_repr = (reprfunc)EncodeStats_repr,
-    .tp_getset = EncodeStats_getset,
+static PyType_Slot ImageEncodeStats_slots[] = {
+    {Py_tp_doc, (void*)doc_ImageEncodeStats},    {Py_tp_new, (void*)EncodeStats_tp_new},
+    {Py_tp_dealloc, (void*)EncodeStats_dealloc}, {Py_tp_repr, (void*)EncodeStats_repr},
+    {Py_tp_getset, EncodeStats_getset},          {0, NULL},
 };
+
+PyType_Spec ImageEncodeStatsSpec = {
+    .name = "uform.ImageEncodeStats",
+    .basicsize = sizeof(EncodeStats),
+    .flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_IMMUTABLETYPE,
+    .slots = ImageEncodeStats_slots,
+};
+
+PyTypeObject* ImageEncodeStatsType;
 
 static char const doc_VideoEncodeStats[] =                                      //
     "VideoEncodeStats()\n"                                                      //
@@ -156,17 +172,20 @@ static char const doc_VideoEncodeStats[] =                                      
     "What `video_encode` reports, overwritten by every call it is passed to:\n" //
     "`truncated` items and `tokens` tubes encoded.";
 
-PyTypeObject VideoEncodeStatsType = {
-    PyVarObject_HEAD_INIT(NULL, 0) //
-        .tp_name = "uform.VideoEncodeStats",
-    .tp_doc = doc_VideoEncodeStats,
-    .tp_basicsize = sizeof(EncodeStats),
-    .tp_flags = Py_TPFLAGS_DEFAULT,
-    .tp_new = EncodeStats_tp_new,
-    .tp_dealloc = (destructor)EncodeStats_dealloc,
-    .tp_repr = (reprfunc)EncodeStats_repr,
-    .tp_getset = EncodeStats_getset,
+static PyType_Slot VideoEncodeStats_slots[] = {
+    {Py_tp_doc, (void*)doc_VideoEncodeStats},    {Py_tp_new, (void*)EncodeStats_tp_new},
+    {Py_tp_dealloc, (void*)EncodeStats_dealloc}, {Py_tp_repr, (void*)EncodeStats_repr},
+    {Py_tp_getset, EncodeStats_getset},          {0, NULL},
 };
+
+PyType_Spec VideoEncodeStatsSpec = {
+    .name = "uform.VideoEncodeStats",
+    .basicsize = sizeof(EncodeStats),
+    .flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_IMMUTABLETYPE,
+    .slots = VideoEncodeStats_slots,
+};
+
+PyTypeObject* VideoEncodeStatsType;
 
 static char const doc_AudioEncodeStats[] =                                                                //
     "AudioEncodeStats()\n"                                                                                //
@@ -174,17 +193,20 @@ static char const doc_AudioEncodeStats[] =                                      
     "What `audio_encode` and `audio_encode_samples` report, overwritten by every call it is passed to:\n" //
     "`truncated` items and `tokens` frames encoded.";
 
-PyTypeObject AudioEncodeStatsType = {
-    PyVarObject_HEAD_INIT(NULL, 0) //
-        .tp_name = "uform.AudioEncodeStats",
-    .tp_doc = doc_AudioEncodeStats,
-    .tp_basicsize = sizeof(EncodeStats),
-    .tp_flags = Py_TPFLAGS_DEFAULT,
-    .tp_new = EncodeStats_tp_new,
-    .tp_dealloc = (destructor)EncodeStats_dealloc,
-    .tp_repr = (reprfunc)EncodeStats_repr,
-    .tp_getset = EncodeStats_getset,
+static PyType_Slot AudioEncodeStats_slots[] = {
+    {Py_tp_doc, (void*)doc_AudioEncodeStats},    {Py_tp_new, (void*)EncodeStats_tp_new},
+    {Py_tp_dealloc, (void*)EncodeStats_dealloc}, {Py_tp_repr, (void*)EncodeStats_repr},
+    {Py_tp_getset, EncodeStats_getset},          {0, NULL},
 };
+
+PyType_Spec AudioEncodeStatsSpec = {
+    .name = "uform.AudioEncodeStats",
+    .basicsize = sizeof(EncodeStats),
+    .flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_IMMUTABLETYPE,
+    .slots = AudioEncodeStats_slots,
+};
+
+PyTypeObject* AudioEncodeStatsType;
 
 #pragma endregion Reports
 
@@ -224,7 +246,7 @@ static PyObject* encode_answer(void* erased) {
     size_t const count = call->inputs.count, tokens = call->stats->text.tokens;
     PyObject* fields[3] = {NULL, NULL, NULL};
     fields[0] = call->outputs & outputs_embeddings_k
-                    ? uform_py_rows_answer(&ArenaBufferType, erased, &call->embeddings, count)
+                    ? uform_py_rows_answer(ArenaBufferType, erased, &call->embeddings, count)
                     : Py_NewRef(Py_None);
     if (fields[0])
         fields[1] = call->outputs & outputs_states_k ? uform_py_rows_tape_answer(erased, &call->states, count, tokens)
@@ -233,7 +255,7 @@ static PyObject* encode_answer(void* erased) {
         fields[2] = call->outputs & outputs_token_vectors_k
                         ? uform_py_rows_tape_answer(erased, &call->token_vectors, count, tokens)
                         : Py_NewRef(Py_None);
-    return uform_py_struct_sequence_steal(&EncodedType, fields, 3);
+    return uform_py_struct_sequence_steal(EncodedType, fields, 3);
 }
 
 static void encode_release(void* erased) {
@@ -256,7 +278,7 @@ static int encode_traverse(void* erased, visitproc visit, void* arg) {
 typedef struct encode_verb_t {
     char const* input_name;
     uform_py_element_t element;
-    PyTypeObject* stats_type;
+    PyTypeObject** stats_type;
     uform_py_verb_t verb;
 } encode_verb_t;
 
@@ -305,14 +327,17 @@ static encode_call_t* encode_open(PyObject* self, encode_verb_t const* descripto
     int outputs = 0;
     size_t progress_steps = 0;
     uform_scalar_t outputs_scalar = uform_scalar_f32_k;
-    if (uform_py_receiver_from_object(self, &ModelType, receiver) != 0 ||
+    if (uform_py_receiver_from_object(self, ModelType, receiver) != 0 ||
         outputs_from_object(parsed->outputs, &outputs) != 0 ||
         uform_py_scalar_from_object(parsed->outputs_scalar, "outputs_scalar", &outputs_scalar) != 0 ||
         uform_py_size_from_object(parsed->progress_steps, "progress_steps", &progress_steps) != 0)
         return NULL;
-    if (parsed->stats && parsed->stats != Py_None && !Py_IS_TYPE(parsed->stats, descriptor->stats_type)) {
-        PyErr_Format(PyExc_TypeError, "the 'stats' option must be a %s or None, got %S",
-                     descriptor->stats_type->tp_name + sizeof("uform.") - 1, Py_TYPE(parsed->stats));
+    if (parsed->stats && parsed->stats != Py_None && !Py_IS_TYPE(parsed->stats, *descriptor->stats_type)) {
+        PyObject* const name = PyType_GetName(*descriptor->stats_type);
+        if (name)
+            PyErr_Format(PyExc_TypeError, "the 'stats' option must be a %U or None, got %S", name,
+                         Py_TYPE(parsed->stats));
+        Py_XDECREF(name);
         return NULL;
     }
 
@@ -764,10 +789,10 @@ static PyObject* Model_text_choose(PyObject* self, PyObject* const* args, Py_ssi
     size_t progress_steps = 0;
     if (uform_py_arguments_parse("text_choose", args, positional_args_count, args_names_tuple, 2, 3, arguments,
                                  sizeof(arguments) / sizeof(*arguments)) != 0 ||
-        uform_py_receiver_from_object(self, &ModelType, &receiver) != 0 ||
+        uform_py_receiver_from_object(self, ModelType, &receiver) != 0 ||
         uform_py_size_from_object(progress_steps_object, "progress_steps", &progress_steps) != 0)
         return NULL;
-    if (stats_object && stats_object != Py_None && !Py_IS_TYPE(stats_object, &TextEncodeStatsType)) {
+    if (stats_object && stats_object != Py_None && !Py_IS_TYPE(stats_object, TextEncodeStatsType)) {
         PyErr_Format(PyExc_TypeError, "the 'stats' option must be a TextEncodeStats or None, got %S",
                      Py_TYPE(stats_object));
         return NULL;

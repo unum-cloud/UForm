@@ -6,7 +6,10 @@
 
 package uform
 
-import "unsafe"
+import (
+	"runtime"
+	"unsafe"
+)
 
 /*
 // Bootstrap, describe and step take no callback; init and save report through a progress handler.
@@ -18,6 +21,8 @@ import "unsafe"
 #cgo noescape uform_trainer_step
 #cgo nocallback uform_trainer_step
 #cgo noescape uform_trainer_save
+#cgo noescape uform_trainer_close
+#cgo nocallback uform_trainer_close
 #cgo noescape uform_modality_from_name
 #cgo nocallback uform_modality_from_name
 #cgo noescape uform_objective_from_name
@@ -496,9 +501,11 @@ func (call *call) edges(edges Edges) C.uform_edges_view_t {
 // Mesh is one process's place among the processes of a run, made once and referred to by every
 // trainer, which must be closed first.
 //
-// Mirrors uform_mesh_t; Close calls uform_mesh_free.
+// Mirrors uform_mesh_t; Close or the collector's finalizer calls uform_mesh_free.
 type Mesh struct {
 	handle C.uform_mesh_t
+	// executor is the one the mesh was made over, held so its finalizer runs after the mesh's.
+	executor *Executor
 }
 
 // MeshBootstrap joins this process to the run's mesh over executor, a VRAM executor whose devices
@@ -527,11 +534,13 @@ func MeshBootstrap(executor *Executor, config *MeshOptions) (*Mesh, error) {
 		},
 	}
 	C.uform_mesh_bootstrap(arguments)
-	mesh, err := block(&call, nil)
+	joined, err := block(&call, nil)
 	if err != nil {
 		return nil, err
 	}
-	return &Mesh{handle: mesh}, nil
+	mesh := &Mesh{handle: joined, executor: executor}
+	runtime.SetFinalizer(mesh, (*Mesh).Close)
+	return mesh, nil
 }
 
 // Describe reports the mesh's shape and this process's place in it.
@@ -552,7 +561,7 @@ func (mesh *Mesh) Describe() (MeshDescription, error) {
 	return block(&call, nil)
 }
 
-// Close leaves the mesh. It is idempotent, and every trainer made over the mesh must be closed
+// Close frees the mesh. It is idempotent, and every trainer made over the mesh must be closed
 // first.
 func (mesh *Mesh) Close() error {
 	if mesh == nil || mesh.handle == nil {
@@ -573,20 +582,30 @@ func (mesh *Mesh) Close() error {
 // Its embedded TrainerOn runs every verb on the calling goroutine, and TrainerOn.On on the executor
 // the trainer was made on.
 //
-// Mirrors uform_trainer_t; Close calls uform_trainer_free.
+// Mirrors uform_trainer_t; Close calls uform_trainer_close, and the collector's finalizer calls
+// uform_trainer_free.
 type Trainer struct {
 	TrainerOn
-	handle C.uform_trainer_t
+	held *trainerHandle
 }
 
-// trainerOf wraps the handle an init wrote.
-func trainerOf(handle C.uform_trainer_t, err error) (*Trainer, error) {
+// trainerHandle holds the handle every receiver of a Trainer points at, apart from the Trainer,
+// whose receiver pointing back into it would keep a finalizer on it from ever running; it holds
+// the executor and the mesh, so their finalizers run after its own.
+type trainerHandle struct {
+	handle   C.uform_trainer_t
+	executor *Executor
+	mesh     *Mesh
+}
+
+// trainerOf wraps the handle an init wrote over executor and mesh.
+func trainerOf(executor *Executor, mesh *Mesh, handle C.uform_trainer_t, err error) (*Trainer, error) {
 	if err != nil {
 		return nil, err
 	}
-	trainer := &Trainer{handle: handle}
-	trainer.TrainerOn = TrainerOn{trainerReceiver{receiver[C.uform_trainer_t]{handle: &trainer.handle}}}
-	return trainer, nil
+	held := &trainerHandle{handle: handle, executor: executor, mesh: mesh}
+	runtime.SetFinalizer(held, func(held *trainerHandle) { C.uform_trainer_free(held.handle) })
+	return &Trainer{TrainerOn{trainerReceiver{receiver[C.uform_trainer_t]{handle: &held.handle}}}, held}, nil
 }
 
 // TrainerInitVram builds one replica per device of executor and starts or resumes the run; every
@@ -635,16 +654,18 @@ func TrainerInitVram(executor *Executor, config *TrainerInitVramConfig) (*Traine
 		},
 	}
 	C.uform_trainer_init_vram(arguments)
-	return trainerOf(block(&call, nil))
+	result, err := block(&call, nil)
+	return trainerOf(executor, options.Mesh, result, err)
 }
 
-// Close frees the trainer, waiting for every deferred call naming it. It is idempotent.
+// Close waits for every call already naming the trainer, then releases its optimizer state, device
+// buffers and threads at once; every later step or save refuses with StatusUninitialized, and the
+// collector frees what remains. Close it before the mesh and the executor it was made over. It is
+// idempotent and never fails.
 func (trainer *Trainer) Close() error {
-	if trainer == nil || trainer.handle == nil {
-		return nil
+	if trainer != nil {
+		C.uform_trainer_close(trainer.held.handle)
 	}
-	C.uform_trainer_free(trainer.handle)
-	trainer.handle = nil
 	return nil
 }
 

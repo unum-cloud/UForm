@@ -55,6 +55,11 @@ public final class Model: @unchecked Sendable {
     /// Calls `uform_model_free`.
     deinit { uform_model_free(raw) }
 
+    /// Closes the model: waits for the calls already naming it, then releases its weights at once,
+    /// while every later verb fails with `.uninitialized`; closing again does nothing, and `deinit`
+    /// frees what remains. Calls `uform_model_close`.
+    public func close() { uform_model_close(raw) }
+
     /// Copies a safetensors checkpoint file into host memory on `memoryDomains`, an empty list
     /// deriving every node the process may allocate on, and packs it for the CPU. `quantization` is
     /// the scalar the blocks run in: `bf16` as stored, or `e4m3` quantized at load. A

@@ -658,6 +658,12 @@ public final class Trainer: @unchecked Sendable {
     /// Calls `uform_trainer_free`.
     deinit { uform_trainer_free(raw) }
 
+    /// Closes the trainer: waits for the calls already naming it, then releases its optimizer
+    /// state, device buffers and threads at once, while every later step or save fails with
+    /// `.uninitialized`; closing again does nothing, and `deinit` frees what remains.
+    /// Calls `uform_trainer_close`.
+    public func close() { uform_trainer_close(raw) }
+
     /// Builds one replica per device of `executor` and starts the run from `seed`, or continues it
     /// from the `resume` checkpoint; every process of the run calls it with the same geometry,
     /// objective and seed. Calls `uform_trainer_init_vram`.

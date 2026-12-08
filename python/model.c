@@ -42,8 +42,35 @@ static void Model_dealloc(Model* self) {
     Py_BEGIN_ALLOW_THREADS;
     uform_model_free(self->handle);
     Py_END_ALLOW_THREADS;
-    Py_TYPE(self)->tp_free((PyObject*)self);
+    PyTypeObject* const type = Py_TYPE((PyObject*)self);
+    ((freefunc)PyType_GetSlot(type, Py_tp_free))(self);
+    Py_DECREF(type);
 }
+
+static char const doc_Model_close[] =                                                             //
+    "close() -> None\n"                                                                           //
+    "\n"                                                                                          //
+    "Waits out the calls in flight, then releases the model's weights and buffers at once. Its\n" //
+    "later verbs, and those of the `on` and `deferred` receivers made from it, raise\n"           //
+    "`UninitializedError`; a second call does nothing, it never raises, and leaving a `with`\n"   //
+    "block closes it.\n"                                                                          //
+    "\n"                                                                                          //
+    "Example:\n"                                                                                  //
+    "  >>> with uform.Model.load_ram(\"model.safetensors\") as model:\n"                          //
+    "  ...     model.describe().dimensions\n"                                                     //
+    "  64";
+
+static PyObject* Model_close(Model* self, PyObject* unused) {
+    // Closing waits for the calls naming the model, whose progress handlers take the GIL.
+    Py_BEGIN_ALLOW_THREADS;
+    uform_model_close(self->handle);
+    Py_END_ALLOW_THREADS;
+    Py_RETURN_NONE;
+}
+
+static PyObject* Model_enter(PyObject* self, PyObject* unused) { return Py_NewRef(self); }
+
+static PyObject* Model_exit(Model* self, PyObject* const* args, Py_ssize_t count) { return Model_close(self, NULL); }
 
 /** Wraps the handle a load produced, or frees it and raises what its outcome reports. */
 static PyObject* model_loaded(PyTypeObject* type, uform_model_t handle, uform_outcome_t const* outcome) {
@@ -51,7 +78,7 @@ static PyObject* model_loaded(PyTypeObject* type, uform_model_t handle, uform_ou
         uform_model_free(handle);
         return NULL;
     }
-    Model* const model = (Model*)type->tp_alloc(type, 0);
+    Model* const model = (Model*)((allocfunc)PyType_GetSlot(type, Py_tp_alloc))(type, 0);
     if (!model) {
         uform_model_free(handle);
         return NULL;
@@ -354,10 +381,10 @@ static char const doc_Model_deferred[] =                                        
     "Args:\n"                                                                                   //
     "  executor (Executor): The executor the calls run on; its residency must match.";
 
-static PyObject* Model_on(PyObject* self, PyObject* executor) { return uform_py_on_new(&OnType, self, executor); }
+static PyObject* Model_on(PyObject* self, PyObject* executor) { return uform_py_on_new(OnType, self, executor); }
 
 static PyObject* Model_deferred(PyObject* self, PyObject* executor) {
-    return uform_py_on_new(&DeferredOnType, self, executor);
+    return uform_py_on_new(DeferredOnType, self, executor);
 }
 
 static PyObject* Model_repr(Model* self) { return PyUnicode_FromFormat("uform.Model(at=%p)", (void*)self->handle); }
@@ -412,15 +439,21 @@ static PyObject* ModelDescription_repr(ModelDescription* self) {
                                 uform_scalar_name(self->description.quantization));
 }
 
-PyTypeObject ModelDescriptionType = {
-    PyVarObject_HEAD_INIT(NULL, 0) //
-        .tp_name = "uform.ModelDescription",
-    .tp_doc = "What a loaded model reports about itself, as `uform_model_description_t` holds it.",
-    .tp_basicsize = sizeof(ModelDescription),
-    .tp_flags = Py_TPFLAGS_DEFAULT,
-    .tp_repr = (reprfunc)ModelDescription_repr,
-    .tp_getset = ModelDescription_getset,
+static PyType_Slot ModelDescription_slots[] = {
+    {Py_tp_doc, "What a loaded model reports about itself, as `uform_model_description_t` holds it."},
+    {Py_tp_repr, (void*)ModelDescription_repr},
+    {Py_tp_getset, ModelDescription_getset},
+    {0, NULL},
 };
+
+PyType_Spec ModelDescriptionSpec = {
+    .name = "uform.ModelDescription",
+    .basicsize = sizeof(ModelDescription),
+    .flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_IMMUTABLETYPE | Py_TPFLAGS_DISALLOW_INSTANTIATION,
+    .slots = ModelDescription_slots,
+};
+
+PyTypeObject* ModelDescriptionType;
 
 static char const doc_Model_describe[] =                                         //
     "describe() -> ModelDescription\n"                                           //
@@ -446,18 +479,18 @@ static uform_py_verb_t const describe_verb = {sizeof(describe_call_t), describe_
 
 static PyObject* Model_describe(PyObject* self, PyObject* unused) {
     uform_py_receiver_t receiver;
-    if (uform_py_receiver_from_object(self, &ModelType, &receiver) != 0) return NULL;
+    if (uform_py_receiver_from_object(self, ModelType, &receiver) != 0) return NULL;
     describe_call_t stack;
-    describe_call_t* const call = uform_py_call_open(&receiver, &describe_verb, &stack);
-    if (!call) return NULL;
-    ModelDescription* const report = uform_py_call_result(&call->call, &ModelDescriptionType);
-    if (!report) return uform_py_call_discard(&receiver, &describe_verb, call);
-    call->arguments = (uform_model_describe_t) {.model = ((Model*)receiver.target)->handle,
-                                                .executor = receiver.executor,
-                                                .outcome = &call->call.outcome,
-                                                .completion = receiver.completion,
-                                                .description = &report->description};
-    return uform_py_call_run(&receiver, &describe_verb, call);
+    describe_call_t* const describing = uform_py_call_open(&receiver, &describe_verb, &stack);
+    if (!describing) return NULL;
+    ModelDescription* const report = uform_py_call_result(&describing->call, ModelDescriptionType);
+    if (!report) return uform_py_call_discard(&receiver, &describe_verb, describing);
+    describing->arguments = (uform_model_describe_t) {.model = ((Model*)receiver.target)->handle,
+                                                      .executor = receiver.executor,
+                                                      .outcome = &describing->call.outcome,
+                                                      .completion = receiver.completion,
+                                                      .description = &report->description};
+    return uform_py_call_run(&receiver, &describe_verb, describing);
 }
 
 #pragma endregion Introspection
@@ -480,18 +513,24 @@ PyMethodDef uform_py_model_methods[] = {
      doc_Model_load_vram_buffer},
     {"on", (PyCFunction)Model_on, METH_O, doc_Model_on},
     {"deferred", (PyCFunction)Model_deferred, METH_O, doc_Model_deferred},
+    {"close", (PyCFunction)Model_close, METH_NOARGS, doc_Model_close},
+    {"__enter__", (PyCFunction)Model_enter, METH_NOARGS, NULL},
+    {"__exit__", (PyCFunction)Model_exit, METH_FASTCALL, NULL},
     {NULL, NULL, 0, NULL},
 };
 
-PyTypeObject ModelType = {
-    PyVarObject_HEAD_INIT(NULL, 0) //
-        .tp_name = "uform.Model",
-    .tp_doc = doc_Model,
-    .tp_basicsize = sizeof(Model),
-    .tp_flags = Py_TPFLAGS_DEFAULT,
-    .tp_new = Model_tp_new,
-    .tp_dealloc = (destructor)Model_dealloc,
-    .tp_repr = (reprfunc)Model_repr,
+static PyType_Slot Model_slots[] = {
+    {Py_tp_doc, (void*)doc_Model},   {Py_tp_new, (void*)Model_tp_new}, {Py_tp_dealloc, (void*)Model_dealloc},
+    {Py_tp_repr, (void*)Model_repr}, {Py_tp_methods, Model_methods},   {0, NULL},
 };
+
+PyType_Spec ModelSpec = {
+    .name = "uform.Model",
+    .basicsize = sizeof(Model),
+    .flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_IMMUTABLETYPE,
+    .slots = Model_slots,
+};
+
+PyTypeObject* ModelType;
 
 #pragma endregion Registration

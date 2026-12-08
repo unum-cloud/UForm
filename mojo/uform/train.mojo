@@ -1050,7 +1050,10 @@ struct Mesh(Movable):
         return description.unsafe_origin_cast[MutAnyOrigin]()[unsafe_offset=0]
 
     def __deinit__(deinit self):
-        """Leaves the mesh. Calls `uform_mesh_free`."""
+        """Frees the mesh. Calls `uform_mesh_free`.
+
+        Every trainer's origin holds the mesh, so all of them were freed before it.
+        """
         self.library.symbols().mesh_free(self.address)
         _ = self.library^
 

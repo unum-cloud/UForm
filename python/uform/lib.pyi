@@ -245,7 +245,13 @@ class MultimemTier(IntEnum):
 class Error(RuntimeError):
     """The base of every failure the library reports, one subclass per status shared with the C API."""
 
-    status: Status
+    def __init__(self, status: Status, message: str, /) -> None: ...
+    @property
+    def status(self) -> Status:
+        """The `Status` of the failure."""
+    @property
+    def message(self) -> str:
+        """The detail of the failure."""
 
 class OutOfMemoryError(Error, MemoryError):
     """Device, pinned, or host memory could not be allocated, or the scratch ceiling is too low."""
@@ -314,6 +320,7 @@ class Executor:
         cls,
         devices: Sequence[int] | None = None,
         *,
+        threads: int = 0,
         scratch_limit: int = 0,
         gpu_class_ceiling: GPUClass | None = None,
         memory_domains: Sequence[int] | None = None,
@@ -324,6 +331,13 @@ class Executor:
 
     def drain(self, mood: Mood = ...) -> None:
         """Waits until no call holds the executor, then sets its mood until the next call. Calls `uform_executor_drain`."""
+        ...
+
+    def close(self) -> None:
+        """Stops it serving verbs, closing twice being safe.
+
+        Its threads are freed once the last arena, result and receiver holding it is gone.
+        """
         ...
 
     def __enter__(self) -> Self: ...
@@ -601,6 +615,18 @@ class Model:
         """A receiver whose verbs submit to `executor` and answer a `Deferred`. Python-only."""
         ...
 
+    def close(self) -> None:
+        """Waits out the calls in flight, then releases the model's weights at once. Calls `uform_model_close`.
+
+        Later verbs on it, and on the `on` and `deferred` receivers made from it, raise `UninitializedError`.
+        A second call does nothing, and it never raises.
+        """
+        ...
+
+    def __enter__(self) -> Self: ...
+    def __exit__(
+        self, kind: type[BaseException] | None, value: BaseException | None, traceback: TracebackType | None, /
+    ) -> None: ...
     def describe(self) -> ModelDescription:
         """The model's geometry and placement. Calls `uform_model_describe`."""
         ...
@@ -1078,6 +1104,18 @@ class Trainer:
         """A receiver whose verbs submit to `executor` and answer a `Deferred`. Python-only."""
         ...
 
+    def close(self) -> None:
+        """Waits out the calls in flight, then releases the trainer's state at once. Calls `uform_trainer_close`.
+
+        Later verbs on it, and on the `on` and `deferred` receivers made from it, raise `UninitializedError`;
+        its mesh stays. A second call does nothing, and it never raises.
+        """
+        ...
+
+    def __enter__(self) -> Self: ...
+    def __exit__(
+        self, kind: type[BaseException] | None, value: BaseException | None, traceback: TracebackType | None, /
+    ) -> None: ...
     def step(
         self,
         modalities: Sequence[Modality],

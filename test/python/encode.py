@@ -14,6 +14,8 @@ Date: October 18, 2026
 import asyncio
 import ctypes
 import io
+import threading
+import time
 import wave
 from array import array
 from typing import NoReturn
@@ -383,6 +385,21 @@ def test_progress_cancels_a_deferred_call(
     assert len(unraisable) == 1
     assert isinstance(unraisable[0].exc_value, LookupError)
     model.text_encode(TEXTS, arena)
+
+
+def test_close_lets_a_pending_call_take_the_gil(model: uform.Model, executor: uform.Executor, arena: uform.Arena):
+    """Closing a model waits for the deferred call naming it, whose progress handler needs the GIL."""
+    entered = threading.Event()
+
+    def linger(completed: int, total: int) -> bool:
+        entered.set()
+        time.sleep(0.05)
+        return True
+
+    call = model.deferred(executor).text_encode(TEXTS, arena, progress=linger, progress_steps=4)
+    assert entered.wait(timeout=10)
+    model.close()
+    assert len(call.wait().embeddings) == len(TEXTS)
 
 
 def test_pixels_encode_with_their_tokens_split_by_offsets(model: uform.Model, arena: uform.Arena):
