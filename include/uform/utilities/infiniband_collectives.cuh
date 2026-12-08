@@ -1550,9 +1550,10 @@ struct infiniband_all_to_all {
 /*  The three InfiniBand buffers share the unified enqueue-only shape — a drifted
  *  signature fails here. */
 static_assert(a_collective_buffer<infiniband_all_reduce<f32_t>>,
-              "infiniband_all_reduce must model a_collective_buffer");
+              "the scheduler enqueues every collective through one shape, all-reduce included");
 static_assert(a_collective_buffer<infiniband_all_gather<bf16_t>>,
-              "infiniband_all_gather must model a_collective_buffer");
-static_assert(a_collective_buffer<infiniband_all_to_all<b8_t>>, "infiniband_all_to_all must model a_collective_buffer");
+              "the scheduler enqueues every collective through one shape, all-gather included");
+static_assert(a_collective_buffer<infiniband_all_to_all<b8_t>>,
+              "the scheduler enqueues every collective through one shape, all-to-all included");
 
 } // namespace unum::uform::utilities

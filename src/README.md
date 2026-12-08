@@ -17,22 +17,25 @@
 
 ## Every Verb
 
-Every exported verb takes one argument structure and opens the same way:
+Every exported verb takes one argument structure and routes it to a body answering what the call reached:
 
 ```cpp
-UFORM_EXPORT void uform_text_encode(uform_text_encode_t *arguments) {
-    if (submitted<uform_text_encode>(arguments)) return;
-    call_outcome_t outcome(*arguments);
-    uform_arena_t const arena = claim_arena(arguments->arena, arguments->executor, {inputs}, outcome);
-    if (!arena) return;
+static prepared_call_t serve_text_encode(uform_text_encode_t& arguments) noexcept {
     // ...
 }
+
+UFORM_EXPORT void uform_text_encode(uform_text_encode_t* arguments) { route<&serve_text_encode>(arguments); }
 ```
 
-- `submitted<verb>` claims the executor for the call and runs the verb's body: here for a blocking call or a caller-inclusive pool, on pool thread 0 for a deferred one, through `fu::pool_t::unsafe_for_threads` with a slice that runs the whole call there, over a copy of the arguments held in the executor's `holding_call`. The body is the same verb meeting its own arguments again.
-- `call_outcome_t` collects every step's status privately and on unwinding releases the arena; without an executor it stores the final status itself, and with one it hands the status to `end_call`, which lowers the named handles' counts, frees the executor, and only then stores it, so a path that forgot to report finishes `uform_status_internal_k` rather than hanging its waiters.
-- Only the claim holder joins or parks the pool: `take_call_claim` joins the slice the last call's thread 0 may still be leaving, and `uform_executor_drain` and `uform_executor_free` take the claim through `take_idle_claim` before they park or free it.
-- `claim_arena` refuses a null arena, one of another residency or executor, one another call holds, and inputs inside it, then rewinds it for the call's outputs.
+- `route<serve>` refuses an arena with an open export, then claims the executor, enters the named handles' counts and holds the arena, advancing its generation once.
+  Each body checks its own arguments, as the verbs check different fields and the engine below already refuses some values.
+- A blocking call, or any call on a caller-inclusive pool, runs its body on the submitting thread; a deferred one on a caller-exclusive pool is handed to the pool, whose first thread runs `serve_delegated` over the copy of the arguments in the executor's `holding_call`.
+- A body answers a `prepared_call_t`: a final outcome, or a lead stream that `hand_to_stream` arms once the body unwound, so the stream's callback finishes the call and clears the held copy's outputs on failure.
+- `end_call` releases the device claim and the arena, frees the executor, and only then stores the status, so a path that forgot to report finishes `uform_status_internal_k` rather than hanging its waiters.
+  It lowers the named handles' counts last, so a close waiting on one returns once the outcome is final.
+- A call without an executor runs alone: `run_alone` enters the named handles' counts, holds its arena, serves it, lets go of the arena, stores the status, then lets go of the counts.
+- Only the claim holder joins or parks the pool: the router joins the slice the last call's first thread may still be leaving after it holds the arena, and `uform_executor_drain`, `uform_executor_free` and the last arena's free of a closed executor take the claim through `take_idle_claim`, which joins it too.
+- `rewind_arena` refuses a null arena, one of another residency or executor, and inputs inside it, then rewinds it for the call's outputs.
 
 A verb runs the variant its model picked at load through that variant's table, and never asks which residency or vendor the model holds.
 

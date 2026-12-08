@@ -12,11 +12,93 @@
 #include <turbojpeg.h>   // vendor-boundary: JPEG decode with DCT scaling, reporting corrupt streams
 #include <webp/decode.h> // vendor-boundary: WebP decode
 
-#include "uform/utilities/types.hpp" // `st::basic_vector` — the decode scratch
+#include "uform/utilities/blocking_files.hpp" // `shared_library_t` — each codec opened at first use
+#include "uform/utilities/types.hpp"          // `st::basic_vector` — the decode scratch
 #include "uform/media/image.hpp"
 
 namespace um = unum::uform::media;
+namespace util = unum::uform::utilities;
 using namespace um;
+using util::shared_library_t;
+
+/** The system's libpng 1.6, opened at first use; empty where it is absent. */
+struct png_library_t {
+    int (*png_image_begin_read_from_memory)(png_imagep, png_const_voidp, std::size_t) = nullptr;
+    int (*png_image_finish_read)(png_imagep, png_const_colorp, void*, png_int_32, void*) = nullptr;
+    void (*png_image_free)(png_imagep) = nullptr;
+
+    explicit operator bool() const noexcept { return png_image_free != nullptr; }
+
+    static png_library_t load() noexcept {
+        shared_library_t library;
+        for (char const* name : {"libpng16.so.16", "libpng16.16.dylib"}) // vendor-boundary
+            if ((library = shared_library_t::open(name))) break;
+        png_library_t api;
+        bool const resolved = library.resolve("png_image_begin_read_from_memory",
+                                              api.png_image_begin_read_from_memory) &&
+                              library.resolve("png_image_finish_read", api.png_image_finish_read) &&
+                              library.resolve("png_image_free", api.png_image_free);
+        return resolved ? api : png_library_t {};
+    }
+};
+
+/** The system's libjpeg-turbo TurboJPEG through its 2.x calls, which 2.x and 3.x both export,
+ *  opened at first use; empty where it is absent. */
+struct turbojpeg_library_t {
+    tjhandle (*tjInitDecompress)() = nullptr;
+    int (*tjDestroy)(tjhandle) = nullptr;
+    char* (*tjGetErrorStr2)(tjhandle) = nullptr;
+    int (*tjDecompressHeader3)(tjhandle, unsigned char const*, unsigned long, int*, int*, int*, int*) = nullptr;
+    int (*tjDecompress2)(tjhandle, unsigned char const*, unsigned long, unsigned char*, int, int, int, int,
+                         int) = nullptr;
+
+    explicit operator bool() const noexcept { return tjDecompress2 != nullptr; }
+
+    static turbojpeg_library_t load() noexcept {
+        shared_library_t library;
+        for (char const* name : {"libturbojpeg.so.0", "libturbojpeg.0.dylib"}) // vendor-boundary
+            if ((library = shared_library_t::open(name))) break;
+        turbojpeg_library_t api;
+        bool const resolved = library.resolve("tjInitDecompress", api.tjInitDecompress) &&
+                              library.resolve("tjDestroy", api.tjDestroy) &&
+                              library.resolve("tjGetErrorStr2", api.tjGetErrorStr2) &&
+                              library.resolve("tjDecompressHeader3", api.tjDecompressHeader3) &&
+                              library.resolve("tjDecompress2", api.tjDecompress2);
+        return resolved ? api : turbojpeg_library_t {};
+    }
+};
+
+/** The system's libwebp 1.x, opened at first use; empty where it is absent. */
+struct webp_library_t {
+    int (*WebPGetInfo)(std::uint8_t const*, std::size_t, int*, int*) = nullptr;
+    std::uint8_t* (*WebPDecodeRGBAInto)(std::uint8_t const*, std::size_t, std::uint8_t*, std::size_t, int) = nullptr;
+
+    explicit operator bool() const noexcept { return WebPDecodeRGBAInto != nullptr; }
+
+    static webp_library_t load() noexcept {
+        shared_library_t library;
+        for (char const* name : {"libwebp.so.7", "libwebp.7.dylib"}) // vendor-boundary
+            if ((library = shared_library_t::open(name))) break;
+        webp_library_t api;
+        bool const resolved = library.resolve("WebPGetInfo", api.WebPGetInfo) &&
+                              library.resolve("WebPDecodeRGBAInto", api.WebPDecodeRGBAInto);
+        return resolved ? api : webp_library_t {};
+    }
+};
+
+/** Each codec's entries, loaded once by the first caller. */
+[[nodiscard]] static png_library_t const& png_() noexcept {
+    static png_library_t const api = png_library_t::load();
+    return api;
+}
+[[nodiscard]] static turbojpeg_library_t const& turbojpeg_() noexcept {
+    static turbojpeg_library_t const api = turbojpeg_library_t::load();
+    return api;
+}
+[[nodiscard]] static webp_library_t const& webp_() noexcept {
+    static webp_library_t const api = webp_library_t::load();
+    return api;
+}
 
 /** Load a big-endian unsigned integer from @p bytes — one unaligned load, then a byte swap on
  *  a little-endian host. */
@@ -91,8 +173,10 @@ template <typename integer_type_>
 
 /** A WebP's pixel extent — the container's canvas size via libwebp's header parser. */
 [[nodiscard]] static expected<image_extent_t> webp_dimensions_(bytes_view_t encoded) noexcept {
+    if (!webp_())
+        return expected<image_extent_t>::fail(status_code_t::unsupported_k, "WebP needs libwebp.so.7 installed");
     int width = 0, height = 0;
-    if (WebPGetInfo(codec_bytes_(encoded.data()), encoded.size(), &width, &height) == 0)
+    if (webp_().WebPGetInfo(codec_bytes_(encoded.data()), encoded.size(), &width, &height) == 0)
         return expected<image_extent_t>::fail(status_code_t::invalid_argument_k, "Malformed WebP header");
     return image_extent_t {static_cast<u32_t>(width), static_cast<u32_t>(height)};
 }
@@ -128,12 +212,13 @@ expected<image_plan_t> um::plan_image(bytes_view_t encoded, u32_t patch_side, u3
  *  exits the process; @c TJPF_RGBA emits a constant 255 alpha, so a JPEG matches the RGBA grid. */
 [[nodiscard]] static expected_t decode_jpeg_(tjhandle decoder, bytes_view_t encoded, pixel_image_span_t out) noexcept {
     unsigned char const* const bytes = codec_bytes_(encoded.data());
-    std::size_t const size = encoded.size();
-    if (tj3DecompressHeader(decoder, bytes, size) != 0)
+    unsigned long const size = encoded.size();
+    int native_width = 0, native_height = 0, subsampling = 0, colorspace = 0;
+    if (turbojpeg_().tjDecompressHeader3(decoder, bytes, size, &native_width, &native_height, &subsampling,
+                                         &colorspace) != 0)
         return expected_t::fail(status_code_t::invalid_argument_k, "malformed JPEG header: {}",
-                                tj3GetErrorStr(decoder));
+                                turbojpeg_().tjGetErrorStr2(decoder));
     int const width = static_cast<int>(out.extent(1)), height = static_cast<int>(out.extent(0));
-    int const native_width = tj3Get(decoder, TJPARAM_JPEGWIDTH), native_height = tj3Get(decoder, TJPARAM_JPEGHEIGHT);
     tjscalingfactor scale {1, 1};
     for (int denominator = 1; denominator <= 8; denominator *= 2) {
         scale = {1, denominator};
@@ -142,9 +227,11 @@ expected<image_plan_t> um::plan_image(bytes_view_t encoded, u32_t patch_side, u3
     if (TJSCALED(native_width, scale) != width || TJSCALED(native_height, scale) != height)
         return expected_t::fail(status_code_t::invalid_argument_k, "no DCT scale takes a {}x{} JPEG to {}x{}",
                                 native_width, native_height, width, height);
-    if (tj3SetScalingFactor(decoder, scale) != 0 ||
-        tj3Decompress8(decoder, bytes, size, out.data(), width * static_cast<int>(image_channels_k), TJPF_RGBA) != 0)
-        return expected_t::fail(status_code_t::invalid_argument_k, "corrupt JPEG: {}", tj3GetErrorStr(decoder));
+    // Asked for the scaled extent, TurboJPEG picks the DCT scale that lands on it.
+    if (turbojpeg_().tjDecompress2(decoder, bytes, size, out.data(), width, width * static_cast<int>(image_channels_k),
+                                   height, TJPF_RGBA, 0) != 0)
+        return expected_t::fail(status_code_t::invalid_argument_k, "corrupt JPEG: {}",
+                                turbojpeg_().tjGetErrorStr2(decoder));
     return {};
 }
 
@@ -156,29 +243,34 @@ expected_t um::decode_image_rgba(bytes_view_t encoded, image_format_t format, pi
     std::size_t const stride = static_cast<std::size_t>(width) * image_channels_k;
     if (out.extent(2) != image_channels_k)
         return expected_t::fail(status_code_t::unsupported_k, "RGBA decode needs 4 channels, got {}", out.extent(2));
-    if (format == format_webp_k)
-        return WebPDecodeRGBAInto(bytes, size, pixels, stride * height, static_cast<int>(stride)) != nullptr
+    if (format == format_webp_k) {
+        if (!webp_()) return expected_t::fail(status_code_t::unsupported_k, "WebP needs libwebp.so.7 installed");
+        return webp_().WebPDecodeRGBAInto(bytes, size, pixels, stride * height, static_cast<int>(stride)) != nullptr
                    ? expected_t {}
                    : expected_t::fail(status_code_t::invalid_argument_k, "Corrupt WebP bitstream or extent mismatch");
+    }
     if (format == format_png_k) {
+        if (!png_()) return expected_t::fail(status_code_t::unsupported_k, "PNG needs libpng16.so.16 installed");
         png_image image {};
         image.version = PNG_IMAGE_VERSION;
-        if (png_image_begin_read_from_memory(&image, bytes, size) == 0)
+        if (png_().png_image_begin_read_from_memory(&image, bytes, size) == 0)
             return expected_t::fail(status_code_t::invalid_argument_k, "Malformed PNG header");
         bool const fits = image.width == width && image.height == height;
         image.format = PNG_FORMAT_RGBA;
-        bool const ok = fits &&
-                        png_image_finish_read(&image, nullptr, pixels, static_cast<png_int_32>(stride), nullptr) != 0;
-        png_image_free(&image);
+        bool const ok = fits && png_().png_image_finish_read(&image, nullptr, pixels, static_cast<png_int_32>(stride),
+                                                             nullptr) != 0;
+        png_().png_image_free(&image);
         return ok ? expected_t {}
                   : expected_t::fail(status_code_t::invalid_argument_k, "Corrupt PNG or extent mismatch");
     }
     if (format != format_jpeg_k)
         return expected_t::fail(status_code_t::invalid_argument_k, "Unrecognized image format");
-    tjhandle const decoder = tj3Init(TJINIT_DECOMPRESS);
+    if (!turbojpeg_())
+        return expected_t::fail(status_code_t::unsupported_k, "JPEG needs libjpeg-turbo's libturbojpeg.so.0 installed");
+    tjhandle const decoder = turbojpeg_().tjInitDecompress();
     if (!decoder) return expected_t::fail(status_code_t::out_of_memory_k, "No room for the JPEG decoder");
     expected_t decoded = decode_jpeg_(decoder, encoded, out);
-    tj3Destroy(decoder);
+    turbojpeg_().tjDestroy(decoder);
     return decoded;
 }
 

@@ -5,17 +5,19 @@
  *  @brief The verbs of @c types.h: outcomes, executors, arenas, the name tables and the
  *      library-wide probes, and the one call each executor holds at a time.
  *
- *  A deferred call on a caller-exclusive pool runs whole on the pool's thread 0, which forks the
- *  rest of the pool from inside its slice and ends the call there; every other call runs on its
- *  caller. Nothing waits in a table, so a wait, a drain or a free only waits.
+ *  A deferred call on a caller-exclusive pool is handed to the pool: its first thread runs the
+ *  sequential steps, forks each parallel step across the pool, and finishes the call. An encode on
+ *  one device may be finished by its stream, and every other call runs on the submitting thread.
+ *  Nothing waits in a table, so a wait, a drain or a free only waits.
  */
-#include <cassert> // `assert` - a callback freeing the executor running it
 #include <cstring> // `std::memcpy` - a listed device's name
 
+#include <concepts> // `std::same_as` - the Metal stream an arming takes
 #include <iterator> // `std::size` - the GPU vendors
 #include <memory>   // `std::unique_ptr` - a handle under construction
 #include <new>      // `std::nothrow`
 #include <span>     // `std::span` - the devices a VRAM executor names
+#include <utility>  // `std::exchange` - the holds a call's end lets go of
 
 #include "encoder_punned.hpp" // `entries_kit_of`, `vendor_of` - a listed device's description
 
@@ -24,13 +26,23 @@ using namespace unum::uform;
 
 #pragma region Executor Calls
 
-arena_hold_t uf::hold_arena(uform_arena_t arena, uform_outcome_t const* call) noexcept {
-    if (!arena) return arena_hold_t::retaken_k;
+uform_outcome_t uf::hold_arena(uform_arena_t arena, uform_outcome_t const* call) noexcept {
+    if (!arena) return {uform_status_success_k, nullptr};
     uform_outcome_t const* holder = nullptr;
     // Sequentially consistent, as an export opening re-reads the holder after its own count
-    if (fu::standard_atomic_ref<uform_outcome_t const*> {arena->holder}.compare_exchange_strong(holder, call))
-        return arena_hold_t::taken_k;
-    return holder == call ? arena_hold_t::retaken_k : arena_hold_t::refused_k;
+    if (!fu::standard_atomic_ref<uform_outcome_t const*> {arena->holder}.compare_exchange_strong(holder, call))
+        return {uform_status_contended_k, "The arena serves another call"};
+    // An export opened since the router's check sees the hold and backs out, or this load sees it
+    if (fu::standard_atomic_ref<util::u32_t> {arena->exports}.load())
+        return release_arena(arena, call),
+               uform_outcome_t {uform_status_contended_k, "An export of the arena's outputs is open"};
+    // Relaxed, as the arena hold's release and the export handshake order it for readers
+    fu::standard_atomic_ref<util::u64_t> {arena->generation}.fetch_add(1, std::memory_order_relaxed);
+    return {uform_status_success_k, nullptr};
+}
+
+bool uf::exported(uform_arena_t arena) noexcept {
+    return arena && fu::standard_atomic_ref<util::u32_t> {arena->exports}.load() != 0;
 }
 
 void uf::release_arena(uform_arena_t arena, uform_outcome_t const* call) noexcept {
@@ -41,14 +53,7 @@ void uf::release_arena(uform_arena_t arena, uform_outcome_t const* call) noexcep
 
 bool uf::take_call_claim(uform_executor_handle_t& executor) noexcept {
     fu::standard_atomic_ref<call_claim_t> claim {executor.holding_call.claim};
-    if (claim.exchange(call_claim_t::held_k, std::memory_order_acquire) != call_claim_t::free_k) return false;
-    // The last call's thread 0 may still be leaving the slice it ended that call in
-    if (delegates(executor)) executor.threads.unsafe_join(0);
-    return true;
-}
-
-void uf::record_status(uform_executor_t executor, uform_outcome_t const& recorded) noexcept {
-    executor->holding_call.recorded = recorded;
+    return claim.exchange(call_claim_t::held_k, std::memory_order_acquire) == call_claim_t::free_k;
 }
 
 bool uf::delegates(uform_executor_handle_t& executor) noexcept {
@@ -59,15 +64,89 @@ void uf::end_call(uform_executor_handle_t& executor) noexcept {
     holding_call_t& call = executor.holding_call;
     uform_outcome_t* const outcome = call.outcome;
     uform_outcome_t const recorded = call.recorded;
-    for (util::u32_t* const named : call.named_calls)
-        if (named) fu::standard_atomic_ref<util::u32_t> {*named}.fetch_sub(1, std::memory_order_release);
-    call.named_calls = {};
-    fu::standard_atomic_ref<void const*>(call.arguments).store(nullptr, std::memory_order_relaxed);
+    call.device_claim = std::monostate {};
+    release_arena(std::exchange(call.arena, nullptr), outcome);
+    std::array<fu::lifetime_t*, 4> const named = std::exchange(call.named_calls, {});
     fu::standard_atomic_ref<util::u64_t>(call.body_thread).store(0, std::memory_order_relaxed);
     call.delegated_arguments.emplace<std::monostate>();
-    // ! Past this store a waiter may free the executor; only the caller's outcome is touched after
+    // ! Past this store a waiter may free the executor; only the outcome and named lifetimes follow
     fu::standard_atomic_ref<call_claim_t> {call.claim}.store(call_claim_t::free_k, std::memory_order_release);
     propagate_error(recorded.status, outcome, recorded.message);
+    // Last, so a close waiting on a named handle returns only once the outcome is final
+    lower_named_calls(named);
+}
+
+/** Finishes the call holding the executor at @p context once its stream ran everything submitted,
+ *  clearing the outputs when @p device failed; atomic stores alone, as a stream callback may make
+ *  no driver call. */
+static void finish_from_stream(void* context, util::status_t device) noexcept {
+    uform_executor_handle_t& executor = *static_cast<uform_executor_handle_t*>(context);
+    holding_call_t& call = executor.holding_call;
+    if (device.failed()) {
+        call.recorded = {uform_status_device_k, device.note ? device.note : "The device failed the call"};
+        clear_held_outputs(call);
+    }
+    end_call(executor);
+}
+
+/** The CUDA and HIP callback finishing the call holding the executor at @p executor . */
+template <typename handle_type_, typename result_type_, result_type_ success_>
+static void stream_callback(handle_type_, result_type_ result, void* executor) noexcept {
+    finish_from_stream(executor, result == success_
+                                     ? util::status_t {}
+                                     : util::status_t {util::status_code_t::device_k, "The device failed the call"});
+}
+
+/** Attaches the callback finishing the call holding @p executor to @p lead , answering whether the
+ *  stream took it. */
+static bool arm(util::cuda_executor_t::stream_t& lead, uform_executor_handle_t& executor) noexcept {
+    auto const callback = &stream_callback<util::cuda_stream_handle_t, util::cuda_result_t, util::cuda_success_k>;
+    return lead.handle.api().stream_add_callback(lead.handle, callback, &executor, 0) == util::cuda_success_k;
+}
+static bool arm(util::hip_executor_t::stream_t& lead, uform_executor_handle_t& executor) noexcept {
+    auto const callback = &stream_callback<util::hip_stream_handle_t, util::hip_result_t, util::hip_success_k>;
+    return lead.handle.api().stream_add_callback(lead.handle, callback, &executor, 0) == util::hip_success_k;
+}
+
+/** Commits the open command buffer of @p lead with the handler finishing the call; a build without
+ *  Metal compiles no handler, and opens no Metal stream to arm. */
+template <typename stream_type_>
+    requires std::same_as<stream_type_, util::metal_executor_t::stream_t>
+static bool arm(stream_type_& lead, uform_executor_handle_t& executor) noexcept {
+    if constexpr (gpu_vendor_compiled(nk_cap_metal_k))
+        return lead.handle.commit_finishing(&finish_from_stream, &executor);
+    else return false;
+}
+
+uform_outcome_t uf::hand_to_stream(prepared_call_t const& prepared, uform_executor_handle_t& executor) noexcept {
+    return std::visit(
+        [&]<typename lead_type_>(lead_type_ lead) noexcept -> uform_outcome_t {
+            if constexpr (std::is_same_v<lead_type_, std::monostate>) return prepared.outcome;
+            else {
+                holding_call_t& call = executor.holding_call;
+                call.recorded = prepared.outcome;
+                fu::standard_atomic_ref<util::u64_t>(call.body_thread).store(0, std::memory_order_relaxed);
+                if (arm(*lead, executor)) return handed_to_stream_k; // the last touch of the executor
+                if (util::status_t const waited = lead->wait(); waited.failed()) {
+                    clear_held_outputs(call);
+                    return {uform_status_device_k, waited.note ? waited.note : "The device failed the call"};
+                }
+                return prepared.outcome;
+            }
+        },
+        prepared.lead);
+}
+
+bool uf::runs_holding_call(uform_executor_handle_t& executor) noexcept {
+    util::u64_t const current = fu::current_thread_id();
+    return current != 0 && fu::standard_atomic_ref<util::u64_t> {executor.holding_call.body_thread}.load(
+                               std::memory_order_relaxed) == current;
+}
+
+void uf::take_idle_claim(uform_executor_handle_t& executor) noexcept {
+    while (!take_call_claim(executor)) host_verbs().wait_while_claimed(&executor.holding_call.claim);
+    // The last call's first thread may still be leaving the slice it finished that call in
+    if (delegates(executor)) executor.threads.unsafe_join(0);
 }
 
 host_verbs_t const& uf::host_verbs() noexcept {
@@ -78,45 +157,19 @@ host_verbs_t const& uf::host_verbs() noexcept {
     return *picked;
 }
 
-bool uf::runs_holding_call(uform_executor_handle_t& executor) noexcept {
-    return fu::standard_atomic_ref<util::u64_t> {executor.holding_call.body_thread}.load(std::memory_order_relaxed) ==
-           fu::current_thread_id();
-}
-
-void uf::take_idle_claim(uform_executor_handle_t& executor) noexcept {
-    while (!take_call_claim(executor)) host_verbs().wait_while_claimed(&executor.holding_call.claim);
-}
-
-uform_arena_t uf::claim_arena(uform_arena_t arena, uform_executor_t executor, std::initializer_list<void const*> inputs,
-                              call_outcome_t& outcome) noexcept {
-    if (!arena) return propagate_error(uform_status_invalid_argument_k, outcome, "The arena must not be null"), nullptr;
+uform_outcome_t uf::rewind_arena(uform_arena_t arena, uform_executor_t executor,
+                                 std::initializer_list<void const*> inputs) noexcept {
+    if (!arena) return {uform_status_uninitialized_k, "The arena must not be null"};
     bool const arena_on_device = arena->executor && !std::holds_alternative<std::monostate>(arena->executor->device);
     if (arena_on_device && arena->executor != executor)
-        return propagate_error(uform_status_device_k, outcome,
-                               "A device arena serves calls on the executor that made it"),
-               nullptr;
+        return {uform_status_device_k, "A device arena serves calls on the executor that made it"};
     if (!arena_on_device && executor && !std::holds_alternative<std::monostate>(executor->device))
-        return propagate_error(uform_status_device_k, outcome, "Host pages serve no call computing on a GPU"), nullptr;
-    // A call on an executor took the arena at its entry, which checked the exports and advanced it
-    arena_hold_t const hold = hold_arena(arena, outcome.published());
-    if (hold == arena_hold_t::refused_k)
-        return propagate_error(uform_status_contended_k, outcome, "The arena serves another call"), nullptr;
-    if (hold == arena_hold_t::taken_k) {
-        // An export opened between the entry's check and the hold above sees the hold and backs
-        // out, or this load sees its count
-        if (fu::standard_atomic_ref<util::u32_t> {arena->exports}.load())
-            return propagate_error(uform_status_contended_k, outcome, "An export of the arena's outputs is open"),
-                   nullptr;
-        // Relaxed, as the arena hold's release and the export handshake order it for readers
-        fu::standard_atomic_ref<util::u64_t> {arena->generation}.fetch_add(1, std::memory_order_relaxed);
-    }
+        return {uform_status_device_k, "Host pages serve no call computing on a GPU"};
     for (void const* input : inputs)
         if (input && arena->chunks.contains(input))
-            return propagate_error(uform_status_invalid_argument_k, outcome,
-                                   "An input lies inside the arena it rewinds"),
-                   nullptr;
+            return {uform_status_invalid_argument_k, "An input lies inside the arena it rewinds"};
     arena->chunks.rewind();
-    return arena;
+    return {uform_status_success_k, nullptr};
 }
 
 util::status_t uf::reserve_arena(uform_arena_handle_t& arena, std::size_t bytes) noexcept {
@@ -174,13 +227,19 @@ static bool adopt_memory_domains(st::basic_vector<util::i32_t>& domains, uform_r
     return true;
 }
 
-/** Cores of the compute domains local to the NUMA nodes in @p domains . */
-static std::size_t cores_of(fu::topology_t const& topology, st::basic_vector<util::i32_t> const& domains) noexcept {
+/** The threads a pool spawned near @p memory_domains takes when its caller names none: seven
+ *  eighths of the cores of the compute domains nearest one of them, leaving the rest to the
+ *  system, or of the whole machine when none is listed, and one in a build without OS threads. */
+static std::size_t default_threads(fu::topology_t const& topology,
+                                   st::basic_vector<util::i32_t> const& memory_domains) noexcept {
+    if (!(fu::comptime_capabilities() & fu::capability_os_threads_k)) return 1;
+    if (memory_domains.empty()) return fu::default_threads_count(topology.logical_cores_count());
     std::size_t cores = 0;
     for (std::size_t compute = 0; compute != topology.compute_domains_count(); ++compute)
-        for (util::i32_t const domain : domains)
-            if (topology.memory_domain_near(compute) == domain) cores += topology.cores_in(compute);
-    return cores;
+        if (std::find(memory_domains.begin(), memory_domains.end(), topology.memory_domain_near(compute)) !=
+            memory_domains.end())
+            cores += topology.cores_in(compute);
+    return fu::default_threads_count(cores);
 }
 
 /** The NumKong vendor bit of @p vendor , which picks its residency, its ladder and its kit. */
@@ -298,6 +357,25 @@ static void release_device_chunks(executor_type_& gpus, chunked_arena_t& memory)
     }
 }
 
+/** Lets go of an arena of @p executor , releasing the executor under its claim, as a close does, if
+ *  it was the last arena of a closed one. */
+static void leave_executor(uform_executor_handle_t& executor) noexcept {
+    if (!executor.lifetime.leave_child()) return;
+    take_idle_claim(executor);
+    executor.release();
+    fu::standard_atomic_ref<call_claim_t> {executor.holding_call.claim}.store(call_claim_t::free_k,
+                                                                              std::memory_order_release);
+    executor.lifetime.settle();
+}
+
+/** Frees the memory of @p arena , host pages or its executor's device memory, leaving the shell. */
+static void release_arena_memory(uform_arena_handle_t& arena) noexcept {
+    uform_executor_t const executor = arena.executor;
+    if (!executor || std::holds_alternative<std::monostate>(executor->device)) util::release_host_pages(arena.chunks);
+    else std::visit([&](auto& gpus) noexcept { release_device_chunks(gpus, arena.chunks); }, executor->device);
+    arena.chunks.forget();
+}
+
 extern "C" {
 
 #pragma region Outcomes Executors and Arenas
@@ -309,7 +387,7 @@ UFORM_EXPORT uform_status_t uform_outcome_status(uform_outcome_t* outcome) {
 }
 
 UFORM_EXPORT void uform_gpu_devices(uform_gpu_devices_t* arguments) {
-    call_outcome_t outcome(arguments->outcome);
+    uform_outcome_t* const outcome = arguments->outcome;
     if (!arguments->devices_count)
         return propagate_error(uform_status_invalid_argument_k, outcome, "The count output must not be null"), void();
     if (arguments->devices_capacity && !arguments->devices)
@@ -333,7 +411,10 @@ UFORM_EXPORT void uform_gpu_devices(uform_gpu_devices_t* arguments) {
 }
 
 UFORM_EXPORT void uform_executor_for_ram(uform_executor_for_ram_t* arguments) {
-    call_outcome_t outcome(arguments->outcome);
+    uform_outcome_t* const outcome = arguments->outcome;
+    if (!arguments->executor)
+        return propagate_error(uform_status_invalid_argument_k, outcome, "The executor output must not be null"),
+               void();
     *arguments->executor = nullptr;
     auto [ceiling, pick_status] = pick_cpu_ceiling(arguments->cpu_class_ceiling);
     if (!pick_status)
@@ -347,12 +428,11 @@ UFORM_EXPORT void uform_executor_for_ram(uform_executor_for_ram_t* arguments) {
     executor->cpu_ceiling = ceiling;
     st::basic_vector<util::i32_t> memory_domains;
     if (!adopt_memory_domains(memory_domains, arguments->ram, topology, outcome)) return;
-    // Deferred calls run on the pool's own threads, the caller only coordinating
-    std::size_t const threads = arguments->threads ? arguments->threads
-                                                   : fu::default_threads_count(cores_of(topology, memory_domains));
-    auto [pool, pool_status] = util::spawn_pool<fu::pool_t>(
-        topology, threads, fu::caller_exclusive_k, forkunion_allowed_of(ceiling),
-        arguments->ram.memory_domains_count == 1 ? memory_domains[0] : util::no_memory_domain_k);
+    // Deferred calls are handed to the pool's own threads, the submitting thread only coordinating
+    fu_memory_domain_id_t const near_domain = memory_domains.size() == 1 ? memory_domains[0] : util::no_memory_domain_k;
+    std::size_t const threads = arguments->threads ? arguments->threads : default_threads(topology, memory_domains);
+    auto [pool, pool_status] = util::spawn_pool<fu::pool_t>(topology, threads, fu::caller_exclusive_k,
+                                                            forkunion_allowed_of(ceiling), near_domain);
     if (!pool_status) return propagate_error(pool_status.status_, outcome, "Failed to spawn the threads"), void();
     executor->threads = std::move(pool);
     executor->scratch_limit = arguments->scratch_limit;
@@ -361,7 +441,10 @@ UFORM_EXPORT void uform_executor_for_ram(uform_executor_for_ram_t* arguments) {
 }
 
 UFORM_EXPORT void uform_executor_for_vram(uform_executor_for_vram_t* arguments) {
-    call_outcome_t outcome(arguments->outcome);
+    uform_outcome_t* const outcome = arguments->outcome;
+    if (!arguments->executor)
+        return propagate_error(uform_status_invalid_argument_k, outcome, "The executor output must not be null"),
+               void();
     *arguments->executor = nullptr;
     uform_vram_options_t const& requested = arguments->vram;
     if (arguments->streams && !requested.devices_count)
@@ -402,10 +485,11 @@ UFORM_EXPORT void uform_executor_for_vram(uform_executor_for_vram_t* arguments) 
     executor->gpu_class = picked;
     st::basic_vector<util::i32_t> memory_domains;
     if (!adopt_memory_domains(memory_domains, arguments->ram, topology, outcome)) return;
-    // The caller is decoder 0: it stages, feeds the devices and waits, so calls finish on return
-    std::size_t const decoders = fu::default_threads_count(cores_of(topology, memory_domains));
+    // The caller is decoder 0: it stages and feeds the devices beside its pool
+    fu_memory_domain_id_t const near_domain = memory_domains.size() == 1 ? memory_domains[0] : util::no_memory_domain_k;
+    std::size_t const decoders = arguments->threads ? arguments->threads : default_threads(topology, memory_domains);
     auto [pool, pool_status] = util::spawn_pool<fu::pool_t>(topology, decoders, fu::caller_inclusive_k,
-                                                            forkunion_allowed_of(ceiling));
+                                                            forkunion_allowed_of(ceiling), near_domain);
     if (!pool_status) return propagate_error(pool_status.status_, outcome, "Failed to spawn the decoders"), void();
     executor->threads = std::move(pool);
     // Last, as it adopts the caller's streams only once every fallible step is behind
@@ -422,12 +506,15 @@ UFORM_EXPORT void uform_executor_for_vram(uform_executor_for_vram_t* arguments) 
 }
 
 UFORM_EXPORT void uform_executor_drain(uform_executor_drain_t* arguments) {
-    call_outcome_t outcome(arguments->outcome);
-    if (!arguments->executor) // runs every call to completion before returning, so nothing waits behind it
-        return propagate_error(uform_status_success_k, outcome, nullptr), void();
-    uform_executor_handle_t& executor = *arguments->executor;
+    uform_outcome_t* const outcome = arguments->outcome;
     if (arguments->mood != uform_mood_parked_k && arguments->mood != uform_mood_spinning_k)
         return propagate_error(uform_status_invalid_argument_k, outcome, "The mood names no value"), void();
+    // A null executor runs every call inline, so nothing waits behind it
+    if (!arguments->executor) return propagate_error(uform_status_success_k, outcome, nullptr), void();
+    uform_executor_handle_t& executor = *arguments->executor;
+    lifetime_call_t const call {executor.lifetime};
+    if (!call.entered())
+        return propagate_error(uform_status_uninitialized_k, outcome, "The executor was closed"), void();
     if (runs_holding_call(executor))
         return propagate_error(uform_status_contended_k, outcome, "A callback cannot drain the executor running it"),
                void();
@@ -446,16 +533,23 @@ UFORM_EXPORT void uform_executor_drain(uform_executor_drain_t* arguments) {
     propagate_error(uform_status_success_k, outcome, nullptr);
 }
 
-UFORM_EXPORT uform_status_t uform_executor_free(uform_executor_t executor) {
-    if (!executor) return uform_status_success_k;
-    assert(!runs_holding_call(*executor) && "A callback cannot free the executor running it");
-    // A refusal never waits: the count is read before the claim
-    if (fu::standard_atomic_ref<util::u32_t> {executor->arenas}.load(std::memory_order_acquire) != 0)
-        return uform_status_contended_k;
-    take_idle_claim(*executor); // never released: the executor dies holding it
-    // Each stream record drains its stream, frees its scratch with its device bound, then closes
+UFORM_EXPORT void uform_executor_close(uform_executor_t executor) {
+    if (!executor) return;
+    bool const releases = executor->lifetime.close();
+    // Later calls take the claim, read the executor closed and give it back
+    take_idle_claim(*executor);
+    if (releases) {
+        executor->release();
+        executor->lifetime.settle();
+    }
+    fu::standard_atomic_ref<call_claim_t> {executor->holding_call.claim}.store(call_claim_t::free_k,
+                                                                               std::memory_order_release);
+}
+
+UFORM_EXPORT void uform_executor_free(uform_executor_t executor) {
+    if (!executor) return;
+    uform_executor_close(executor);
     delete executor;
-    return uform_status_success_k;
 }
 
 /* Overloads need C++ linkage, which GCC enforces even on static functions inside `extern "C"`. */
@@ -531,11 +625,15 @@ static uform_status_t follow_foreign_(util::metal_executor_t::stream_t&, void*, 
 } // extern "C++"
 
 UFORM_EXPORT void uform_executor_stream(uform_executor_stream_t* arguments) {
-    call_outcome_t outcome(arguments->outcome);
-    if (!arguments->executor || !arguments->stream)
-        return propagate_error(uform_status_invalid_argument_k, outcome, "The executor and output must not be null"),
-               void();
+    uform_outcome_t* const outcome = arguments->outcome;
+    if (!arguments->executor)
+        return propagate_error(uform_status_uninitialized_k, outcome, "The executor must not be null"), void();
+    if (!arguments->stream)
+        return propagate_error(uform_status_invalid_argument_k, outcome, "The stream output must not be null"), void();
     *arguments->stream = nullptr;
+    lifetime_call_t const call {arguments->executor->lifetime};
+    if (!call.entered())
+        return propagate_error(uform_status_uninitialized_k, outcome, "The executor was closed"), void();
     std::visit(
         [&]<typename executor_type_>(executor_type_& gpus) noexcept {
             if constexpr (std::is_same_v<executor_type_, std::monostate>)
@@ -550,12 +648,16 @@ UFORM_EXPORT void uform_executor_stream(uform_executor_stream_t* arguments) {
 }
 
 UFORM_EXPORT void uform_executor_follow(uform_executor_follow_t* arguments) {
-    call_outcome_t outcome(arguments->outcome);
-    if (!arguments->executor || !arguments->event == !arguments->stream)
-        return propagate_error(uform_status_invalid_argument_k, outcome,
-                               "A non-null executor and exactly one of an event and a stream"),
+    uform_outcome_t* const outcome = arguments->outcome;
+    if (!arguments->executor)
+        return propagate_error(uform_status_uninitialized_k, outcome, "The executor must not be null"), void();
+    if (!arguments->event == !arguments->stream)
+        return propagate_error(uform_status_invalid_argument_k, outcome, "Exactly one of an event and a stream"),
                void();
     uform_executor_handle_t& executor = *arguments->executor;
+    lifetime_call_t const call {executor.lifetime};
+    if (!call.entered())
+        return propagate_error(uform_status_uninitialized_k, outcome, "The executor was closed"), void();
     // The wait queues on a stream a call may drive, so it holds the executor as a call does
     if (!take_call_claim(executor))
         return propagate_error(uform_status_contended_k, outcome, "Another call holds the executor"), void();
@@ -577,9 +679,12 @@ UFORM_EXPORT void uform_executor_follow(uform_executor_follow_t* arguments) {
 }
 
 UFORM_EXPORT void uform_executor_accepts(uform_executor_accepts_t* arguments) {
-    call_outcome_t outcome(arguments->outcome);
+    uform_outcome_t* const outcome = arguments->outcome;
     if (!arguments->executor)
-        return propagate_error(uform_status_invalid_argument_k, outcome, "The executor must not be null"), void();
+        return propagate_error(uform_status_uninitialized_k, outcome, "The executor must not be null"), void();
+    lifetime_call_t const call {arguments->executor->lifetime};
+    if (!call.entered())
+        return propagate_error(uform_status_uninitialized_k, outcome, "The executor was closed"), void();
     uform_status_t const accepted = std::visit(
         [&]<typename executor_type_>(executor_type_& gpus) noexcept {
             if constexpr (std::is_same_v<executor_type_, std::monostate>) return uform_status_unsupported_k;
@@ -591,38 +696,43 @@ UFORM_EXPORT void uform_executor_accepts(uform_executor_accepts_t* arguments) {
 }
 
 UFORM_EXPORT void uform_arena_init(uform_arena_init_t* arguments) {
-    call_outcome_t outcome(arguments->outcome);
+    uform_outcome_t* const outcome = arguments->outcome;
+    if (!arguments->arena)
+        return propagate_error(uform_status_invalid_argument_k, outcome, "The arena output must not be null"), void();
     *arguments->arena = nullptr;
     // A VRAM executor lands outputs on its first stream's device, any other on the host
     uform_executor_t const executor = arguments->executor;
-    uform_arena_t const arena = new (std::nothrow) uform_arena_handle_t {{}, executor};
-    if (!arena) return propagate_error(uform_status_out_of_memory_k, outcome, "Failed to allocate the arena"), void();
-    // Every arena made with an executor counts, RAM included
-    util::u32_t constexpr most_k = (std::numeric_limits<util::u32_t>::max)();
-    if (executor && fu::atomic_fetch_add_if_at_most(fu::standard_atomic_ref<util::u32_t> {executor->arenas}, 1u, most_k,
-                                                    std::memory_order_acq_rel) == most_k)
-        return delete arena, propagate_error(uform_status_overflow_k, outcome, "The executor counts too many arenas"),
+    // The executor counts the arena, so its release waits for the arena's free
+    if (executor && !executor->lifetime.enter_child()) {
+        bool const closed = executor->lifetime.closed();
+        return propagate_error(closed ? uform_status_uninitialized_k : uform_status_overflow_k, outcome,
+                               closed ? "The executor was closed" : "The executor holds the most arenas"),
                void();
+    }
+    uform_arena_t const arena = new (std::nothrow) uform_arena_handle_t {{}, executor};
+    if (!arena) {
+        if (executor) leave_executor(*executor);
+        return propagate_error(uform_status_out_of_memory_k, outcome, "Failed to allocate the arena"), void();
+    }
     *arguments->arena = arena;
     propagate_error(uform_status_success_k, outcome, nullptr);
 }
 
-UFORM_EXPORT uform_status_t uform_arena_free(uform_arena_t arena) {
-    if (!arena) return uform_status_success_k;
-    host_verbs().wait_named_calls(&arena->named_calls);
-    if (fu::standard_atomic_ref<util::u32_t> {arena->exports}.load()) return uform_status_contended_k;
-    uform_executor_t const executor = arena->executor;
-    if (!executor || std::holds_alternative<std::monostate>(executor->device)) util::release_host_pages(arena->chunks);
-    else std::visit([&](auto& gpus) noexcept { release_device_chunks(gpus, arena->chunks); }, executor->device);
-    arena->chunks.forget();
+UFORM_EXPORT void uform_arena_close(uform_arena_t arena) {
+    if (!arena || !arena->lifetime.close()) return;
+    release_arena_memory(*arena);
+    arena->lifetime.settle();
+}
+
+UFORM_EXPORT void uform_arena_free(uform_arena_t arena) {
+    if (!arena) return;
+    if (arena->lifetime.close()) release_arena_memory(*arena);
+    if (arena->executor) leave_executor(*arena->executor);
     delete arena;
-    // Last, as the memory went back through the executor
-    if (executor) fu::standard_atomic_ref<util::u32_t> {executor->arenas}.fetch_sub(1, std::memory_order_release);
-    return uform_status_success_k;
 }
 
 UFORM_EXPORT uform_status_t uform_arena_export_open(uform_arena_t arena) {
-    if (!arena) return uform_status_invalid_argument_k;
+    if (!arena || arena->lifetime.closed()) return uform_status_uninitialized_k;
     fu::standard_atomic_ref<util::u32_t> exports {arena->exports};
     util::u32_t open = exports.load();
     do
@@ -648,9 +758,9 @@ UFORM_EXPORT uint64_t uform_arena_generation(uform_arena_t arena) {
 }
 
 UFORM_EXPORT void uform_arena_describe(uform_arena_describe_t* arguments) {
-    call_outcome_t outcome(arguments->outcome);
+    uform_outcome_t* const outcome = arguments->outcome;
     if (!arguments->arena)
-        return propagate_error(uform_status_invalid_argument_k, outcome, "The arena must not be null"), void();
+        return propagate_error(uform_status_uninitialized_k, outcome, "The arena must not be null"), void();
     if (!arguments->description)
         return propagate_error(uform_status_invalid_argument_k, outcome, "The description must not be null"), void();
     *arguments->description = {uform_residency_ram_k, -1, uform_gpu_vendor_unknown_k, -1, uform_host_access_readable_k};

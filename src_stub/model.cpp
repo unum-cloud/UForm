@@ -18,9 +18,12 @@
 
 using namespace unum::uform;
 
-/** Refuses a quantization the engine does not run its blocks in, or that this build left out. */
+/** Refuses a quantization the enum never names, one the engine does not run its blocks in, or one
+ *  this build left out. */
 static bool reject_quantization(uform_scalar_t quantization, uform_outcome_t* outcome) {
-    return reject_if(quantization != uform_scalar_bf16_k && quantization != uform_scalar_e4m3_k,
+    return reject_if(!names_scalar(quantization), uform_status_invalid_argument_k, "The quantization names no value",
+                     outcome) ||
+           reject_if(quantization != uform_scalar_bf16_k && quantization != uform_scalar_e4m3_k,
                      uform_status_unsupported_k, "Blocks run in bf16 or e4m3 only", outcome) ||
            reject_if(!encoder_dtype_compiled(quantization), uform_status_unsupported_k,
                      "This build's UFORM_ENCODER_DTYPES leaves the dtype out", outcome);
@@ -113,7 +116,8 @@ void uform_model_load_vram_buffer(uform_model_load_vram_buffer_t* arguments) {
 void uform_model_describe(uform_model_describe_t* arguments) {
     if (through_executor<uform_model_describe>(arguments)) return;
     deferred_outcome_t outcome(arguments->outcome);
-    if (reject_if(!arguments->model, uform_status_uninitialized_k, "The model must not be null", outcome)) return;
+    if (reject_if(missing(arguments->model), uform_status_uninitialized_k, "The model is null or closed", outcome))
+        return;
     if (reject_if(!arguments->description, uform_status_invalid_argument_k, "The description must not be null",
                   outcome))
         return;
@@ -124,6 +128,15 @@ void uform_model_describe(uform_model_describe_t* arguments) {
                                model.memory_usage,
                                uform_cpu_class_serial_k,
                                uform_gpu_class_unknown_k};
+}
+
+/** Refuses later calls naming @p model and waits out those running; the stand-in holds nothing more
+ *  to release. */
+void uform_model_close(uform_model_t model) {
+    if (!model) return;
+    if (model->lifetime.close<serial_waiter_t, serial_atomic_ref>())
+        model->lifetime.settle<serial_waiter_t, serial_atomic_ref>();
+    wait_for_calls_using(model);
 }
 
 void uform_model_free(uform_model_t model) {

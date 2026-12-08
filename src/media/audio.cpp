@@ -20,14 +20,112 @@ extern "C" {
 #include <libswresample/swresample.h> // vendor-boundary: `swr_*`, `SwrContext`
 }
 
+#include "uform/utilities/blocking_files.hpp" // `shared_library_t` — FFmpeg opened at first use
 #include "uform/media/audio.hpp"
+
+static_assert(LIBAVFORMAT_VERSION_MAJOR == 62 && LIBAVCODEC_VERSION_MAJOR == 62 && LIBAVUTIL_VERSION_MAJOR == 60 &&
+                  LIBSWRESAMPLE_VERSION_MAJOR == 6,
+              "The struct layouts read here and the sonames opened are FFmpeg 8's");
 
 namespace um = unum::uform::media;
 namespace util = unum::uform::utilities;
 using namespace um;
 using util::bytes_view_t;
 using util::i64_t;
+using util::shared_library_t;
 using util::u8_t;
+
+/** FFmpeg 8's entries this file calls, resolved from the system's libraries at first use; empty
+ *  where any of them is absent. */
+struct audio_libav_t {
+    AVFormatContext* (*avformat_alloc_context)() = nullptr;
+    int (*avformat_open_input)(AVFormatContext**, char const*, AVInputFormat const*, AVDictionary**) = nullptr;
+    int (*avformat_find_stream_info)(AVFormatContext*, AVDictionary**) = nullptr;
+    void (*avformat_close_input)(AVFormatContext**) = nullptr;
+    int (*av_read_frame)(AVFormatContext*, AVPacket*) = nullptr;
+    AVIOContext* (*avio_alloc_context)(unsigned char*, int, int, void*, int (*)(void*, u8_t*, int),
+                                       int (*)(void*, u8_t const*, int), i64_t (*)(void*, i64_t, int)) = nullptr;
+    void (*avio_context_free)(AVIOContext**) = nullptr;
+    AVCodec const* (*avcodec_find_decoder)(AVCodecID) = nullptr;
+    AVCodecContext* (*avcodec_alloc_context3)(AVCodec const*) = nullptr;
+    void (*avcodec_free_context)(AVCodecContext**) = nullptr;
+    int (*avcodec_open2)(AVCodecContext*, AVCodec const*, AVDictionary**) = nullptr;
+    int (*avcodec_send_packet)(AVCodecContext*, AVPacket const*) = nullptr;
+    int (*avcodec_receive_frame)(AVCodecContext*, AVFrame*) = nullptr;
+    int (*avcodec_parameters_to_context)(AVCodecContext*, AVCodecParameters const*) = nullptr;
+    AVPacket* (*av_packet_alloc)() = nullptr;
+    void (*av_packet_free)(AVPacket**) = nullptr;
+    void (*av_packet_unref)(AVPacket*) = nullptr;
+    void* (*av_malloc)(std::size_t) = nullptr;
+    void (*av_free)(void*) = nullptr;
+    void (*av_freep)(void*) = nullptr;
+    AVFrame* (*av_frame_alloc)() = nullptr;
+    void (*av_frame_free)(AVFrame**) = nullptr;
+    void (*av_frame_unref)(AVFrame*) = nullptr;
+    void (*av_channel_layout_default)(AVChannelLayout*, int) = nullptr;
+    int (*av_channel_layout_copy)(AVChannelLayout*, AVChannelLayout const*) = nullptr;
+    void (*av_channel_layout_uninit)(AVChannelLayout*) = nullptr;
+    int (*swr_alloc_set_opts2)(SwrContext**, AVChannelLayout const*, AVSampleFormat, int, AVChannelLayout const*,
+                               AVSampleFormat, int, int, void*) = nullptr;
+    int (*swr_init)(SwrContext*) = nullptr;
+    int (*swr_convert)(SwrContext*, u8_t* const*, int, u8_t const* const*, int) = nullptr;
+    void (*swr_free)(SwrContext**) = nullptr;
+
+    explicit operator bool() const noexcept { return swr_free != nullptr; }
+
+    static audio_libav_t load() noexcept {
+        shared_library_t format, codec, utility, resample;
+        for (char const* name : {"libavformat.so.62", "libavformat.62.dylib"}) // vendor-boundary
+            if ((format = shared_library_t::open(name))) break;
+        for (char const* name : {"libavcodec.so.62", "libavcodec.62.dylib"}) // vendor-boundary
+            if ((codec = shared_library_t::open(name))) break;
+        for (char const* name : {"libavutil.so.60", "libavutil.60.dylib"}) // vendor-boundary
+            if ((utility = shared_library_t::open(name))) break;
+        for (char const* name : {"libswresample.so.6", "libswresample.6.dylib"}) // vendor-boundary
+            if ((resample = shared_library_t::open(name))) break;
+        audio_libav_t api;
+        bool const resolved = format.resolve("avformat_alloc_context", api.avformat_alloc_context) &&
+                              format.resolve("avformat_open_input", api.avformat_open_input) &&
+                              format.resolve("avformat_find_stream_info", api.avformat_find_stream_info) &&
+                              format.resolve("avformat_close_input", api.avformat_close_input) &&
+                              format.resolve("av_read_frame", api.av_read_frame) &&
+                              format.resolve("avio_alloc_context", api.avio_alloc_context) &&
+                              format.resolve("avio_context_free", api.avio_context_free) &&
+                              codec.resolve("avcodec_find_decoder", api.avcodec_find_decoder) &&
+                              codec.resolve("avcodec_alloc_context3", api.avcodec_alloc_context3) &&
+                              codec.resolve("avcodec_free_context", api.avcodec_free_context) &&
+                              codec.resolve("avcodec_open2", api.avcodec_open2) &&
+                              codec.resolve("avcodec_send_packet", api.avcodec_send_packet) &&
+                              codec.resolve("avcodec_receive_frame", api.avcodec_receive_frame) &&
+                              codec.resolve("avcodec_parameters_to_context", api.avcodec_parameters_to_context) &&
+                              codec.resolve("av_packet_alloc", api.av_packet_alloc) &&
+                              codec.resolve("av_packet_free", api.av_packet_free) &&
+                              codec.resolve("av_packet_unref", api.av_packet_unref) &&
+                              utility.resolve("av_malloc", api.av_malloc) && utility.resolve("av_free", api.av_free) &&
+                              utility.resolve("av_freep", api.av_freep) &&
+                              utility.resolve("av_frame_alloc", api.av_frame_alloc) &&
+                              utility.resolve("av_frame_free", api.av_frame_free) &&
+                              utility.resolve("av_frame_unref", api.av_frame_unref) &&
+                              utility.resolve("av_channel_layout_default", api.av_channel_layout_default) &&
+                              utility.resolve("av_channel_layout_copy", api.av_channel_layout_copy) &&
+                              utility.resolve("av_channel_layout_uninit", api.av_channel_layout_uninit) &&
+                              resample.resolve("swr_alloc_set_opts2", api.swr_alloc_set_opts2) &&
+                              resample.resolve("swr_init", api.swr_init) &&
+                              resample.resolve("swr_convert", api.swr_convert) &&
+                              resample.resolve("swr_free", api.swr_free);
+        return resolved ? api : audio_libav_t {};
+    }
+};
+
+/** FFmpeg's entries, loaded once by the first caller. */
+[[nodiscard]] static audio_libav_t const& libav_() noexcept {
+    static audio_libav_t const api = audio_libav_t::load();
+    return api;
+}
+
+/** Why a clip cannot decode where FFmpeg 8 is absent. */
+inline constexpr char const* audio_libraries_missing_k =
+    "Audio decoding needs FFmpeg 8: libavformat.so.62, libavcodec.so.62, libavutil.so.60 and libswresample.so.6";
 
 /** Working buffer size of the custom @c AVIOContext ; FFmpeg's own 32 KB default. */
 inline constexpr std::size_t audio_avio_buffer_bytes_k = 32u * 1024u;
@@ -111,14 +209,14 @@ struct audio_decoder_ {
     int audio_stream_index = -1;
 
     ~audio_decoder_() noexcept {
-        if (frame != nullptr) av_frame_free(&frame);
-        if (packet != nullptr) av_packet_free(&packet);
-        if (resampler != nullptr) swr_free(&resampler);
-        if (decoder != nullptr) avcodec_free_context(&decoder);
-        if (format != nullptr) avformat_close_input(&format);
+        if (frame != nullptr) libav_().av_frame_free(&frame);
+        if (packet != nullptr) libav_().av_packet_free(&packet);
+        if (resampler != nullptr) libav_().swr_free(&resampler);
+        if (decoder != nullptr) libav_().avcodec_free_context(&decoder);
+        if (format != nullptr) libav_().avformat_close_input(&format);
         if (avio != nullptr) {
-            if (avio->buffer != nullptr) av_freep(&avio->buffer);
-            avio_context_free(&avio);
+            if (avio->buffer != nullptr) libav_().av_freep(&avio->buffer);
+            libav_().avio_context_free(&avio);
         }
     }
 };
@@ -135,25 +233,26 @@ struct audio_decoder_ {
  */
 [[nodiscard]] static status_t open_audio_(bytes_view_t encoded, u32_t sample_rate, audio_decoder_& session) noexcept {
     session.reader = audio_memory_reader_t {encoded, 0u};
-    u8_t* avio_buffer = static_cast<u8_t*>(av_malloc(audio_avio_buffer_bytes_k));
+    u8_t* avio_buffer = static_cast<u8_t*>(libav_().av_malloc(audio_avio_buffer_bytes_k));
     if (avio_buffer == nullptr) return {status_code_t::out_of_memory_k, "No room for the AVIO buffer"};
-    session.avio = avio_alloc_context(avio_buffer, static_cast<int>(audio_avio_buffer_bytes_k), 0, &session.reader,
-                                      &audio_memory_read_, nullptr, &audio_memory_seek_);
+    session.avio = libav_().avio_alloc_context(avio_buffer, static_cast<int>(audio_avio_buffer_bytes_k), 0,
+                                               &session.reader, &audio_memory_read_, nullptr, &audio_memory_seek_);
     if (session.avio == nullptr) {
-        av_free(avio_buffer);
+        libav_().av_free(avio_buffer);
         return {status_code_t::out_of_memory_k, "No room for the AVIO context"};
     }
     session.avio->seekable = AVIO_SEEKABLE_NORMAL; // advertise the seek callback so probing demuxers can rewind
-    AVFormatContext* format = avformat_alloc_context();
+    AVFormatContext* format = libav_().avformat_alloc_context();
     if (format == nullptr) return {status_code_t::out_of_memory_k, "No room for the format context"};
     format->pb = session.avio;
     format->flags |= AVFMT_FLAG_CUSTOM_IO;
     // On failure `avformat_open_input` frees `format` itself, so the session adopts it only once
     // it is open.
-    if (avformat_open_input(&format, nullptr, nullptr, nullptr) < 0)
+    if (libav_().avformat_open_input(&format, nullptr, nullptr, nullptr) < 0)
         return {status_code_t::io_k, "Demuxer could not open the clip"};
     session.format = format;
-    if (avformat_find_stream_info(session.format, nullptr) < 0) return {status_code_t::io_k, "Stream info unreadable"};
+    if (libav_().avformat_find_stream_info(session.format, nullptr) < 0)
+        return {status_code_t::io_k, "Stream info unreadable"};
 
     for (unsigned stream_index = 0; stream_index != session.format->nb_streams; ++stream_index)
         if (session.format->streams[stream_index]->codecpar->codec_type == AVMEDIA_TYPE_AUDIO) {
@@ -163,38 +262,38 @@ struct audio_decoder_ {
     if (session.audio_stream_index < 0) return {status_code_t::invalid_argument_k, "No audio stream in the clip"};
 
     AVStream* audio_stream = session.format->streams[session.audio_stream_index];
-    AVCodec const* codec = avcodec_find_decoder(audio_stream->codecpar->codec_id);
+    AVCodec const* codec = libav_().avcodec_find_decoder(audio_stream->codecpar->codec_id);
     if (codec == nullptr) return {status_code_t::unsupported_k, "No decoder for the audio codec"};
-    session.decoder = avcodec_alloc_context3(codec);
+    session.decoder = libav_().avcodec_alloc_context3(codec);
     if (session.decoder == nullptr) return {status_code_t::out_of_memory_k, "No room for the decoder context"};
-    if (avcodec_parameters_to_context(session.decoder, audio_stream->codecpar) < 0 ||
-        avcodec_open2(session.decoder, codec, nullptr) < 0)
+    if (libav_().avcodec_parameters_to_context(session.decoder, audio_stream->codecpar) < 0 ||
+        libav_().avcodec_open2(session.decoder, codec, nullptr) < 0)
         return {status_code_t::io_k, "Decoder could not be opened"};
 
     AVChannelLayout output_layout {};
-    av_channel_layout_default(&output_layout, 1);
+    libav_().av_channel_layout_default(&output_layout, 1);
     AVChannelLayout input_layout {}; // the copy below uninitializes its destination first, so it must not be garbage
     if (session.decoder->ch_layout.nb_channels > 0) {
-        if (av_channel_layout_copy(&input_layout, &session.decoder->ch_layout) < 0) {
-            av_channel_layout_uninit(&output_layout);
+        if (libav_().av_channel_layout_copy(&input_layout, &session.decoder->ch_layout) < 0) {
+            libav_().av_channel_layout_uninit(&output_layout);
             return {status_code_t::io_k, "Channel layout copy failed"};
         }
     }
     else
-        av_channel_layout_default(&input_layout, audio_stream->codecpar->ch_layout.nb_channels > 0
-                                                     ? audio_stream->codecpar->ch_layout.nb_channels
-                                                     : 1);
+        libav_().av_channel_layout_default(&input_layout, audio_stream->codecpar->ch_layout.nb_channels > 0
+                                                              ? audio_stream->codecpar->ch_layout.nb_channels
+                                                              : 1);
 
-    int const resampler_built = swr_alloc_set_opts2(
+    int const resampler_built = libav_().swr_alloc_set_opts2(
         &session.resampler, &output_layout, AV_SAMPLE_FMT_FLT, static_cast<int>(sample_rate), &input_layout,
         session.decoder->sample_fmt, session.decoder->sample_rate, 0, nullptr);
-    av_channel_layout_uninit(&input_layout);
-    av_channel_layout_uninit(&output_layout);
-    if (resampler_built < 0 || swr_init(session.resampler) < 0)
+    libav_().av_channel_layout_uninit(&input_layout);
+    libav_().av_channel_layout_uninit(&output_layout);
+    if (resampler_built < 0 || libav_().swr_init(session.resampler) < 0)
         return {status_code_t::io_k, "Resampler could not be built"};
 
-    session.packet = av_packet_alloc();
-    session.frame = av_frame_alloc();
+    session.packet = libav_().av_packet_alloc();
+    session.frame = libav_().av_frame_alloc();
     if (session.packet == nullptr || session.frame == nullptr)
         return {status_code_t::out_of_memory_k, "No room for the packet and frame"};
     return status_code_t::success_k;
@@ -229,7 +328,8 @@ static bool feed_(SwrContext* resampler, u8_t const* const* input, int input_sam
     if (cursor.outcome != status_code_t::success_k || cursor.written >= capacity) return false;
     int const room = static_cast<int>(capacity - cursor.written);
     u8_t* output_planes[1] = {swr_plane_(out.data() + cursor.written)};
-    int const converted = swr_convert(resampler, output_planes, room, input, input != nullptr ? input_samples : 0);
+    int const converted = libav_().swr_convert(resampler, output_planes, room, input,
+                                               input != nullptr ? input_samples : 0);
     if (converted < 0) {
         cursor.outcome = {status_code_t::io_k, "Resampler conversion failed"};
         return false;
@@ -242,14 +342,14 @@ static bool feed_(SwrContext* resampler, u8_t const* const* input, int input_sam
  *  the clip is full. */
 static void receive_frames_(audio_decoder_& session, f32r1_span_t out, resample_cursor_t& cursor) noexcept {
     while (cursor.outcome == status_code_t::success_k && cursor.written < out.extent(0)) {
-        int const received = avcodec_receive_frame(session.decoder, session.frame);
+        int const received = libav_().avcodec_receive_frame(session.decoder, session.frame);
         if (received == AVERROR(EAGAIN) || received == AVERROR_EOF) break;
         if (received < 0) {
             cursor.outcome = {status_code_t::io_k, "Decoder could not produce a frame"};
             break;
         }
         feed_(session.resampler, session.frame->extended_data, session.frame->nb_samples, out, cursor);
-        av_frame_unref(session.frame);
+        libav_().av_frame_unref(session.frame);
     }
 }
 
@@ -257,6 +357,7 @@ expected_t um::decode_audio(bytes_view_t encoded, u32_t sample_rate, f32r1_span_
     std::size_t const samples = out.extent(0);
     std::fill(out.data(), out.data() + samples, 0.0f);
     if (encoded.empty()) return expected_t::fail(status_code_t::invalid_argument_k, "Empty audio clip");
+    if (!libav_()) return expected_t::fail(status_code_t::unsupported_k, audio_libraries_missing_k);
     if (sample_rate == 0)
         return expected_t::fail(status_code_t::invalid_argument_k, "Audio sample rate must be nonzero");
 
@@ -266,18 +367,18 @@ expected_t um::decode_audio(bytes_view_t encoded, u32_t sample_rate, f32r1_span_
 
     resample_cursor_t cursor;
     while (cursor.outcome == status_code_t::success_k && cursor.written < samples) {
-        int const read = av_read_frame(session.format, session.packet);
+        int const read = libav_().av_read_frame(session.format, session.packet);
         if (read == AVERROR_EOF) break;
         if (read < 0) {
             cursor.outcome = {status_code_t::io_k, "Demuxer could not read a packet"};
             break;
         }
         if (session.packet->stream_index != session.audio_stream_index) {
-            av_packet_unref(session.packet);
+            libav_().av_packet_unref(session.packet);
             continue;
         }
-        int const sent = avcodec_send_packet(session.decoder, session.packet);
-        av_packet_unref(session.packet);
+        int const sent = libav_().avcodec_send_packet(session.decoder, session.packet);
+        libav_().av_packet_unref(session.packet);
         if (sent < 0 && sent != AVERROR(EAGAIN)) {
             cursor.outcome = {status_code_t::io_k, "Decoder rejected a packet"};
             break;
@@ -288,7 +389,7 @@ expected_t um::decode_audio(bytes_view_t encoded, u32_t sample_rate, f32r1_span_
     // Flush the decoder's tail frames, then drain the resampler's delay line — mandatory for codecs
     // (MP3, AAC) that hold priming or look-ahead samples.
     if (cursor.outcome == status_code_t::success_k) {
-        avcodec_send_packet(session.decoder, nullptr);
+        libav_().avcodec_send_packet(session.decoder, nullptr);
         receive_frames_(session, out, cursor);
     }
     while (feed_(session.resampler, nullptr, 0, out, cursor)) {}
@@ -302,24 +403,25 @@ expected_t um::decode_audio(bytes_view_t encoded, u32_t sample_rate, f32r1_span_
 expected_t um::resample_mono(std::span<f32_t const> samples, u32_t from_rate, u32_t to_rate,
                              f32r1_span_t out) noexcept {
     std::fill(out.data(), out.data() + out.extent(0), 0.0f);
+    if (!libav_()) return expected_t::fail(status_code_t::unsupported_k, audio_libraries_missing_k);
     if (from_rate == 0 || to_rate == 0)
         return expected_t::fail(status_code_t::invalid_argument_k, "resample rates must be nonzero ({} → {})",
                                 from_rate, to_rate);
     AVChannelLayout mono {};
-    av_channel_layout_default(&mono, 1);
+    libav_().av_channel_layout_default(&mono, 1);
     SwrContext* resampler = nullptr;
-    int const built = swr_alloc_set_opts2(&resampler, &mono, AV_SAMPLE_FMT_FLT, static_cast<int>(to_rate), &mono,
-                                          AV_SAMPLE_FMT_FLT, static_cast<int>(from_rate), 0, nullptr);
-    av_channel_layout_uninit(&mono);
-    if (built < 0 || swr_init(resampler) < 0) {
-        swr_free(&resampler);
+    int const built = libav_().swr_alloc_set_opts2(&resampler, &mono, AV_SAMPLE_FMT_FLT, static_cast<int>(to_rate),
+                                                   &mono, AV_SAMPLE_FMT_FLT, static_cast<int>(from_rate), 0, nullptr);
+    libav_().av_channel_layout_uninit(&mono);
+    if (built < 0 || libav_().swr_init(resampler) < 0) {
+        libav_().swr_free(&resampler);
         return expected_t::fail(status_code_t::io_k, "resampler setup failed ({} → {})", from_rate, to_rate);
     }
     resample_cursor_t cursor;
     u8_t const* const input[1] = {swr_plane_(samples.data())};
     feed_(resampler, input, static_cast<int>(samples.size()), out, cursor);
     while (feed_(resampler, nullptr, 0, out, cursor)) {}
-    swr_free(&resampler);
+    libav_().swr_free(&resampler);
     if (cursor.outcome != status_code_t::success_k)
         return expected_t::fail(cursor.outcome, "resample failed after {} samples", cursor.written);
     return {};

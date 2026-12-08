@@ -103,12 +103,14 @@ for (size_t shard = 0; shard != 4; ++shard) { // one executor per shard, each ru
 for (size_t shard = 0; shard != 4; ++shard) uform_outcome_wait(&outcomes[shard]);
 ```
 
-### Inclusive and Exclusive Executors
+### Where Calls Run
 
-The threads of an executor either include the thread that calls it or work without it.
-A caller-inclusive pool needs its caller as one of its threads, so a deferred call on it runs at submission and is final when it returns.
-A caller-exclusive pool has threads of its own: a deferred call returns as soon as the pool's thread 0 takes it, and that thread runs the call, forks included, and stores the status.
-`uform_executor_for_ram` and `uform_executor_for_vram` spawn caller-exclusive pools wherever the build has threads, and WebAssembly's single thread is inclusive.
+A call that runs inline runs its sequential host steps on the submitting thread, joins its parallel host steps, waits for any device work, and returns with the call final; the submitting thread contributes its own slice when the pool is caller-inclusive.
+A deferred call on a RAM executor is handed to the pool, whose first worker runs the sequential steps and forks and joins each parallel step.
+A deferred call may return before its outcome is final.
+A call without an executor, or any call in a build without OS threads, runs inline: the submitting thread runs every step and returns with the call final.
+On a VRAM executor the submitting thread runs the sequential host steps and submits the device work; for a verb whose documentation says its stream finishes it, a completion callback publishes the final outcome, and every other VRAM verb waits for its device and returns with the call final.
+Read the outcome through `uform_outcome_status` or `uform_outcome_wait` before using any output.
 Because a deferred call needs nobody to drive it, one thread can keep several executors busy, here across UForm, USearch and UStore, by only reading status words:
 
 ```c
@@ -124,6 +126,13 @@ while (uform_outcome_status(text_encode.outcome) == uform_status_deferred_k ||
     prepare_next_batch();
 ```
 
+### Close and Free
+
+`uform_model_close` and `uform_trainer_close` wait out the calls already naming the handle, then release everything it holds at once: a model's weights and device memory, a trainer's optimizer state, device buffers, threads and a mesh of its own.
+What remains is a small shell that answers `uform_status_uninitialized_k` to every later call naming it, and `NULL` or a second close does nothing.
+Close exists for bindings whose references are shared, where the last reference may die long after the caller is done with the handle; C, C++ and Rust may call the `_free` alone.
+Every `_free` returns nothing, accepts `NULL`, closes the handle first if no close did, and expects its children freed before it: arenas, meshes and trainers before their executor, trainers before their mesh.
+
 ## Executors
 
 An executor owns what a call runs on but a model does not: host threads or device streams, activation scratch, and the pinned buffer staging passes through.
@@ -132,7 +141,7 @@ An executor owns what a call runs on but a model does not: host threads or devic
   Its `scratch_limit` caps each thread's scratch, past which a call answers `uform_status_out_of_memory_k`, and zero lets scratch grow to the largest batch.
 - `uform_executor_for_vram` opens one stream on every device of its `uform_vram_options_t`, named by their position in `uform_gpu_devices`, beside host threads for the decoding the devices cannot do, and adopts the caller's `streams` instead when given, one per named device, destroying them in `uform_executor_free`; `NULL` devices drive every listed device of the first vendor with a known class.
 - `uform_executor_drain` waits until no call holds the executor, then holds it as a call would, so a call submitted meanwhile finishes `uform_status_contended_k`, while its devices go idle and it applies the `uform_mood_t` its threads keep until the next call: parked sleeps in the kernel, spinning keeps polling.
-- `uform_executor_free` waits the same way, releases what the executor owns and leaves what the caller owns untouched; it answers `uform_status_contended_k`, freeing nothing, while an arena made with it lives.
+- `uform_executor_free` waits the same way, releases what the executor owns and leaves what the caller owns untouched; free every arena, trainer and mesh made with it first.
 
 ```c
 int32_t const nodes[] = {0}, devices[] = {0, 1};
@@ -276,7 +285,7 @@ printf("%zu dimensions on %s\n", description.dimensions, uform_gpu_class_name(de
 
 Training is GPU-only.
 `uform_mesh_bootstrap` joins this process to a run once, through files in a directory every host sees, and after it processes talk only over NVLink and InfiniBand.
-The mesh is the process-wide half of the transport, made by the caller and held by every trainer made over it, so the mesh and its trainers are freed in any order; `uform_mesh_describe` reports the topology every process agreed on, its multimem tier, and the `gpu_class` every GPU of the run dispatches as, the best class its devices load under the executor's ceiling.
+The mesh is the process-wide half of the transport, made by the caller and freed after every trainer made over it; `uform_mesh_describe` reports the topology every process agreed on, its multimem tier, and the `gpu_class` every GPU of the run dispatches as, the best class its devices load under the executor's ceiling.
 Every process bootstraps with the same count, multicast extent, directory, job and GPU class, or the call reports `uform_status_config_mismatch_k`.
 
 `uform_trainer_init_vram` makes a trainer on a VRAM executor, owning one replica of the tower per device, its gradients, the Adafactor moments, the reconstruction heads and the learnable temperatures.

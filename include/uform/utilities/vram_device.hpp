@@ -263,9 +263,12 @@ concept a_gpu_executor = a_gpu_stream<typename executor_type_::stream_t> &&
                              { executor.wait() } -> std::same_as<status_t>;
                          };
 
-static_assert(a_gpu_executor<cuda_executor_t>);
-static_assert(a_gpu_executor<hip_executor_t>);
-static_assert(a_gpu_executor<metal_executor_t>);
+static_assert(a_gpu_executor<cuda_executor_t>,
+              "VRAM calls drive the CUDA executor through the verbs every vendor shares");
+static_assert(a_gpu_executor<hip_executor_t>,
+              "VRAM calls drive the HIP executor through the verbs every vendor shares");
+static_assert(a_gpu_executor<metal_executor_t>,
+              "VRAM calls drive the Metal executor through the verbs every vendor shares");
 
 /** Whichever vendor's executor a VRAM call runs on, or none. */
 using gpu_executor_t = std::variant<std::monostate, cuda_executor_t, hip_executor_t, metal_executor_t>;

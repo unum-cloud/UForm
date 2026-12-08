@@ -3,22 +3,23 @@
  *  @author Ash Vardanian
  *  @date October 17, 2026
  *  @brief What every verb of the C interface shares: the outcome and progress crossings, the
- *      executor and arena handles, and the one entry every verb's call takes.
+ *      executor and arena handles, and the one router every verb's call takes.
  *
  *  Each verb file includes this, so one verb reads the same in every header it implements. An
- *  executor runs one call at a time: an eager one on its caller, a deferred one on its own pool's
- *  thread 0, which forks the rest of the pool from inside its slice, so nothing waits in a table.
+ *  executor runs one call at a time. A blocking call, or any call on a VRAM executor, runs its
+ *  sequential steps on the submitting thread; a deferred call on a RAM executor is handed to the
+ *  pool, whose first thread runs it and forks the rest of the pool from inside its slice, so
+ *  nothing waits in a table. A body may leave its device work on one stream, which then finishes
+ *  the call for it.
  *
- *  Every verb opens the same way:
+ *  Every verb routes its arguments to a body answering what the call reached:
  *
  *  @code{.cpp}
- *  UFORM_EXPORT void uform_text_encode(uform_text_encode_t *arguments) {
- *      if (submitted<uform_text_encode>(arguments)) return;
- *      call_outcome_t outcome(*arguments);
- *      uform_arena_t const arena = claim_arena(arguments->arena, arguments->executor, {inputs}, outcome);
- *      if (!arena) return;
+ *  static prepared_call_t serve_text_encode(uform_text_encode_t& arguments) noexcept {
  *      // ...
  *  }
+ *
+ *  UFORM_EXPORT void uform_text_encode(uform_text_encode_t* arguments) { route<&serve_text_encode>(arguments); }
  *  @endcode
  */
 #pragma once
@@ -34,7 +35,7 @@
 #include <forkunion/atomics.hpp>      // `fu::standard_atomic_ref` & kin - the classes' atomic references
 #include <forkunion/capabilities.hpp> // `fu::x86_pause_t`, `fu::arm64_wfet_t` & waiter kin
 #include <forkunion/forkunion.hpp>    // `fu::pool_t`, `fu::topology_t`
-#include <forkunion/locks.hpp>        // `fu::spin_mutex_t` - the executors' holds
+#include <forkunion/locks.hpp>        // `fu::spin_mutex_t` - the executors' holds, `fu::lifetime_t`
 #include <forkunion/topology.hpp>     // `fu::current_thread_id` - the thread running an executor's call
 #include <forkunion/types.hpp>        // `fu::wait_capped_k`
 #include <numkong/capabilities.h>     // `nk_capability_t`, `nk_stream_t`
@@ -108,7 +109,8 @@ enum class cpu_class_t : util::u32_t {
 };
 
 static_assert(uform_cpu_class_serial_k == 1 && uform_cpu_class_monoversioned_k == 2 &&
-              uform_cpu_class_ibm_power10_k == 18);
+                  uform_cpu_class_ibm_power10_k == 18,
+              "Bindings pass CPU classes as plain integers, so the C enum's values never move");
 
 /** The GPU classes of @c uform_gpu_class_t as the engine names them, with the same values. */
 enum class gpu_class_t : util::u32_t {
@@ -145,6 +147,14 @@ inline constexpr uform_gpu_class_t gpu_classes_k[] {
     uform_gpu_class_nvidia_blackwell_k, uform_gpu_class_nvidia_blackwellrtx_k, uform_gpu_class_nvidia_rubin_k,
     uform_gpu_class_amd_cdna3_k,        uform_gpu_class_amd_cdna4_k,           uform_gpu_class_amd_cdna5_k,
     uform_gpu_class_apple_metal7_k,     uform_gpu_class_apple_metal9_k,        uform_gpu_class_apple_metal10_k,
+};
+
+/** Every scalar the C enum names, in value order; a value outside it is an invalid argument, while
+ *  a listed one a verb cannot take is unsupported. */
+inline constexpr uform_scalar_t scalars_k[] {
+    uform_scalar_unknown_k, uform_scalar_f64_k,  uform_scalar_f32_k,  uform_scalar_bf16_k, uform_scalar_f16_k,
+    uform_scalar_e5m2_k,    uform_scalar_e4m3_k, uform_scalar_e3m2_k, uform_scalar_e2m3_k, uform_scalar_i8_k,
+    uform_scalar_i4x2_k,    uform_scalar_i32_k,  uform_scalar_u8_k,   uform_scalar_u4x2_k, uform_scalar_u1x8_k,
 };
 
 /** Whether @p table lists @p value. */
@@ -697,10 +707,14 @@ consteval std::size_t compiled_rungs(gpu_ladder<classes_...>) noexcept {
 }
 
 #if UFORM_TARGET_MONOVERSIONED
-static_assert(compiled_rungs(cpu_ladder_t {}) <= 1);
-static_assert(compiled_rungs(nvidia_ladder_t {}) <= 1);
-static_assert(compiled_rungs(amd_ladder_t {}) <= 1);
-static_assert(compiled_rungs(apple_ladder_t {}) <= 1);
+static_assert(compiled_rungs(cpu_ladder_t {}) <= 1,
+              "A monoversioned build compiles one CPU class, so the ladder never chooses");
+static_assert(compiled_rungs(nvidia_ladder_t {}) <= 1,
+              "A monoversioned build compiles one NVIDIA class, so the ladder never chooses");
+static_assert(compiled_rungs(amd_ladder_t {}) <= 1,
+              "A monoversioned build compiles one AMD class, so the ladder never chooses");
+static_assert(compiled_rungs(apple_ladder_t {}) <= 1,
+              "A monoversioned build compiles one Apple class, so the ladder never chooses");
 #endif
 
 /** Whether the build compiled the units of @p vendor , as CMake told the dispatch unit through
@@ -808,9 +822,6 @@ struct host_verbs_t {
 
     /** Returns once no call holds the executor whose claim is @p claim . */
     void (*wait_while_claimed)(call_claim_t const* claim) noexcept;
-
-    /** Returns once no executor call names the handle whose count is @p named_calls . */
-    void (*wait_named_calls)(util::u32_t const* named_calls) noexcept;
 };
 
 /** The host verbs one class unit compiles, defined in @c encoder_specializations.hpp , which the
@@ -860,10 +871,10 @@ host_verbs_t const& host_verbs() noexcept;
     }
 }
 
-/** Marks @p outcome as running; no waiter watches for this store, so it is relaxed. The C layer is
- *  compiled once at the baseline, so its shared words go through the standard reference, which
- *  every class's waiter reads. */
-inline void propagate_pending(uform_outcome_t* outcome) noexcept {
+/** Marks @p outcome deferred until its call is final; no waiter watches for this store, so it is
+ *  relaxed. The C layer is compiled once at the baseline, so its shared words go through the
+ *  standard reference, which every class's waiter reads. */
+inline void publish_deferred(uform_outcome_t* outcome) noexcept {
     outcome->message = nullptr;
     fu::standard_atomic_ref<uform_status_t> {outcome->status}.store(uform_status_deferred_k, std::memory_order_relaxed);
 }
@@ -1127,220 +1138,140 @@ using deferred_arguments_t = std::variant<                                      
     uform_mesh_bootstrap_t, uform_trainer_init_vram_t, uform_trainer_step_t, uform_trainer_save_t //
     >;
 
+/** The stream a body leaves its call's device work on, which then finishes the call, or none
+ *  when the body finished it. */
+using lead_stream_t = std::variant<std::monostate, util::cuda_executor_t::stream_t*, util::hip_executor_t::stream_t*,
+                                   util::metal_executor_t::stream_t*>;
+
+/** The outcome of a body path that never reported, which finishes its call rather than hang its
+ *  waiters. */
+inline constexpr uform_outcome_t unreported_k {uform_status_internal_k, "The call finished without reporting a status"};
+
+/** What @ref hand_to_stream answers for a call its stream finishes. */
+inline constexpr uform_outcome_t handed_to_stream_k {uform_status_deferred_k, "The stream finishes the call"};
+
+/** What a body answers: a final outcome, or a lead stream the router hands the call to once the
+ *  body unwound. */
+struct prepared_call_t {
+    uform_outcome_t outcome = unreported_k;
+    lead_stream_t lead;
+};
+
 /** The one call that holds an executor, from its claim to its end. */
 struct holding_call_t {
 
     /** Taken by an exchange at the entry, released by a store just before the status. */
     call_claim_t claim = call_claim_t::free_k;
 
-    /** The holding call's arguments; meeting them again, the entry runs the verb's body. */
-    void const* arguments = nullptr;
-
-    /** A delegated call's copy of its arguments, which outlives the caller's structure. */
+    /** The call's arguments: a delegated call's copy, served on the pool's first thread, as the
+     *  caller's structure may die first, and an inline call's, through which a failing stream
+     *  clears the outputs. */
     deferred_arguments_t delegated_arguments;
 
     /** The caller's outcome, published last. */
     uform_outcome_t* outcome = nullptr;
 
-    /** The status the verb body recorded, which @ref end_call publishes. */
-    uform_outcome_t recorded {uform_status_internal_k, "The call finished without reporting a status"};
+    /** The status the body answered, which @ref end_call publishes. */
+    uform_outcome_t recorded = unreported_k;
 
-    /** The counts of the handles the call names besides its executor, raised at the entry,
-     *  lowered at its end. */
-    std::array<util::u32_t*, 4> named_calls {};
+    /** The arena the call holds, let go of at its end; null for none. */
+    uform_arena_t arena = nullptr;
 
-    /** The identity of the thread running the body: an eager call's caller, or a delegated one's
-     *  pool thread 0; zero outside the body. */
+    /** The lifetimes of the handles the call names besides its executor, entered at the entry,
+     *  left at its end. */
+    std::array<fu::lifetime_t*, 4> named_calls {};
+
+    /** The GPU executor's own claim an encode took, released at the end its stream may reach. */
+    std::variant<std::monostate, util::cuda_executor_t::claim_t, util::hip_executor_t::claim_t,
+                 util::metal_executor_t::claim_t>
+        device_claim;
+
+    /** The identity of the thread running the body: the submitting thread, or the pool's first
+     *  thread for a call handed to the pool; zero outside the body. */
     alignas(sizeof(util::u64_t)) util::u64_t body_thread = 0;
 };
 
 /** Lets go of @p arena when the call whose published outcome is @p call holds it. */
 void release_arena(uform_arena_t arena, uform_outcome_t const* call) noexcept;
 
-/** How a call stands with an arena it names: refused by another holder, newly taken, or taken
- *  before by itself. */
-enum class arena_hold_t { refused_k, taken_k, retaken_k };
+/** Whether an export of @p arena 's outputs is open; a null arena has none. */
+bool exported(uform_arena_t arena) noexcept;
 
-/** Holds @p arena for the call whose published outcome is @p call ; a null arena holds nothing,
- *  left for the verb to refuse, and has no generation to advance. */
-arena_hold_t hold_arena(uform_arena_t arena, uform_outcome_t const* call) noexcept;
+/** Holds @p arena for the call whose published outcome is @p call , advancing it once, or refuses
+ *  one another call holds or an export opened since the router's check; a null arena holds
+ *  nothing, left for the verb to refuse. */
+uform_outcome_t hold_arena(uform_arena_t arena, uform_outcome_t const* call) noexcept;
 
-/** Takes @p executor for one call, once its pool's thread 0 left the last call's slice; false while
- *  another call holds it. */
+/** A call inside a handle's lifetime from its construction to the end of its scope; refused once
+ *  the handle is closed. */
+class lifetime_call_t {
+    fu::lifetime_t* lifetime_;
+
+  public:
+    explicit lifetime_call_t(fu::lifetime_t& lifetime) noexcept : lifetime_(lifetime.enter() ? &lifetime : nullptr) {}
+    lifetime_call_t(lifetime_call_t const&) = delete;
+    lifetime_call_t& operator=(lifetime_call_t const&) = delete;
+    ~lifetime_call_t() noexcept {
+        if (lifetime_) lifetime_->leave();
+    }
+
+    /** Whether the handle was open, so the call may go on. */
+    bool entered() const noexcept { return lifetime_ != nullptr; }
+};
+
+/** Takes @p executor for one call; false while another call holds it. */
 bool take_call_claim(uform_executor_handle_t& executor) noexcept;
 
-/** Whether a caller-exclusive pool backs @p executor , running deferred calls on its threads. */
+/** Whether a caller-exclusive pool backs @p executor , so a deferred call is handed to the pool's
+ *  first thread. */
 bool delegates(uform_executor_handle_t& executor) noexcept;
 
-/** Keeps @p recorded , the body's status, for @ref end_call to publish. */
-void record_status(uform_executor_t executor, uform_outcome_t const& recorded) noexcept;
-
-/** Ends the call holding @p executor : the named counts, the claim, then the status. */
+/** Finishes the call holding @p executor : the device claim, the arena, the named counts, the
+ *  executor's claim, then the status. */
 void end_call(uform_executor_handle_t& executor) noexcept;
 
-/** Arguments naming a model, an arena, a mesh or a trainer whose count the call raises; outputs for
- *  handles a call creates, and handles this build never defines, hold no count. */
-template <typename arguments_type_>
-concept a_model_naming_call = requires(arguments_type_& arguments) { arguments.model->named_calls; };
-template <typename arguments_type_>
-concept an_arena_naming_call = requires(arguments_type_& arguments) { arguments.arena->named_calls; };
-template <typename arguments_type_>
-concept a_mesh_naming_call = requires(arguments_type_& arguments) { arguments.mesh->named_calls; };
-template <typename arguments_type_>
-concept a_trainer_naming_call = requires(arguments_type_& arguments) { arguments.trainer->named_calls; };
+/**
+ *  @brief Hands the call holding @p executor to the lead stream @p prepared names, answering
+ *      @ref handed_to_stream_k , or the outcome @p prepared reached when it names none.
+ *
+ *  Nothing may touch the call or @p executor once this answers @ref handed_to_stream_k , as the
+ *  stream may already have finished the call. A stream refusing the callback is waited on here,
+ *  with the outputs cleared on failure as the callback would.
+ */
+uform_outcome_t hand_to_stream(prepared_call_t const& prepared, uform_executor_handle_t& executor) noexcept;
 
-/** Marks the calling thread as the one running @p call 's body. */
-inline void hold_body(holding_call_t& call) noexcept {
-    fu::standard_atomic_ref<util::u64_t>(call.body_thread).store(fu::current_thread_id(), std::memory_order_relaxed);
-}
+/** Clears the outputs of the call holding @p call through its held copy, as a stream finishing it
+ *  with a failure must, the caller's structure having died since. */
+void clear_held_outputs(holding_call_t& call) noexcept;
+
+/** Arguments naming a model, an arena, a mesh or a trainer whose lifetime the call enters; outputs
+ *  for handles a call creates, and handles this build never defines, enter none. */
+template <typename arguments_type_>
+concept a_model_naming_call = requires(arguments_type_& arguments) { arguments.model->lifetime; };
+template <typename arguments_type_>
+concept an_arena_naming_call = requires(arguments_type_& arguments) { arguments.arena->lifetime; };
+template <typename arguments_type_>
+concept a_mesh_naming_call = requires(arguments_type_& arguments) { arguments.mesh->lifetime; };
+template <typename arguments_type_>
+concept a_trainer_naming_call = requires(arguments_type_& arguments) { arguments.trainer->lifetime; };
 
 /** Whether the calling thread runs the body of the call holding @p executor . */
 bool runs_holding_call(uform_executor_handle_t& executor) noexcept;
 
-/** Takes the claim of @p executor once no call holds it, joining the slice the last call's thread 0
- *  may still be leaving, so the caller alone joins, parks or frees its pool. */
+/** Takes the claim of @p executor once no call holds it, then joins the slice the last call's
+ *  first thread may still be leaving, so the caller alone joins, parks or frees its pool. */
 void take_idle_claim(uform_executor_handle_t& executor) noexcept;
 
 /**
- *  @brief Every verb's entry: claims the call's executor and runs its body, answering true once the
- *      call needs nothing more from the verb.
+ *  @brief Checks that @p arena , which the router holds, may serve a call on @p executor reading
+ *      @p inputs , and rewinds it, freeing the previous call's outputs.
  *
- *  A blocking call, or one on a pool that needs its caller, runs its body here; a deferred one on a
- *  caller-exclusive pool runs it on the pool's thread 0. The body is the same verb meeting its own
- *  arguments again, which answers false so the verb runs. A call with no executor answers false at
- *  once and is final when it returns.
+ *  Refuses a null arena as @c uform_status_uninitialized_k , and host pages named by a VRAM
+ *  executor, device memory named by another executor than the one that made it, and an input of
+ *  @p inputs still inside it.
  */
-template <auto verb_, typename arguments_type_>
-bool submitted(arguments_type_* arguments) noexcept {
-    // Dependent, so the handle's members resolve at instantiation
-    auto* const executor = arguments->executor;
-    if (!executor) return false;
-    // Any thread compares while the claim holder writes, so both sides go through the reference
-    if (arguments ==
-        fu::standard_atomic_ref<void const*>(executor->holding_call.arguments).load(std::memory_order_relaxed))
-        return false;
-    if constexpr (an_arena_naming_call<arguments_type_>)
-        if (arguments->arena && fu::standard_atomic_ref<util::u32_t> {arguments->arena->exports}.load())
-            return propagate_error(uform_status_contended_k, arguments->outcome,
-                                   "An export of the arena's outputs is open"),
-                   true;
-    if (!take_call_claim(*executor))
-        return propagate_error(uform_status_contended_k, arguments->outcome, "Another call holds the executor"), true;
-    if constexpr (an_arena_naming_call<arguments_type_>) {
-        arena_hold_t const hold = hold_arena(arguments->arena, arguments->outcome);
-        // An export opened since the check above sees the hold and backs out, or this load sees it
-        bool const exported = hold == arena_hold_t::taken_k &&
-                              fu::standard_atomic_ref<util::u32_t> {arguments->arena->exports}.load() != 0;
-        if (hold == arena_hold_t::refused_k || exported) {
-            if (exported) release_arena(arguments->arena, arguments->outcome);
-            fu::standard_atomic_ref<call_claim_t> {executor->holding_call.claim}.store(call_claim_t::free_k,
-                                                                                       std::memory_order_release);
-            return propagate_error(
-                       uform_status_contended_k, arguments->outcome,
-                       exported ? "An export of the arena's outputs is open" : "The arena serves another call"),
-                   true;
-        }
-        // Relaxed, as the arena hold's release and the export handshake order it for readers
-        if (hold == arena_hold_t::taken_k)
-            fu::standard_atomic_ref<util::u64_t> {arguments->arena->generation}.fetch_add(1, std::memory_order_relaxed);
-    }
-    auto& call = executor->holding_call;
-    call.outcome = arguments->outcome;
-    call.recorded = {uform_status_internal_k, "The call finished without reporting a status"};
-    std::size_t named = 0;
-    auto const name = [&](auto* handle) noexcept {
-        if (!handle) return;
-        fu::standard_atomic_ref<util::u32_t> {handle->named_calls}.fetch_add(1, std::memory_order_relaxed);
-        call.named_calls[named++] = &handle->named_calls;
-    };
-    if constexpr (a_model_naming_call<arguments_type_>) name(arguments->model);
-    if constexpr (an_arena_naming_call<arguments_type_>) name(arguments->arena);
-    if constexpr (a_mesh_naming_call<arguments_type_>) name(arguments->mesh);
-    if constexpr (a_trainer_naming_call<arguments_type_>) name(arguments->trainer);
-    propagate_pending(arguments->outcome); // before the body or the dispatch, never after
-    if (arguments->completion != uform_completion_deferred_k || !delegates(*executor)) {
-        fu::standard_atomic_ref<void const*>(call.arguments).store(arguments, std::memory_order_relaxed);
-        hold_body(call);
-        verb_(arguments);
-        return end_call(*executor), true;
-    }
-    auto& copy = call.delegated_arguments.template emplace<arguments_type_>(*arguments);
-    fu::standard_atomic_ref<void const*>(call.arguments).store(&copy, std::memory_order_relaxed);
-    using executor_handle_t = std::remove_pointer_t<decltype(arguments->executor)>;
-    // Thread 0 runs the whole call in its slice, forking the rest of the pool as it goes
-    fu_for_threads_t const delegated_body = [](fu_lambda_context_t context, std::size_t thread, std::size_t) noexcept {
-        if (thread) return;
-        auto& held = *static_cast<executor_handle_t*>(context);
-        hold_body(held.holding_call);
-        verb_(std::get_if<arguments_type_>(&held.holding_call.delegated_arguments));
-        end_call(held);
-    };
-    // A local token: thread 0 may end the call, and a waiter free the executor, before it lands
-    fu_generation_t generation = 0;
-    if (fu::failed(executor->threads.unsafe_for_threads(delegated_body, executor, generation))) {
-        // No body runs to let go of the arena the entry took
-        if constexpr (an_arena_naming_call<arguments_type_>) release_arena(arguments->arena, arguments->outcome);
-        call.recorded = {uform_status_contended_k, "The executor's threads run another dispatch"}, end_call(*executor);
-    }
-    return true;
-}
-
-/**
- *  @brief A verb's outcome while it runs: every step records into a private one, and the end lets
- *      go of the arena before the status leaves.
- *
- *  Declared first in a verb, it unwinds last. Without an executor it publishes the status itself.
- *  With one it hands the status to @ref end_call, which publishes it once the executor is free, so
- *  a waiter that sees it final may reuse the arena and the executor at once. A path that forgot to
- *  report finishes @c uform_status_internal_k rather than hanging its waiters.
- */
-class call_outcome_t {
-  public:
-    /** For the verbs that take no executor. */
-    explicit call_outcome_t(uform_outcome_t* published) noexcept : published_(published) {
-        propagate_pending(published_);
-    }
-
-    /** For a verb's call, whose executor, when it names one, publishes the status. */
-    template <typename arguments_type_>
-    explicit call_outcome_t(arguments_type_ const& arguments) noexcept
-        : published_(arguments.outcome), executor_(arguments.executor) {
-        if constexpr (an_arena_naming_call<arguments_type_>) arena_ = arguments.arena;
-        if (!executor_) propagate_pending(published_);
-    }
-
-    ~call_outcome_t() noexcept {
-        release_arena(arena_, published_);
-        if (executor_) record_status(executor_, recorded_);
-        else propagate_error(recorded_.status, published_, recorded_.message);
-    }
-    call_outcome_t(call_outcome_t const&) = delete;
-    call_outcome_t& operator=(call_outcome_t const&) = delete;
-
-    /** The private record every step reports into. */
-    operator uform_outcome_t*() noexcept { return &recorded_; }
-
-    /** The caller's outcome, which identifies the call holding an arena. */
-    [[nodiscard]] uform_outcome_t const* published() const noexcept { return published_; }
-
-  private:
-    uform_outcome_t* published_;
-    uform_executor_t executor_ = nullptr;
-    uform_arena_t arena_ = nullptr;
-    uform_outcome_t recorded_ {uform_status_internal_k, "The call finished without reporting a status"};
-};
-
-/**
- *  @brief Holds @p arena for the call @p outcome tracks and rewinds it, freeing the
- *      previous call's outputs.
- *  @return The arena, or null once @p outcome records why not.
- *
- *  Refuses a null arena, host pages named by a VRAM executor, device memory named by another
- *  executor than the one that made it, an arena another call holds, and an input of @p inputs
- *  still inside it.
- */
-uform_arena_t claim_arena(uform_arena_t arena, uform_executor_t executor, std::initializer_list<void const*> inputs,
-                          call_outcome_t& outcome) noexcept;
+uform_outcome_t rewind_arena(uform_arena_t arena, uform_executor_t executor,
+                             std::initializer_list<void const*> inputs) noexcept;
 
 /**
  *  @brief Makes room in @p arena for allocations of @p bytes , as their footprints sum: host
@@ -1355,6 +1286,167 @@ util::status_t reserve_arena(uform_arena_handle_t& arena, std::size_t bytes) noe
 
 #pragma endregion Deferred Calls
 
+#pragma region Router
+
+/** The arena @p call names, null for a verb naming none. */
+template <typename call_type_>
+uform_arena_t arena_of(call_type_ const& call) noexcept {
+    if constexpr (an_arena_naming_call<call_type_>) return call.arena;
+    else return nullptr;
+}
+
+/** Leaves every lifetime @ref raise_named_calls entered, on any thread, a stream callback's too. */
+inline void lower_named_calls(std::array<fu::lifetime_t*, 4> const& named) noexcept {
+    for (fu::lifetime_t* const lifetime : named)
+        if (lifetime) lifetime->leave();
+}
+
+/** Enters @p lifetime into the first empty entry of @p named , answering false once closed. */
+inline bool enter_named(fu::lifetime_t& lifetime, std::array<fu::lifetime_t*, 4>& named) noexcept {
+    if (!lifetime.enter()) return false;
+    std::size_t position = 0;
+    while (named[position]) ++position;
+    named[position] = &lifetime;
+    return true;
+}
+
+/** Enters the lifetime of every handle @p call names besides its executor into @p named , for
+ *  @ref lower_named_calls , or none at all, answering false, when one of them was closed. */
+template <typename call_type_>
+bool raise_named_calls(call_type_ const& call, std::array<fu::lifetime_t*, 4>& named) noexcept {
+    bool entered = true;
+    if constexpr (a_model_naming_call<call_type_>) entered = !call.model || enter_named(call.model->lifetime, named);
+    if constexpr (an_arena_naming_call<call_type_>)
+        entered = entered && (!call.arena || enter_named(call.arena->lifetime, named));
+    if constexpr (a_mesh_naming_call<call_type_>)
+        entered = entered && (!call.mesh || enter_named(call.mesh->lifetime, named));
+    if constexpr (a_trainer_naming_call<call_type_>)
+        entered = entered && (!call.trainer || enter_named(call.trainer->lifetime, named));
+    if (!entered) lower_named_calls(std::exchange(named, {}));
+    return entered;
+}
+
+/** A copy of @p call naming none of its models, trainers or arenas that were closed, so the body
+ *  refuses each as a null one and clears the outputs it names. */
+template <typename call_type_>
+call_type_ without_closed_handles(call_type_ call) noexcept {
+    if constexpr (a_model_naming_call<call_type_>)
+        if (call.model && call.model->lifetime.closed()) call.model = nullptr;
+    if constexpr (a_trainer_naming_call<call_type_>)
+        if (call.trainer && call.trainer->lifetime.closed()) call.trainer = nullptr;
+    if constexpr (an_arena_naming_call<call_type_>)
+        if (call.arena && call.arena->lifetime.closed()) call.arena = nullptr;
+    return call;
+}
+
+/** Runs @p call on the submitting thread without an executor: enters the named counts, holds its
+ *  arena, serves it, lets go of the arena, publishes, then lets go of the named counts. */
+template <auto serve_, typename call_type_>
+void run_alone(call_type_* call) noexcept {
+    uform_outcome_t* const outcome = call->outcome;
+    uform_arena_t const arena = arena_of(*call);
+    std::array<fu::lifetime_t*, 4> named {};
+    if (!raise_named_calls(*call, named)) {
+        call_type_ refused = without_closed_handles(*call);
+        uform_outcome_t const answered = serve_(refused).outcome;
+        return propagate_error(answered.status, outcome, answered.message), void();
+    }
+    if (uform_outcome_t const refused = hold_arena(arena, outcome); refused.status != uform_status_success_k) {
+        lower_named_calls(named);
+        return propagate_error(refused.status, outcome, refused.message), void();
+    }
+    publish_deferred(outcome);
+    uform_outcome_t const served = serve_(*call).outcome;
+    release_arena(arena, outcome);
+    propagate_error(served.status, outcome, served.message);
+    lower_named_calls(named);
+}
+
+/** Serves on the pool's first thread the copy of the call holding the executor at @p context ,
+ *  then finishes it, unless its stream does; the other threads return at once, free for the forks
+ *  the call makes. */
+template <auto serve_, typename call_type_, typename executor_handle_type_ = uform_executor_handle_t>
+void serve_delegated(fu_lambda_context_t context, std::size_t thread, std::size_t) noexcept {
+    if (thread) return;
+    executor_handle_type_& executor = *static_cast<executor_handle_type_*>(context);
+    holding_call_t& holding = executor.holding_call;
+    fu::standard_atomic_ref<util::u64_t>(holding.body_thread).store(fu::current_thread_id(), std::memory_order_relaxed);
+    prepared_call_t const prepared = serve_(*std::get_if<call_type_>(&holding.delegated_arguments));
+    uform_outcome_t const served = hand_to_stream(prepared, executor);
+    if (served.status == uform_status_deferred_k) return;
+    holding.recorded = served;
+    end_call(executor);
+}
+
+/**
+ *  @brief Every verb's entry: claims the executor and arena of @p call , then runs it inline, hands
+ *      it to the pool, or hands it to the stream its body names.
+ *
+ *  A blocking call, or one on an executor whose threads need their caller, runs its body on the
+ *  submitting thread; a deferred one on a caller-exclusive pool is handed to the pool's first
+ *  thread. A call without an executor runs alone and is final when it returns. The executor's
+ *  handle is a parameter only so its members, defined past this namespace, resolve on use.
+ */
+template <auto serve_, typename call_type_, typename executor_handle_type_ = uform_executor_handle_t>
+void route(call_type_* call) noexcept {
+    uform_outcome_t* const outcome = call->outcome;
+    uform_arena_t const arena = arena_of(*call);
+    if (exported(arena))
+        return propagate_error(uform_status_contended_k, outcome, "An export of the arena's outputs is open"), void();
+    executor_handle_type_* const executor = call->executor;
+    if (!executor) return run_alone<serve_>(call);
+    holding_call_t& holding = executor->holding_call;
+    if (!take_call_claim(*executor))
+        return propagate_error(uform_status_contended_k, outcome, "Another call holds the executor"), void();
+    if (executor->lifetime.closed()) {
+        fu::standard_atomic_ref<call_claim_t> {holding.claim}.store(call_claim_t::free_k, std::memory_order_release);
+        return propagate_error(uform_status_uninitialized_k, outcome, "The executor was closed"), void();
+    }
+    if (!raise_named_calls(*call, holding.named_calls)) {
+        call_type_ refused = without_closed_handles(*call);
+        uform_outcome_t const answered = serve_(refused).outcome;
+        fu::standard_atomic_ref<call_claim_t> {holding.claim}.store(call_claim_t::free_k, std::memory_order_release);
+        return propagate_error(answered.status, outcome, answered.message), void();
+    }
+    if (uform_outcome_t const refused = hold_arena(arena, outcome); refused.status != uform_status_success_k) {
+        lower_named_calls(std::exchange(holding.named_calls, {}));
+        fu::standard_atomic_ref<call_claim_t> {holding.claim}.store(call_claim_t::free_k, std::memory_order_release);
+        return propagate_error(refused.status, outcome, refused.message), void();
+    }
+    // The last call's first thread may still be leaving the slice it finished that call in
+    if (delegates(*executor)) executor->threads.unsafe_join(0);
+    holding.outcome = outcome;
+    holding.recorded = unreported_k;
+    holding.arena = arena;
+    publish_deferred(outcome); // before the body or the dispatch, never after
+    // A call its stream finishes may be final, and its structure freed, once it is handed over
+    uform_completion_t const completion = call->completion;
+    if (completion != uform_completion_deferred_k || !delegates(*executor)) {
+        fu::standard_atomic_ref<util::u64_t>(holding.body_thread)
+            .store(fu::current_thread_id(), std::memory_order_relaxed);
+        prepared_call_t const prepared = serve_(*call);
+        // A failing stream clears the outputs through this copy, as the caller's structure may die
+        if (!std::holds_alternative<std::monostate>(prepared.lead))
+            holding.delegated_arguments.template emplace<call_type_>(*call);
+        // Armed after every local of the body unwound; the arming is the last touch of the executor
+        uform_outcome_t const served = hand_to_stream(prepared, *executor);
+        if (served.status == uform_status_deferred_k) {
+            if (completion == uform_completion_blocking_k) host_verbs().wait(outcome);
+            return;
+        }
+        holding.recorded = served;
+        return end_call(*executor);
+    }
+    holding.delegated_arguments.template emplace<call_type_>(*call);
+    // A local token: the first thread may finish the call and a waiter free the executor first
+    fu_generation_t generation = 0;
+    if (fu::failed(executor->threads.unsafe_for_threads(&serve_delegated<serve_, call_type_>, executor, generation)))
+        holding.recorded = {uform_status_contended_k, "The executor's threads run another dispatch"},
+        end_call(*executor);
+}
+
+#pragma endregion Router
+
 } // namespace unum::uform
 
 namespace uf = unum::uform;
@@ -1366,10 +1458,6 @@ struct uform_executor_handle_t {
 
     /** The one call that holds the executor, from its claim to its end. */
     uf::holding_call_t holding_call;
-
-    /** Arenas made with the executor and not yet freed, which refuse its free; set through the
-     *  standard reference, as any thread may make or free one. */
-    util::u32_t arenas = 0;
 
     /** What the threads may run: the machine's masks under the executor's ceiling class. */
     uf::cpu_ceiling_t cpu_ceiling;
@@ -1394,17 +1482,26 @@ struct uform_executor_handle_t {
      *  frees the staging pages they write. */
     uf::fu::pool_t threads;
 
+    /** Counts the arenas made with the executor and its inline verbs while inside; closed by
+     *  @c uform_executor_close , after which its calls and new arenas refuse, and released by the
+     *  close or by the free of its last arena. */
+    uf::fu::lifetime_t lifetime;
+
     uform_executor_handle_t() noexcept = default;
     uform_executor_handle_t(uform_executor_handle_t const&) = delete;
     uform_executor_handle_t& operator=(uform_executor_handle_t const&) = delete;
 
-    /** Joins the decoders first, as the destructor's body runs before any member dies: the pool
-     *  swapped out into a temporary dies with it, joining its threads. Then frees the staging
-     *  pages they wrote. */
-    ~uform_executor_handle_t() noexcept {
+    /** Joins the threads, as the pool swapped out into a temporary dies with it, then lets the
+     *  device streams drain and die, then frees the staging pages the threads wrote, leaving the
+     *  shell a closed executor keeps; a second call finds nothing left. */
+    void release() noexcept {
         threads = uf::fu::pool_t {};
+        device = std::monostate {};
         util::release_host_pages(staging);
     }
+
+    /** Releases what no close released, as the destructor's body runs before any member dies. */
+    ~uform_executor_handle_t() noexcept { release(); }
 };
 
 /** What @c uform_arena_t owns: memory that one call at a time rewinds and refills, as host pages or
@@ -1423,8 +1520,8 @@ struct uform_arena_handle_t {
      *  final store, read through the standard reference since a call may end on a pool thread. */
     uform_outcome_t const* holder = nullptr;
 
-    /** Executor calls naming the arena that have not ended, which its free waits out. */
-    util::u32_t named_calls = 0;
+    /** Counts the executor calls naming the arena, which its free waits out. */
+    uf::fu::lifetime_t lifetime;
 
     /** Open exports of the outputs, which refuse every call naming the arena and its free; set
      *  through the standard reference, as a consumer closes one from any thread. */
@@ -1456,14 +1553,17 @@ struct uform_model_handle_t {
      *  one of the picked class; @ref tables names the residency. */
     util::per_gpu_array<uf::vram_replica_t> towers;
 
-    /** Executor calls naming the model that have not ended, which its free waits out. */
-    util::u32_t named_calls = 0;
+    /** Counts the executor calls naming the model, which its close and free wait out; closed by
+     *  @c uform_model_close , after which they refuse. */
+    uf::fu::lifetime_t lifetime;
 
     uform_model_handle_t() noexcept = default;
     uform_model_handle_t(uform_model_handle_t const&) = delete;
     uform_model_handle_t& operator=(uform_model_handle_t const&) = delete;
 
-    /** Destroys every tower through the verbs that made it; defined beside them in
-     *  @c model.cpp . */
-    ~uform_model_handle_t() noexcept;
+    /** Destroys every tower through the verbs that made it and the calibrated temperatures, leaving
+     *  the shell a closed model keeps; defined beside the verbs in @c model.cpp . */
+    void release() noexcept;
+
+    ~uform_model_handle_t() noexcept { release(); }
 };

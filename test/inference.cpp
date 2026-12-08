@@ -633,7 +633,7 @@ static void test_checkpoint_bounds() {
  *  offsets, and mappings past 4 GiB, refused where @c std::size_t cannot span them. */
 static void test_large_file_offsets(std::string const& path) {
 #if !UFORM_OS_WINDOWS_
-    static_assert(sizeof(off_t) == 8, "Native file offsets must stay 64-bit");
+    static_assert(sizeof(off_t) == 8, "The test seeks past 4 GiB, which a 32-bit off_t cannot address");
     auto [file, open_status] = util::open_native_file(sz::string_view_t {path},
                                                       util::file_access_t::truncate_read_write_k);
     if (!expect_true(open_status, "open sparse file: {}", open_status.description_)) return;

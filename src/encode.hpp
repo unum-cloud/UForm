@@ -39,11 +39,9 @@ using encoder::modality_t;
 
 #pragma region Plans
 
-/** A failure the steps of a call report before it is final, with its static message. */
-struct failure_t {
-    uform_status_t status = uform_status_success_k;
-    char const* message = nullptr;
-};
+/** A failure the steps of a call report before it is final, with its static message: the outcome
+ *  it finishes with. */
+using failure_t = uform_outcome_t;
 
 /** The C failure a media decoder's @p status crosses into, with the decoder's note or else the
  *  static @p note : whatever the bytes do not decode to is malformed. */
@@ -210,6 +208,9 @@ struct ram_site_t {
         return {};
     }
     failure_t finish() noexcept { return {}; }
+
+    /** The stream that may finish the call: none, as the host runs it. */
+    lead_stream_t finishing_stream() const noexcept { return {}; }
 };
 
 /** One stream of a VRAM call: the executor's stream record, the model's replica on its device, and
@@ -428,6 +429,13 @@ struct vram_site {
         if (lead.bind().failed() && !failure.message) failure = unbound_k;
         return failure;
     }
+
+    /** The stream that may finish the call: the lead when its device alone runs the call's device
+     *  work, as a callback on it cannot see another device's failure. */
+    lead_stream_t finishing_stream() noexcept {
+        if (shards.size() != 1 || shards[0].stream != &lead) return {};
+        return &lead;
+    }
 };
 
 #pragma endregion Sites
@@ -494,7 +502,10 @@ inline failure_t validate_choices(uform_text_choose_t const& arguments) noexcept
 template <typename arguments_type_>
 failure_t validate_call(arguments_type_ const& arguments, uform_tape_view_t const& tape,
                         uform_scalar_t element) noexcept {
-    if (!arguments.model) return {uform_status_uninitialized_k, "The model must not be null"};
+    if (!arguments.model) return {uform_status_uninitialized_k, "The model is null or closed"};
+    // The router runs a completion it cannot name as a blocking one, so the body refuses it
+    if (arguments.completion != uform_completion_blocking_k && arguments.completion != uform_completion_deferred_k)
+        return {uform_status_invalid_argument_k, "The completion names no value"};
     requested_t const requested = requested_of(arguments);
     if constexpr (a_choice_call<arguments_type_>) {
         if (failure_t const refused = validate_choices(arguments); refused.message) return refused;
@@ -503,6 +514,9 @@ failure_t validate_call(arguments_type_ const& arguments, uform_tape_view_t cons
         return {uform_status_invalid_argument_k, "Name the embeddings, the states or the token vectors"};
     if (requested.token_vectors && !arguments.model->geometry.token_width)
         return {uform_status_unsupported_k, "The model has no token head"};
+    // A value the enum never names is malformed; a named one no output lands as is unsupported
+    if (!listed_in(scalars_k, requested.scalar))
+        return {uform_status_invalid_argument_k, "The outputs scalar names no value"};
     if (!output_bytes(requested.scalar)) return {uform_status_unsupported_k, "Outputs land as f32, f16 or bf16 only"};
     return validate_tape(tape, arguments.count, element);
 }
@@ -601,35 +615,36 @@ failure_t land_zero_rows(site_type_& site, ue::rows_span_t embeddings, slice_t s
 }
 
 /**
- *  @brief The body every encode verb shares once its arena is claimed: plan, size the outputs, pack
+ *  @brief The body every encode verb shares once its arena is rewound: plan, size the outputs, pack
  *      and encode each slice on @p site , land the views and the stats.
  *  @param[in] arena The call's arena, where the outputs land.
  *
  *  Each slice finishes before the next one packs, so the pinned pages a device still reads are
- *  never overwritten, and a progress report means its items are encoded.
+ *  never overwritten, and a progress report means its items are encoded. An embedding verb without
+ *  a handler, whose one slice runs on the lead stream alone, leaves that slice to the stream, which
+ *  finishes the call.
  */
 template <typename arguments_type_, typename packer_type_, typename site_type_>
-void encode_items(arguments_type_& arguments, packer_type_& packer, site_type_& site, uform_arena_handle_t& arena,
-                  uform_outcome_t* outcome) noexcept {
+prepared_call_t encode_items(arguments_type_& arguments, packer_type_& packer, site_type_& site,
+                             uform_arena_handle_t& arena) noexcept {
     chunked_arena_t& memory = arena.chunks;
     ue::geometry_t const& geometry = arguments.model->geometry;
     chunked_arena_t &staging = site.staging, &transfers = site.transfers;
     std::size_t const count = arguments.count, threads = site.pool.threads_count();
-    auto const fail = [&](failure_t failure) noexcept { propagate_error(failure.status, outcome, failure.message); };
 
-    if (failure_t const prepared = packer.prepare(site, threads, geometry); prepared.message) return fail(prepared);
+    if (failure_t const prepared = packer.prepare(site, threads, geometry); prepared.message) return {prepared};
     if (failure_t const reserved = site.reserve_staging(chunked_arena_t::footprint<item_plan_t>(count ? count : 1) +
                                                         chunked_arena_t::footprint<std::size_t>(count + 1));
         reserved.message)
-        return fail(reserved);
+        return {reserved};
     item_plan_t* const plans = staging.template allocate<item_plan_t>(count ? count : 1);
     std::size_t* const offsets_memory = staging.template allocate<std::size_t>(count + 1);
-    if (!plans || !offsets_memory) return fail({uform_status_out_of_memory_k, "Failed to allocate the plans"});
+    if (!plans || !offsets_memory) return {{uform_status_out_of_memory_k, "Failed to allocate the plans"}};
     for (std::size_t item = 0; item != count; ++item) plans[item] = {};
     failure_t const planned = for_items(site.pool, 0, count, [&](std::size_t item, std::size_t thread) noexcept {
         return packer.plan(item, plans[item], geometry, thread);
     });
-    if (planned.message) return fail(planned);
+    if (planned.message) return {planned};
 
     std::size_t tokens = 0, truncated = 0;
     for (std::size_t item = 0; item != count; ++item)
@@ -641,7 +656,7 @@ void encode_items(arguments_type_& arguments, packer_type_& packer, site_type_& 
     std::size_t const cell_bytes = packer.cell_bytes(geometry);
     if (util::wraps_on_multiply(tokens, fu::max_of(fu::max_of(row_bytes, token_row_bytes), cell_bytes)) ||
         util::wraps_on_multiply(count, geometry.masked_vocabulary))
-        return fail({uform_status_out_of_memory_k, "The batch's outputs overflow the address space"});
+        return {{uform_status_out_of_memory_k, "The batch's outputs overflow the address space"}};
     bool const ragged = requested.states || requested.token_vectors;
     std::size_t values = 0; // the probabilities a choice lands, on the host and in the arena
     if constexpr (a_choice_call<arguments_type_>) values = choice_values(arguments);
@@ -655,7 +670,7 @@ void encode_items(arguments_type_& arguments, packer_type_& packer, site_type_& 
                                      (requested.token_vectors ? output_footprint(tokens * token_row_bytes) : 0) +
                                      (a_choice_call<arguments_type_> ? choice_footprint(count, values) : 0);
     if (util::status_t const reserved = reserve_arena(arena, output_bytes); reserved.failed())
-        return fail(failure_of(reserved, "Failed to allocate the outputs"));
+        return {failure_of(reserved, "Failed to allocate the outputs")};
     std::size_t* const landed_offsets_memory = ragged ? memory.template allocate<std::size_t>(count + 1) : nullptr;
     auto const output = [&](void* requested_view, chunked_arena_t& into, std::size_t bytes) noexcept {
         return requested_view ? static_cast<util::b8_t*>(into.allocate(bytes ? bytes : 1)) : nullptr;
@@ -665,12 +680,12 @@ void encode_items(arguments_type_& arguments, packer_type_& packer, site_type_& 
     util::b8_t* const token_vectors = output(requested.token_vectors, memory, tokens * token_row_bytes);
     if (!offsets_memory || (ragged && !landed_offsets_memory) || (requested.embeddings && !embeddings) ||
         (requested.states && !states) || (requested.token_vectors && !token_vectors))
-        return fail({uform_status_out_of_memory_k, "Failed to allocate the outputs"});
+        return {{uform_status_out_of_memory_k, "Failed to allocate the outputs"}};
     choice_buffers_t choice; // where a choice lands, allocated with the outputs and the transfers
     if constexpr (a_choice_call<arguments_type_>) {
         allocate_choice_pair(memory, count, values, choice.landed_offsets, choice.landed);
         if (choice.landed_offsets.empty())
-            return fail({uform_status_out_of_memory_k, "Failed to allocate the probabilities"});
+            return {{uform_status_out_of_memory_k, "Failed to allocate the probabilities"}};
     }
     std::span<std::size_t> const offsets {offsets_memory, count + 1};
     std::span<std::size_t> const landed_offsets {landed_offsets_memory, ragged ? count + 1 : 0};
@@ -681,8 +696,18 @@ void encode_items(arguments_type_& arguments, packer_type_& packer, site_type_& 
                             {}};
     offsets[0] = 0;
     for (std::size_t item = 0; item != count; ++item) offsets[item + 1] = offsets[item] + plans[item].tokens;
+    // Final once planned, so they land before the device work a stream may finish
+    if (ragged)
+        if (failure_t const landed = site.land(std::as_writable_bytes(landed_offsets), std::as_bytes(offsets));
+            landed.message)
+            return {landed};
 
     progress_ticks_t ticks {arguments.progress, count};
+    // No handler to report to, an embedding verb, and one device: its stream finishes the one slice
+    lead_stream_t const finishing = a_choice_call<arguments_type_> || arguments.progress.callback
+                                        ? lead_stream_t {}
+                                        : site.finishing_stream();
+    bool const may_hand_off = !std::holds_alternative<std::monostate>(finishing);
     std::size_t widest_items = 0, widest_tokens = 0;
     for (slice_t const slice : ticks) {
         std::size_t const items = slice.end - slice.begin, cells = offsets[slice.end] - offsets[slice.begin];
@@ -702,11 +727,11 @@ void encode_items(arguments_type_& arguments, packer_type_& packer, site_type_& 
     if (failure_t const reserved = site.reserve(widest_tokens, widest_items, cell_bytes, surfaces, masked_vocabulary,
                                                 transfer_bytes);
         reserved.message)
-        return fail(reserved);
+        return {reserved};
     util::f32_t* masked_logits = nullptr; // in host pages, where the choices' softmax reads them
     if (masked_vocabulary) {
         masked_logits = transfers.template allocate<util::f32_t>(count * masked_vocabulary + 1);
-        if (!masked_logits) return fail({uform_status_out_of_memory_k, "Failed to allocate the logits"});
+        if (!masked_logits) return {{uform_status_out_of_memory_k, "Failed to allocate the logits"}};
         surfaces.masked_logits = {masked_logits, count, masked_vocabulary};
     }
     util::u32_t* const segment_offsets = transfers.template allocate<util::u32_t>(widest_items + 1);
@@ -718,10 +743,10 @@ void encode_items(arguments_type_& arguments, packer_type_& packer, site_type_& 
     util::b8_t* const zero_row_memory = static_cast<util::b8_t*>(transfers.allocate(row_bytes));
     if (!segment_offsets || !segment_lengths || !segment_modality || !image_shapes || !video_shapes || !cells_memory ||
         !zero_row_memory)
-        return fail({uform_status_out_of_memory_k, "Failed to allocate the batch"});
+        return {{uform_status_out_of_memory_k, "Failed to allocate the batch"}};
     if constexpr (a_choice_call<arguments_type_>) {
         allocate_choice_pair(transfers, count, values, choice.offsets, choice.probabilities);
-        if (choice.offsets.empty()) return fail({uform_status_out_of_memory_k, "Failed to allocate the probabilities"});
+        if (choice.offsets.empty()) return {{uform_status_out_of_memory_k, "Failed to allocate the probabilities"}};
     }
     util::bytes_span_t const cells {cells_memory, widest_tokens * cell_bytes};
     util::bytes_span_t const zero_row {zero_row_memory, row_bytes};
@@ -748,7 +773,7 @@ void encode_items(arguments_type_& arguments, packer_type_& packer, site_type_& 
                     cells.subspan((offsets[item] - first_row) * cell_bytes, plans[item].tokens * cell_bytes), geometry,
                     thread);
             });
-        if (staged.message) return fail(staged);
+        if (staged.message) return {staged};
 
         if (slice_tokens) {
             std::size_t const side = geometry.image_patch_side, video_side = geometry.video_patch_side;
@@ -783,24 +808,17 @@ void encode_items(arguments_type_& arguments, packer_type_& packer, site_type_& 
                 outputs.masked_logits = surfaces.masked_logits[nk::range(slice.begin, slice.end), nk::slice];
             if (failure_t const encoded = site.encode(batch, cells, offsets.subspan(slice.begin, items + 1), outputs);
                 encoded.message)
-                return fail(encoded);
+                return {encoded};
         }
         else if (embeddings)
             if (failure_t const landed = land_zero_rows(site, surfaces.embeddings, slice, zero_row); landed.message)
-                return fail(landed);
-        if (failure_t const finished = site.finish(); finished.message) return fail(finished);
+                return {landed};
+        if (may_hand_off && slice.end == count) break;
+        if (failure_t const finished = site.finish(); finished.message) return {finished};
         if (ticks(slice.end) == continuation_t::cancel_k)
-            return fail({uform_status_cancelled_k, "The caller's handler stopped the call"});
+            return {{uform_status_cancelled_k, "The caller's handler stopped the call"}};
     }
-    if (ragged)
-        if (failure_t const landed = site.land(std::as_writable_bytes(landed_offsets), std::as_bytes(offsets));
-            landed.message)
-            return fail(landed);
-    if (failure_t const finished = site.finish(); finished.message) return fail(finished);
-    if constexpr (a_choice_call<arguments_type_>)
-        if (failure_t const chosen = land_choices(arguments, surfaces.masked_logits, site, choice); chosen.message)
-            return fail(chosen);
-
+    // The views and stats land before a stream may finish the call, which clears them on failure
     uform_scalar_t const scalar = requested.scalar;
     if (requested.embeddings) *requested.embeddings = {embeddings, row_bytes, geometry.hidden, scalar};
     if (requested.states) *requested.states = {{states, row_bytes, geometry.hidden, scalar}, landed_offsets.data()};
@@ -808,57 +826,66 @@ void encode_items(arguments_type_& arguments, packer_type_& packer, site_type_& 
         *requested.token_vectors = {{token_vectors, token_row_bytes, geometry.token_width, scalar},
                                     landed_offsets.data()};
     if (arguments.stats) *arguments.stats = {truncated, tokens};
-    propagate_error(uform_status_success_k, outcome, nullptr);
+    if (may_hand_off) return {{uform_status_success_k, nullptr}, finishing};
+    if (failure_t const finished = site.finish(); finished.message) return {finished};
+    if constexpr (a_choice_call<arguments_type_>)
+        if (failure_t const chosen = land_choices(arguments, surfaces.masked_logits, site, choice); chosen.message)
+            return {chosen};
+    return {{uform_status_success_k, nullptr}};
 }
 
 /** A VRAM call through @p verbs : one shard per stream of @p gpus whose device holds one of
- *  @p replicas , planned on @p decoders into @p staging . */
+ *  @p replicas , planned on @p decoders into @p staging , holding the GPU executor's claim in
+ *  @p executor 's holding call until the call's end, which its stream may reach. */
 template <vendored_residency_t residency_, typename arguments_type_, typename packer_type_>
-void encode_on_devices(arguments_type_& arguments, packer_type_& packer, encoder_verbs<residency_> const& verbs,
-                       util::per_gpu_array<vram_replica_t> const& replicas, executor_of<residency_>& gpus,
-                       chunked_arena_t& staging, fu::pool_t& decoders, uform_arena_handle_t& arena,
-                       call_outcome_t& outcome) noexcept {
-    auto const fail = [&](failure_t failure) noexcept { propagate_error(failure.status, outcome, failure.message); };
+prepared_call_t encode_on_devices(arguments_type_& arguments, packer_type_& packer,
+                                  encoder_verbs<residency_> const& verbs,
+                                  util::per_gpu_array<vram_replica_t> const& replicas, executor_of<residency_>& gpus,
+                                  uform_executor_handle_t& executor, uform_arena_handle_t& arena) noexcept {
     // The executor serializes its streams, so a second call on it answers contended
     auto [claim, claim_status] = gpus.claim();
-    if (claim_status.failed()) return fail({uform_status_contended_k, "Another call holds the executor"});
+    if (claim_status.failed()) return {{uform_status_contended_k, "Another call holds the executor"}};
+    executor.holding_call.device_claim = std::move(claim);
     auto& lead = gpus.stream(0);
-    staging.rewind();
+    executor.staging.rewind();
     // The arena and the pinned pages live on the lead device, where the outputs grow first
-    if (lead.bind().failed()) return fail(vram_site<residency_>::unbound_k);
-    vram_site<residency_> site {decoders, staging, lead.memory.transfers, lead, verbs};
+    if (lead.bind().failed()) return {vram_site<residency_>::unbound_k};
+    vram_site<residency_> site {executor.threads, executor.staging, lead.memory.transfers, lead, verbs};
     for (std::size_t index = 0; index != gpus.size(); ++index) {
         auto& stream = gpus.stream(index);
         util::i32_t const ordinal = listed_ordinal_of<executor_of<residency_>>(stream);
         for (vram_replica_t const& replica : replicas)
             if (replica.ordinal == ordinal &&
                 site.shards.push_back({&stream, &replica}) != util::status_code_t::success_k)
-                return fail({uform_status_internal_k, "More devices than one process drives"});
+                return {{uform_status_internal_k, "More devices than one process drives"}};
     }
-    if (!site.shards.size()) return fail({uform_status_device_k, "The model holds no replica on the executor"});
-    encode_items(arguments, packer, site, arena, outcome);
-    site.finish(); // a failed slice leaves work queued, which drains before the next call reuses what it reads
+    if (!site.shards.size()) return {{uform_status_device_k, "The model holds no replica on the executor"}};
+    prepared_call_t const prepared = encode_items(arguments, packer, site, arena);
+    if (!std::holds_alternative<std::monostate>(prepared.lead)) return prepared;
+    // A failed slice leaves work submitted, which drains before the next call reuses what it reads
+    failure_t const drained = site.finish();
+    return prepared.outcome.status == uform_status_success_k && drained.message ? prepared_call_t {drained} : prepared;
 }
 
-/** Every encode verb after its entry: refuse, claim the arena, pick where the call
- *  computes, and encode. */
+/** Every encode verb's body: refuse, rewind the arena, pick where the call computes, and encode,
+ *  leaving the outputs null whenever the body fails. */
 template <typename arguments_type_, typename packer_type_>
-void encode_call(arguments_type_& arguments, packer_type_& packer, uform_tape_view_t const& tape,
-                 uform_scalar_t element, std::initializer_list<void const*> inputs, call_outcome_t& outcome) noexcept {
+prepared_call_t encode_call(arguments_type_& arguments, packer_type_& packer, uform_tape_view_t const& tape,
+                            uform_scalar_t element, std::initializer_list<void const*> inputs) noexcept {
     clear_outputs(arguments);
-    auto const fail = [&](failure_t failure) noexcept { propagate_error(failure.status, outcome, failure.message); };
-    if (failure_t const refused = validate_call(arguments, tape, element); refused.message) return fail(refused);
-    if (failure_t const refused = packer.validate(arguments.model->geometry); refused.message) return fail(refused);
-    uform_arena_t const arena = claim_arena(arguments.arena, arguments.executor, inputs, outcome);
-    if (!arena) return;
+    if (failure_t const refused = validate_call(arguments, tape, element); refused.message) return {refused};
+    if (failure_t const refused = packer.validate(arguments.model->geometry); refused.message) return {refused};
+    if (failure_t const refused = rewind_arena(arguments.arena, arguments.executor, inputs); refused.message)
+        return {refused};
+    uform_arena_t const arena = arguments.arena;
     uform_executor_t const executor = arguments.executor;
     uform_model_handle_t const& model = *arguments.model;
 
-    std::visit(
-        [&]<vendored_residency_t residency_>(encoder_verbs<residency_> const* verbs) noexcept {
+    prepared_call_t const prepared = std::visit(
+        [&]<vendored_residency_t residency_>(encoder_verbs<residency_> const* verbs) noexcept -> prepared_call_t {
             if constexpr (residency_ == vendored_residency_t::ram_k) {
                 if (executor && !std::holds_alternative<std::monostate>(executor->device))
-                    return fail({uform_status_device_k, "A RAM model computes on a RAM executor or none"});
+                    return {{uform_status_device_k, "A RAM model computes on a RAM executor or none"}};
                 fu::pool_t caller; // empty, so it runs every dispatch on the calling thread
                 ram_site_t site {executor ? executor->threads : caller,
                                  *arena,
@@ -867,19 +894,19 @@ void encode_call(arguments_type_& arguments, packer_type_& packer, uform_tape_vi
                                  *verbs,
                                  model.towers[0].tower,
                                  executor ? executor->scratch_limit : 0};
-                return encode_items(arguments, packer, site, *arena, outcome);
+                return encode_items(arguments, packer, site, *arena);
             }
             else if constexpr (!gpu_vendor_compiled(vendor_of(residency_)))
-                return fail({uform_status_unsupported_k, "This build drives no GPU of the model's vendor"});
+                return {{uform_status_unsupported_k, "This build drives no GPU of the model's vendor"}};
             else {
                 auto* const gpus = executor ? std::get_if<executor_of<residency_>>(&executor->device) : nullptr;
-                if (!gpus)
-                    return fail({uform_status_device_k, "A VRAM model computes on a VRAM executor of its vendor"});
-                encode_on_devices(arguments, packer, *verbs, model.towers, *gpus, executor->staging, executor->threads,
-                                  *arena, outcome);
+                if (!gpus) return {{uform_status_device_k, "A VRAM model computes on a VRAM executor of its vendor"}};
+                return encode_on_devices(arguments, packer, *verbs, model.towers, *gpus, *executor, *arena);
             }
         },
         model.tables);
+    if (prepared.outcome.status != uform_status_success_k) clear_outputs(arguments);
+    return prepared;
 }
 
 #pragma endregion Calls

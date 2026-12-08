@@ -191,6 +191,7 @@ pub struct uform_executor_for_vram_t {
     pub cpu_class_ceiling: uform_cpu_class_t,
     pub streams: *const *mut c_void,
     pub scratch_limit: usize,
+    pub threads: usize,
 }
 
 pub type uform_mood_t = c_int;
@@ -236,10 +237,10 @@ unsafe extern "C" {
     pub fn uform_executor_for_ram(arguments: *mut uform_executor_for_ram_t);
     pub fn uform_executor_for_vram(arguments: *mut uform_executor_for_vram_t);
     pub fn uform_executor_drain(arguments: *mut uform_executor_drain_t);
-    pub fn uform_executor_free(executor: uform_executor_t) -> uform_status_t;
+    pub fn uform_executor_free(executor: uform_executor_t);
 
     pub fn uform_arena_init(arguments: *mut uform_arena_init_t);
-    pub fn uform_arena_free(arena: uform_arena_t) -> uform_status_t;
+    pub fn uform_arena_free(arena: uform_arena_t);
     pub fn uform_arena_describe(arguments: *mut uform_arena_describe_t);
 
     pub fn uform_status_name(status: uform_status_t) -> *const c_char;
@@ -1393,15 +1394,16 @@ impl Executor {
     }
 
     /// Opens one submission stream on every named device, all of them driven by the host thread
-    /// running the call - which is why this takes no thread count.
+    /// running the call.
     ///
     /// `devices` are positions in what [`gpu_devices`] lists, and all of them dispatch as the best
     /// class they all load at or under `gpu_class_ceiling`, where `None` sets no ceiling. The host
-    /// decoders take 7/8 of the cores local to `memory_domains` and dispatch under
-    /// `cpu_class_ceiling` likewise. `streams` is empty, or holds one stream per device in
-    /// `devices` order: a CUDA or HIP stream becomes the executor's, which synchronizes and
-    /// destroys it; a Metal queue is retained, the executor releasing its own reference while the
-    /// caller keeps and releases theirs. Zero `scratch_limit` lets scratch grow as batches ask.
+    /// decoders, the caller included, number `threads`, where zero takes the default near the one
+    /// domain `memory_domains` names, and dispatch under `cpu_class_ceiling` likewise. `streams` is
+    /// empty, or holds one stream per device in `devices` order: a CUDA or HIP stream becomes the
+    /// executor's, which synchronizes and destroys it; a Metal queue is retained, the executor
+    /// releasing its own reference while the caller keeps and releases theirs. Zero `scratch_limit`
+    /// lets scratch grow as batches ask.
     ///
     /// Calls `uform_executor_for_vram`.
     ///
@@ -1415,6 +1417,7 @@ impl Executor {
         cpu_class_ceiling: Option<CPUClass>,
         streams: &[*mut c_void],
         scratch_limit: usize,
+        threads: usize,
     ) -> Result<Self> {
         unsafe {
             if !streams.is_empty() && streams.len() != devices.len() {
@@ -1435,6 +1438,7 @@ impl Executor {
                     false => streams.as_ptr(),
                 },
                 scratch_limit,
+                threads,
             });
             let executor = Executor::adopt(handle);
             check(outcome).map(|()| executor)
@@ -1461,8 +1465,8 @@ impl Executor {
 
 impl Drop for Executor {
     fn drop(&mut self) {
-        // Arenas borrow the executor, so none lives here and the free cannot be refused.
-        let _status = unsafe { uform_executor_free(self.handle) };
+        // Arenas, meshes and trainers borrow the executor, so all of them were freed before it.
+        unsafe { uform_executor_free(self.handle) }
     }
 }
 
@@ -1483,8 +1487,7 @@ impl Drop for Executor {
 /// executor, and `'executor` keeps it from outliving that executor.
 ///
 /// Mirrors `uform_arena_t`; dropping it calls `uform_arena_free`, which waits for the calls
-/// still writing into it. A drop cannot report a refused free, so the arena must outlive every
-/// export opened on it.
+/// still writing into it, so the arena must outlive every export opened on it.
 #[derive(Debug)]
 pub struct Arena<'executor> {
     pub(crate) handle: uform_arena_t,
@@ -1578,8 +1581,8 @@ impl ArenaDescription {
 
 impl Drop for Arena<'_> {
     fn drop(&mut self) {
-        // Only an open export refuses the free, and this crate opens none.
-        unsafe { uform_arena_free(self.handle) };
+        // This crate opens no export, so none is open here.
+        unsafe { uform_arena_free(self.handle) }
     }
 }
 
@@ -1968,7 +1971,7 @@ mod tests {
         let placed = Arena::new_in(&executor).unwrap();
         assert_eq!(placed.describe().unwrap(), host);
 
-        let Ok(gpu) = (unsafe { Executor::for_vram(&[0], None, &[], None, &[], 0) }) else {
+        let Ok(gpu) = (unsafe { Executor::for_vram(&[0], None, &[], None, &[], 0, 0) }) else {
             return testing::skipped("no GPU device");
         };
         let described = Arena::new_in(&gpu).unwrap().describe().unwrap();
@@ -1979,7 +1982,7 @@ mod tests {
     /// Streams that do not pair with the devices are refused.
     #[test]
     fn executors_refuse_malformed_placements() {
-        let mismatched = unsafe { Executor::for_vram(&[0, 1], None, &[], None, &[ptr::null_mut()], 0) };
+        let mismatched = unsafe { Executor::for_vram(&[0, 1], None, &[], None, &[ptr::null_mut()], 0, 0) };
         assert_eq!(mismatched.unwrap_err().status, Status::ShapeMismatch);
     }
 

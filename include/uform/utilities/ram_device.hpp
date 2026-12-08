@@ -212,7 +212,8 @@ class chunked_arena_t {
     /** Hands out @p count values of @p value_type_, or null when they do not fit. */
     template <typename value_type_>
     [[nodiscard]] value_type_* allocate(std::size_t count) noexcept {
-        static_assert(std::is_trivially_copyable_v<value_type_>, "Arenas hold plain outputs only");
+        static_assert(std::is_trivially_copyable_v<value_type_>,
+                      "an arena frees its chunks without running destructors, so it holds plain values only");
         if (count > (std::numeric_limits<std::size_t>::max)() / sizeof(value_type_)) return nullptr;
         return static_cast<value_type_*>(allocate(count * sizeof(value_type_)));
     }

@@ -17,13 +17,127 @@ extern "C" {
 #include <libswscale/swscale.h>   // vendor-boundary: `sws_*`, `SwsContext`
 }
 
+#include "uform/utilities/blocking_files.hpp" // `shared_library_t` — FFmpeg opened at first use
 #include "uform/media/video.hpp"
+
+static_assert(LIBAVFORMAT_VERSION_MAJOR == 62 && LIBAVCODEC_VERSION_MAJOR == 62 && LIBAVUTIL_VERSION_MAJOR == 60 &&
+                  LIBSWSCALE_VERSION_MAJOR == 9,
+              "The struct layouts read here and the sonames opened are FFmpeg 8's");
 
 namespace um = unum::uform::media;
 namespace util = unum::uform::utilities;
 using namespace um;
 using util::bytes_view_t;
 using util::i64_t;
+using util::shared_library_t;
+
+/** FFmpeg 8's entries this file calls, resolved from the system's libraries at first use; empty
+ *  where any of them is absent. */
+struct video_libav_t {
+    AVFormatContext* (*avformat_alloc_context)() = nullptr;
+    int (*avformat_open_input)(AVFormatContext**, char const*, AVInputFormat const*, AVDictionary**) = nullptr;
+    int (*avformat_find_stream_info)(AVFormatContext*, AVDictionary**) = nullptr;
+    void (*avformat_close_input)(AVFormatContext**) = nullptr;
+    int (*av_read_frame)(AVFormatContext*, AVPacket*) = nullptr;
+    AVIOContext* (*avio_alloc_context)(unsigned char*, int, int, void*, int (*)(void*, u8_t*, int),
+                                       int (*)(void*, u8_t const*, int), i64_t (*)(void*, i64_t, int)) = nullptr;
+    void (*avio_context_free)(AVIOContext**) = nullptr;
+    AVCodec const* (*avcodec_find_decoder)(AVCodecID) = nullptr;
+    AVCodecContext* (*avcodec_alloc_context3)(AVCodec const*) = nullptr;
+    void (*avcodec_free_context)(AVCodecContext**) = nullptr;
+    int (*avcodec_open2)(AVCodecContext*, AVCodec const*, AVDictionary**) = nullptr;
+    int (*avcodec_parameters_copy)(AVCodecParameters*, AVCodecParameters const*) = nullptr;
+    int (*avcodec_send_packet)(AVCodecContext*, AVPacket const*) = nullptr;
+    int (*avcodec_receive_frame)(AVCodecContext*, AVFrame*) = nullptr;
+    AVPacket* (*av_packet_alloc)() = nullptr;
+    void (*av_packet_free)(AVPacket**) = nullptr;
+    void (*av_packet_unref)(AVPacket*) = nullptr;
+    AVCodecParserContext* (*av_parser_init)(int) = nullptr;
+    int (*av_parser_parse2)(AVCodecParserContext*, AVCodecContext*, u8_t**, int*, u8_t const*, int, i64_t, i64_t,
+                            i64_t) = nullptr;
+    void (*av_parser_close)(AVCodecParserContext*) = nullptr;
+    AVBitStreamFilter const* (*av_bsf_get_by_name)(char const*) = nullptr;
+    int (*av_bsf_alloc)(AVBitStreamFilter const*, AVBSFContext**) = nullptr;
+    int (*av_bsf_init)(AVBSFContext*) = nullptr;
+    int (*av_bsf_send_packet)(AVBSFContext*, AVPacket*) = nullptr;
+    int (*av_bsf_receive_packet)(AVBSFContext*, AVPacket*) = nullptr;
+    void (*av_bsf_free)(AVBSFContext**) = nullptr;
+    void* (*av_malloc)(std::size_t) = nullptr;
+    void (*av_free)(void*) = nullptr;
+    void (*av_freep)(void*) = nullptr;
+    AVFrame* (*av_frame_alloc)() = nullptr;
+    void (*av_frame_free)(AVFrame**) = nullptr;
+    void (*av_frame_unref)(AVFrame*) = nullptr;
+    SwsContext* (*sws_getCachedContext)(SwsContext*, int, int, AVPixelFormat, int, int, AVPixelFormat, int, SwsFilter*,
+                                        SwsFilter*, double const*) = nullptr;
+    int const* (*sws_getCoefficients)(int) = nullptr;
+    int (*sws_setColorspaceDetails)(SwsContext*, int const*, int, int const*, int, int, int, int) = nullptr;
+    int (*sws_scale)(SwsContext*, u8_t const* const*, int const*, int, int, u8_t* const*, int const*) = nullptr;
+    void (*sws_freeContext)(SwsContext*) = nullptr;
+
+    explicit operator bool() const noexcept { return sws_freeContext != nullptr; }
+
+    static video_libav_t load() noexcept {
+        shared_library_t format, codec, utility, scale;
+        for (char const* name : {"libavformat.so.62", "libavformat.62.dylib"}) // vendor-boundary
+            if ((format = shared_library_t::open(name))) break;
+        for (char const* name : {"libavcodec.so.62", "libavcodec.62.dylib"}) // vendor-boundary
+            if ((codec = shared_library_t::open(name))) break;
+        for (char const* name : {"libavutil.so.60", "libavutil.60.dylib"}) // vendor-boundary
+            if ((utility = shared_library_t::open(name))) break;
+        for (char const* name : {"libswscale.so.9", "libswscale.9.dylib"}) // vendor-boundary
+            if ((scale = shared_library_t::open(name))) break;
+        video_libav_t api;
+        bool const resolved = format.resolve("avformat_alloc_context", api.avformat_alloc_context) &&
+                              format.resolve("avformat_open_input", api.avformat_open_input) &&
+                              format.resolve("avformat_find_stream_info", api.avformat_find_stream_info) &&
+                              format.resolve("avformat_close_input", api.avformat_close_input) &&
+                              format.resolve("av_read_frame", api.av_read_frame) &&
+                              format.resolve("avio_alloc_context", api.avio_alloc_context) &&
+                              format.resolve("avio_context_free", api.avio_context_free) &&
+                              codec.resolve("avcodec_find_decoder", api.avcodec_find_decoder) &&
+                              codec.resolve("avcodec_alloc_context3", api.avcodec_alloc_context3) &&
+                              codec.resolve("avcodec_free_context", api.avcodec_free_context) &&
+                              codec.resolve("avcodec_open2", api.avcodec_open2) &&
+                              codec.resolve("avcodec_parameters_copy", api.avcodec_parameters_copy) &&
+                              codec.resolve("avcodec_send_packet", api.avcodec_send_packet) &&
+                              codec.resolve("avcodec_receive_frame", api.avcodec_receive_frame) &&
+                              codec.resolve("av_packet_alloc", api.av_packet_alloc) &&
+                              codec.resolve("av_packet_free", api.av_packet_free) &&
+                              codec.resolve("av_packet_unref", api.av_packet_unref) &&
+                              codec.resolve("av_parser_init", api.av_parser_init) &&
+                              codec.resolve("av_parser_parse2", api.av_parser_parse2) &&
+                              codec.resolve("av_parser_close", api.av_parser_close) &&
+                              codec.resolve("av_bsf_get_by_name", api.av_bsf_get_by_name) &&
+                              codec.resolve("av_bsf_alloc", api.av_bsf_alloc) &&
+                              codec.resolve("av_bsf_init", api.av_bsf_init) &&
+                              codec.resolve("av_bsf_send_packet", api.av_bsf_send_packet) &&
+                              codec.resolve("av_bsf_receive_packet", api.av_bsf_receive_packet) &&
+                              codec.resolve("av_bsf_free", api.av_bsf_free) &&
+                              utility.resolve("av_malloc", api.av_malloc) && utility.resolve("av_free", api.av_free) &&
+                              utility.resolve("av_freep", api.av_freep) &&
+                              utility.resolve("av_frame_alloc", api.av_frame_alloc) &&
+                              utility.resolve("av_frame_free", api.av_frame_free) &&
+                              utility.resolve("av_frame_unref", api.av_frame_unref) &&
+                              scale.resolve("sws_getCachedContext", api.sws_getCachedContext) &&
+                              scale.resolve("sws_getCoefficients", api.sws_getCoefficients) &&
+                              scale.resolve("sws_setColorspaceDetails", api.sws_setColorspaceDetails) &&
+                              scale.resolve("sws_scale", api.sws_scale) &&
+                              scale.resolve("sws_freeContext", api.sws_freeContext);
+        return resolved ? api : video_libav_t {};
+    }
+};
+
+/** FFmpeg's entries, loaded once by the first caller. */
+[[nodiscard]] static video_libav_t const& libav_() noexcept {
+    static video_libav_t const api = video_libav_t::load();
+    return api;
+}
+
+/** Why a container cannot demux or decode where FFmpeg 8 is absent. */
+inline constexpr char const* video_libraries_missing_k =
+    "Video demuxing and decoding need FFmpeg 8: libavformat.so.62, libavcodec.so.62, libavutil.so.60 and " //
+    "libswscale.so.9";
 
 /** Working buffer size of the custom @c AVIOContext ; FFmpeg's own 32 KB default. */
 inline constexpr std::size_t video_avio_buffer_bytes_k = 32u * 1024u;
@@ -168,42 +282,43 @@ expected<demuxed_t> um::demux_video(bytes_view_t container) noexcept {
         return clip;
     }
 
+    if (!libav_()) return result_t::fail(status_code_t::unsupported_k, video_libraries_missing_k);
     video_memory_reader_t reader {container, 0u};
     // Every libav handle is declared up front and freed exactly once by `release_libav`.
     // `avformat_open_input` frees and nulls `format` itself on failure while leaving our custom-IO
     // `avio` ours to free (AVFMT_FLAG_CUSTOM_IO).
-    u8_t* avio_buffer = static_cast<u8_t*>(av_malloc(video_avio_buffer_bytes_k));
+    u8_t* avio_buffer = static_cast<u8_t*>(libav_().av_malloc(video_avio_buffer_bytes_k));
     AVIOContext* avio = nullptr;
     AVFormatContext* format = nullptr;
     AVBSFContext* bitstream_filter = nullptr;
     AVPacket* raw_packet = nullptr;
     AVPacket* filtered_packet = nullptr;
     auto release_libav = [&]() noexcept {
-        if (raw_packet != nullptr) av_packet_free(&raw_packet);
-        if (filtered_packet != nullptr) av_packet_free(&filtered_packet);
-        if (bitstream_filter != nullptr) av_bsf_free(&bitstream_filter);
-        if (format != nullptr) avformat_close_input(&format);
+        if (raw_packet != nullptr) libav_().av_packet_free(&raw_packet);
+        if (filtered_packet != nullptr) libav_().av_packet_free(&filtered_packet);
+        if (bitstream_filter != nullptr) libav_().av_bsf_free(&bitstream_filter);
+        if (format != nullptr) libav_().avformat_close_input(&format);
         if (avio != nullptr) {
-            if (avio->buffer != nullptr) av_freep(&avio->buffer);
-            avio_context_free(&avio);
+            if (avio->buffer != nullptr) libav_().av_freep(&avio->buffer);
+            libav_().avio_context_free(&avio);
         }
-        else if (avio_buffer != nullptr) av_free(avio_buffer);
+        else if (avio_buffer != nullptr) libav_().av_free(avio_buffer);
     };
     auto fail = [&](status_t status, char const* reason) noexcept {
         release_libav();
         return result_t::fail({status.code, reason}, "video demux: {}", reason);
     };
     if (avio_buffer == nullptr) return fail(status_code_t::out_of_memory_k, "No room for the AVIO buffer");
-    avio = avio_alloc_context(avio_buffer, static_cast<int>(video_avio_buffer_bytes_k), 0, &reader, &video_memory_read_,
-                              nullptr, &video_memory_seek_);
+    avio = libav_().avio_alloc_context(avio_buffer, static_cast<int>(video_avio_buffer_bytes_k), 0, &reader,
+                                       &video_memory_read_, nullptr, &video_memory_seek_);
     if (avio == nullptr) return fail(status_code_t::out_of_memory_k, "No room for the AVIO context");
-    format = avformat_alloc_context();
+    format = libav_().avformat_alloc_context();
     if (format == nullptr) return fail(status_code_t::out_of_memory_k, "No room for the format context");
     format->pb = avio;
     format->flags |= AVFMT_FLAG_CUSTOM_IO;
-    if (avformat_open_input(&format, nullptr, nullptr, nullptr) < 0)
+    if (libav_().avformat_open_input(&format, nullptr, nullptr, nullptr) < 0)
         return fail(status_code_t::invalid_argument_k, "unrecognized container");
-    if (avformat_find_stream_info(format, nullptr) < 0)
+    if (libav_().avformat_find_stream_info(format, nullptr) < 0)
         return fail(status_code_t::invalid_argument_k, "unreadable stream info");
     int video_stream_index = -1;
     for (unsigned stream_index = 0; stream_index != format->nb_streams; ++stream_index)
@@ -229,39 +344,40 @@ expected<demuxed_t> um::demux_video(bytes_view_t container) noexcept {
     }
 
     if (char const* filter_name = bitstream_filter_name_(clip.codec); filter_name != nullptr) {
-        AVBitStreamFilter const* descriptor = av_bsf_get_by_name(filter_name);
-        if (descriptor == nullptr || av_bsf_alloc(descriptor, &bitstream_filter) < 0 ||
-            avcodec_parameters_copy(bitstream_filter->par_in, video_stream->codecpar) < 0)
+        AVBitStreamFilter const* descriptor = libav_().av_bsf_get_by_name(filter_name);
+        if (descriptor == nullptr || libav_().av_bsf_alloc(descriptor, &bitstream_filter) < 0 ||
+            libav_().avcodec_parameters_copy(bitstream_filter->par_in, video_stream->codecpar) < 0)
             return fail(status_code_t::out_of_memory_k, "Annex-B filter setup failed");
         bitstream_filter->time_base_in = video_stream->time_base;
-        if (av_bsf_init(bitstream_filter) < 0)
+        if (libav_().av_bsf_init(bitstream_filter) < 0)
             return fail(status_code_t::invalid_argument_k, "Annex-B filter rejected");
     }
 
-    raw_packet = av_packet_alloc();
-    filtered_packet = av_packet_alloc();
+    raw_packet = libav_().av_packet_alloc();
+    filtered_packet = libav_().av_packet_alloc();
     status_t status = raw_packet != nullptr && filtered_packet != nullptr
                           ? status_t {status_code_t::success_k}
                           : status_t {status_code_t::out_of_memory_k, "No room for the libav packets"};
     auto drain_filter = [&]() noexcept {
-        while (status == status_code_t::success_k && av_bsf_receive_packet(bitstream_filter, filtered_packet) == 0) {
+        while (status == status_code_t::success_k &&
+               libav_().av_bsf_receive_packet(bitstream_filter, filtered_packet) == 0) {
             status = append_packet_(clip, packet_bytes_(filtered_packet));
-            av_packet_unref(filtered_packet);
+            libav_().av_packet_unref(filtered_packet);
         }
     };
-    while (status == status_code_t::success_k && av_read_frame(format, raw_packet) >= 0) {
+    while (status == status_code_t::success_k && libav_().av_read_frame(format, raw_packet) >= 0) {
         if (raw_packet->stream_index != video_stream_index) {
-            av_packet_unref(raw_packet);
+            libav_().av_packet_unref(raw_packet);
             continue;
         }
         if (bitstream_filter == nullptr) status = append_packet_(clip, packet_bytes_(raw_packet));
-        else if (av_bsf_send_packet(bitstream_filter, raw_packet) < 0)
+        else if (libav_().av_bsf_send_packet(bitstream_filter, raw_packet) < 0)
             status = {status_code_t::invalid_argument_k, "Bitstream filter rejected a packet"};
         else drain_filter();
-        av_packet_unref(raw_packet);
+        libav_().av_packet_unref(raw_packet);
     }
     if (status == status_code_t::success_k && bitstream_filter != nullptr) {
-        av_bsf_send_packet(bitstream_filter, nullptr);
+        libav_().av_bsf_send_packet(bitstream_filter, nullptr);
         drain_filter();
     }
     if (status != status_code_t::success_k) return fail(status, "packet extraction failed");
@@ -291,11 +407,11 @@ struct video_decoder_ {
     SwsContext* scaler = nullptr; // vendor-boundary
 
     ~video_decoder_() noexcept {
-        if (scaler != nullptr) sws_freeContext(scaler);
-        if (frame != nullptr) av_frame_free(&frame);
-        if (packet != nullptr) av_packet_free(&packet);
-        if (parser != nullptr) av_parser_close(parser);
-        if (context != nullptr) avcodec_free_context(&context);
+        if (scaler != nullptr) libav_().sws_freeContext(scaler);
+        if (frame != nullptr) libav_().av_frame_free(&frame);
+        if (packet != nullptr) libav_().av_packet_free(&packet);
+        if (parser != nullptr) libav_().av_parser_close(parser);
+        if (context != nullptr) libav_().avcodec_free_context(&context);
     }
 };
 
@@ -332,7 +448,7 @@ struct frame_sampler_ {
  *  @p out . */
 static void keep_frame_(video_decoder_& decoder, frame_sampler_& sampler, AVFrame const* frame,
                         pixel_tubes_span_t out) noexcept {
-    SwsContext* const scaler = sws_getCachedContext(
+    SwsContext* const scaler = libav_().sws_getCachedContext(
         decoder.scaler, frame->width, frame->height, static_cast<AVPixelFormat>(frame->format),
         static_cast<int>(sampler.width), static_cast<int>(sampler.height), AV_PIX_FMT_RGB24,
         SWS_BILINEAR | SWS_ACCURATE_RND | SWS_FULL_CHR_H_INT, nullptr, nullptr, nullptr);
@@ -341,11 +457,12 @@ static void keep_frame_(video_decoder_& decoder, frame_sampler_& sampler, AVFram
         return;
     }
     decoder.scaler = scaler;
-    sws_setColorspaceDetails(scaler, sws_getCoefficients(SWS_CS_ITU601), 0, sws_getCoefficients(SWS_CS_ITU601), 1, 0,
-                             1 << 16, 1 << 16); // BT.601 limited to full range whatever the stream signals, as on GPUs
+    libav_().sws_setColorspaceDetails(scaler, libav_().sws_getCoefficients(SWS_CS_ITU601), 0,
+                                      libav_().sws_getCoefficients(SWS_CS_ITU601), 1, 0, 1 << 16,
+                                      1 << 16); // BT.601 limited to full range whatever the stream signals, as on GPUs
     u8_t* const planes[4] = {sampler.rgb.data(), nullptr, nullptr, nullptr};
     int const strides[4] = {static_cast<int>(sampler.width * video_channels_k), 0, 0, 0};
-    if (sws_scale(scaler, frame->data, frame->linesize, 0, frame->height, planes, strides) !=
+    if (libav_().sws_scale(scaler, frame->data, frame->linesize, 0, frame->height, planes, strides) !=
         static_cast<int>(sampler.height)) {
         sampler.status = {status_code_t::invalid_argument_k, "Frame scaled to the wrong height"};
         return;
@@ -371,21 +488,21 @@ static void keep_frame_(video_decoder_& decoder, frame_sampler_& sampler, AVFram
  *  segment is full. */
 static void receive_frames_(video_decoder_& decoder, frame_sampler_& sampler, pixel_tubes_span_t out) noexcept {
     while (sampler.status == status_code_t::success_k && sampler.kept != sampler.wanted) {
-        int const received = avcodec_receive_frame(decoder.context, decoder.frame);
+        int const received = libav_().avcodec_receive_frame(decoder.context, decoder.frame);
         if (received == AVERROR(EAGAIN) || received == AVERROR_EOF) return;
         if (received < 0) {
             sampler.status = {status_code_t::invalid_argument_k, "Decoder could not produce a frame"};
             return;
         }
         if (sampler.displayed++ % sampler.stride == 0) keep_frame_(decoder, sampler, decoder.frame, out);
-        av_frame_unref(decoder.frame);
+        libav_().av_frame_unref(decoder.frame);
     }
 }
 
 /** Send the parser's current packet, or the flush when it is empty, and pull what it decodes. */
 static void submit_packet_(video_decoder_& decoder, frame_sampler_& sampler, AVPacket* packet,
                            pixel_tubes_span_t out) noexcept {
-    int const sent = avcodec_send_packet(decoder.context, packet);
+    int const sent = libav_().avcodec_send_packet(decoder.context, packet);
     if (sent < 0 && sent != AVERROR(EAGAIN) && sent != AVERROR_EOF)
         sampler.status = {status_code_t::invalid_argument_k, "Decoder rejected a packet"};
     receive_frames_(decoder, sampler, out);
@@ -406,6 +523,7 @@ expected_t um::decode_video_frames(demuxed_t const& clip, video_grid_t grid, vid
     std::size_t const elements = out.extent(0) * cells * out.extent(2) * out.extent(3) * out.extent(4) * out.extent(5);
     pixel_t* const cells_begin = out.data();
     std::fill(cells_begin, cells_begin + elements, pixel_t {0});
+    if (!libav_()) return expected_t::fail(status_code_t::unsupported_k, video_libraries_missing_k);
 
     frame_sampler_ sampler;
     sampler.wanted = static_cast<std::size_t>(grid.temporal_groups) * shape.tube_frames;
@@ -418,21 +536,21 @@ expected_t um::decode_video_frames(demuxed_t const& clip, video_grid_t grid, vid
                                 sampler.height);
 
     AVCodecID const codec_id = to_av_codec_(clip.codec);
-    AVCodec const* const codec = avcodec_find_decoder(codec_id);
+    AVCodec const* const codec = libav_().avcodec_find_decoder(codec_id);
     if (codec == nullptr)
         return expected_t::fail(status_code_t::unsupported_k, "no software decoder for codec {}",
                                 static_cast<int>(clip.codec));
     video_decoder_ decoder;
-    decoder.context = avcodec_alloc_context3(codec);
-    decoder.parser = av_parser_init(codec_id);
-    decoder.packet = av_packet_alloc();
-    decoder.frame = av_frame_alloc();
+    decoder.context = libav_().avcodec_alloc_context3(codec);
+    decoder.parser = libav_().av_parser_init(codec_id);
+    decoder.packet = libav_().av_packet_alloc();
+    decoder.frame = libav_().av_frame_alloc();
     if (decoder.context == nullptr || decoder.parser == nullptr || decoder.packet == nullptr ||
         decoder.frame == nullptr)
         return expected_t::fail(status_code_t::out_of_memory_k, "video decoder setup failed (codec {})",
                                 static_cast<int>(clip.codec));
     decoder.context->thread_count = 1;
-    if (avcodec_open2(decoder.context, codec, nullptr) < 0)
+    if (libav_().avcodec_open2(decoder.context, codec, nullptr) < 0)
         return expected_t::fail(status_code_t::invalid_argument_k, "video decoder open failed (codec {})",
                                 static_cast<int>(clip.codec));
 
@@ -441,9 +559,9 @@ expected_t um::decode_video_frames(demuxed_t const& clip, video_grid_t grid, vid
         u8_t const* data = av_bytes_(clip.annex_b.data() + clip.packet_offsets[index]);
         int remaining = static_cast<int>(clip.packet_offsets[index + 1] - clip.packet_offsets[index]);
         while (remaining > 0 && sampler.status == status_code_t::success_k && sampler.kept != sampler.wanted) {
-            int const used = av_parser_parse2(decoder.parser, decoder.context, &decoder.packet->data,
-                                              &decoder.packet->size, data, remaining, AV_NOPTS_VALUE, AV_NOPTS_VALUE,
-                                              0);
+            int const used = libav_().av_parser_parse2(decoder.parser, decoder.context, &decoder.packet->data,
+                                                       &decoder.packet->size, data, remaining, AV_NOPTS_VALUE,
+                                                       AV_NOPTS_VALUE, 0);
             if (used < 0) {
                 sampler.status = {status_code_t::invalid_argument_k, "Parser rejected the packet bytes"};
                 break;
@@ -453,8 +571,9 @@ expected_t um::decode_video_frames(demuxed_t const& clip, video_grid_t grid, vid
         }
     }
     if (sampler.status == status_code_t::success_k && sampler.kept != sampler.wanted) {
-        av_parser_parse2(decoder.parser, decoder.context, &decoder.packet->data, &decoder.packet->size, nullptr, 0,
-                         AV_NOPTS_VALUE, AV_NOPTS_VALUE, 0); // flushes the access unit the parser still buffers
+        libav_().av_parser_parse2(decoder.parser, decoder.context, &decoder.packet->data, &decoder.packet->size,
+                                  nullptr, 0, AV_NOPTS_VALUE, AV_NOPTS_VALUE,
+                                  0); // flushes the access unit the parser still buffers
         if (decoder.packet->size != 0) submit_packet_(decoder, sampler, decoder.packet, out);
         submit_packet_(decoder, sampler, nullptr, out);
     }

@@ -5,7 +5,7 @@
  *  @brief The verbs of @c train.h in a build without CUDA: training runs on NVIDIA alone, so no
  *      mesh or trainer is ever created.
  *
- *  Every verb is submitted and deferred like any call. A @c NULL trainer or mesh is refused with
+ *  Every verb is routed like any call. A @c NULL trainer or mesh is refused with
  *  @c uform_status_uninitialized_k, and all other calls with @c uform_status_unsupported_k.
  *  The frees stay callable.
  */
@@ -22,42 +22,46 @@ template <typename arguments_type_>
 concept a_trainer_stepping_call = std::same_as<decltype(arguments_type_::trainer), uform_trainer_t>;
 
 /** Finish a training verb this build cannot run, leaving every handle it would create null. */
-template <auto verb_, typename arguments_type_>
-static void refuse(arguments_type_* arguments) noexcept {
-    if (submitted<verb_>(arguments)) return;
-    call_outcome_t outcome(*arguments);
+template <typename arguments_type_>
+static prepared_call_t refuse(arguments_type_& arguments) noexcept {
     if constexpr (a_mesh_creating_call<arguments_type_>)
-        if (arguments->mesh) *arguments->mesh = nullptr;
+        if (arguments.mesh) *arguments.mesh = nullptr;
     if constexpr (a_trainer_creating_call<arguments_type_>)
-        if (arguments->trainer) *arguments->trainer = nullptr;
+        if (arguments.trainer) *arguments.trainer = nullptr;
     if constexpr (a_trainer_stepping_call<arguments_type_>)
-        if (!arguments->trainer)
-            return propagate_error(uform_status_uninitialized_k, outcome, "The trainer must not be null"), void();
-    propagate_error(uform_status_unsupported_k, outcome, "This build trains on no GPU");
+        if (!arguments.trainer) return {{uform_status_uninitialized_k, "The trainer must not be null"}};
+    return {{uform_status_unsupported_k, "This build trains on no GPU"}};
 }
 
 extern "C" {
 
 UFORM_EXPORT int uform_training_compiled(void) { return 0; }
 
-UFORM_EXPORT void uform_mesh_bootstrap(uform_mesh_bootstrap_t* arguments) { refuse<uform_mesh_bootstrap>(arguments); }
+UFORM_EXPORT void uform_mesh_bootstrap(uform_mesh_bootstrap_t* arguments) {
+    route<&refuse<uform_mesh_bootstrap_t>>(arguments);
+}
 
 UFORM_EXPORT void uform_mesh_describe(uform_mesh_describe_t* arguments) {
-    call_outcome_t outcome(arguments->outcome);
     if (!arguments->mesh)
-        return propagate_error(uform_status_uninitialized_k, outcome, "The mesh must not be null"), void();
-    propagate_error(uform_status_unsupported_k, outcome, "This build trains on no GPU");
+        return propagate_error(uform_status_uninitialized_k, arguments->outcome, "The mesh must not be null"), void();
+    propagate_error(uform_status_unsupported_k, arguments->outcome, "This build trains on no GPU");
 }
 
 UFORM_EXPORT void uform_mesh_free(uform_mesh_t) {}
 
 UFORM_EXPORT void uform_trainer_init_vram(uform_trainer_init_vram_t* arguments) {
-    refuse<uform_trainer_init_vram>(arguments);
+    route<&refuse<uform_trainer_init_vram_t>>(arguments);
 }
 
-UFORM_EXPORT void uform_trainer_step(uform_trainer_step_t* arguments) { refuse<uform_trainer_step>(arguments); }
+UFORM_EXPORT void uform_trainer_step(uform_trainer_step_t* arguments) {
+    route<&refuse<uform_trainer_step_t>>(arguments);
+}
 
-UFORM_EXPORT void uform_trainer_save(uform_trainer_save_t* arguments) { refuse<uform_trainer_save>(arguments); }
+UFORM_EXPORT void uform_trainer_save(uform_trainer_save_t* arguments) {
+    route<&refuse<uform_trainer_save_t>>(arguments);
+}
+
+UFORM_EXPORT void uform_trainer_close(uform_trainer_t) {}
 
 UFORM_EXPORT void uform_trainer_free(uform_trainer_t) {}
 

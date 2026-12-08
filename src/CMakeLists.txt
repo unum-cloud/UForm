@@ -89,10 +89,12 @@ set(uform_class_serial_kept_ ${UFORM_MULTIVERSIONED})
 set(uform_class_serial_macro_ SERIAL)
 set(uform_cpu_rows_ serial)
 
-# A WebAssembly module carries the one SIMD capability its toolchain declares, so its verdicts read the compiler's own
-# macros rather than a NumKong probe.
+# A WebAssembly module carries the one SIMD capability UFORM_MARCH declares, so its verdicts read the compiler's own
+# macros under the floor's flags rather than a NumKong probe.
 if (CMAKE_SYSTEM_NAME STREQUAL "Emscripten" OR CMAKE_SYSTEM_NAME STREQUAL "WASI")
     include(CheckCXXSourceCompiles)
+    # A list of flags, which the probes pass through as they do definitions
+    set(CMAKE_REQUIRED_DEFINITIONS ${uform_target_arch_flags_})
     check_cxx_source_compiles(
         "#if !defined(__wasm_simd128__)\n#error\n#endif\nint main() { return 0; }" uform_target_v128_compiles_
     )
@@ -412,7 +414,9 @@ endif ()
 # use, as the CUDA driver and the HIP runtime are, so the entries link no framework.
 if (UFORM_METAL_ARCH)
     uform_variants(encoder vram apple ${uform_apple_classes_})
-    target_sources(uform_encoder_vram_apple_variants PRIVATE encoder/vram_entries_apple.cpp)
+    target_sources(uform_encoder_vram_apple_variants PRIVATE encoder/vram_entries_apple.cpp vram/metal_handler.cpp)
+    # The completion handler is a block literal, which Clang spells only with its blocks extension
+    set_source_files_properties(vram/metal_handler.cpp PROPERTIES COMPILE_OPTIONS "-fblocks")
     target_link_libraries(
         uform_encoder_vram_apple_variants
         PRIVATE $<BUILD_INTERFACE:numkong::metal_capabilities_compiled>
@@ -437,36 +441,12 @@ if (NOT UFORM_MULTIVERSIONED)
     target_link_libraries(uform_host PUBLIC $<BUILD_INTERFACE:numkong::cpu_capabilities_compiled>)
 endif ()
 
-# The host decoders and the verbs over encoded files, over the codecs the top-level file discovers; without
-# UFORM_WITH_CODECS a build takes already-decoded media instead, and its verbs over files report themselves unsupported.
+# The host decoders and the verbs over encoded files, over the codec headers the top-level file fetches; the decoders
+# open the libraries themselves at first use. Without UFORM_WITH_CODECS a build takes already-decoded media instead, and
+# its verbs over files report themselves unsupported.
 if (UFORM_WITH_CODECS)
-    uform_find_library(UFORM_SWSCALE_LIBRARY swscale)
-    if (NOT UFORM_SWSCALE_LIBRARY)
-        message(FATAL_ERROR "uform: libswscale not found — install the ffmpeg dev package: "
-                            "sudo apt install libswscale-dev."
-        )
-    endif ()
-    uform_find_library(UFORM_TURBOJPEG_LIBRARY turbojpeg)
-    if (NOT UFORM_TURBOJPEG_LIBRARY)
-        message(FATAL_ERROR "uform: libturbojpeg not found — install the TurboJPEG dev package: "
-                            "sudo apt install libturbojpeg0-dev."
-        )
-    endif ()
-    # A TurboJPEG under CMAKE_PREFIX_PATH compiles against its own header, not the system's.
-    find_path(UFORM_TURBOJPEG_INCLUDE_DIR turbojpeg.h)
     target_sources(uform_host PRIVATE encode_media.cpp media/image.cpp media/video.cpp media/audio.cpp)
-    target_include_directories(uform_host SYSTEM BEFORE PRIVATE "${UFORM_TURBOJPEG_INCLUDE_DIR}")
-    target_link_libraries(
-        uform_host
-        PUBLIC "${UFORM_TURBOJPEG_LIBRARY}"
-               PNG::PNG
-               "${UFORM_WEBP_LIBRARY}"
-               "${UFORM_AVFORMAT_LIBRARY}"
-               "${UFORM_AVCODEC_LIBRARY}"
-               "${UFORM_AVUTIL_LIBRARY}"
-               "${UFORM_SWRESAMPLE_LIBRARY}"
-               "${UFORM_SWSCALE_LIBRARY}"
-    )
+    target_include_directories(uform_host SYSTEM PRIVATE ${uform_codec_includes_})
 else ()
     target_sources(uform_host PRIVATE encode_media_absent.cpp)
 endif ()
@@ -602,20 +582,13 @@ if (UFORM_BUILD_TRAIN)
                 "${uform_cudf_prefix_}/rapids_logger/include"
     )
 
-    # Image decode: nvJPEG + NPP on the GPU, the three CPU codecs for the fallback.
-    target_link_libraries(uform_loaders PRIVATE CUDA::nvjpeg CUDA::nppig CUDA::nppc PNG::PNG "${UFORM_WEBP_LIBRARY}")
+    # Image decode: nvJPEG + NPP on the GPU; the CPU fallback and the host audio and video demux reach the codecs through
+    # `uform_host`, which opens them at first use.
+    target_link_libraries(uform_loaders PRIVATE CUDA::nvjpeg CUDA::nppig CUDA::nppc)
 
-    # Video: NVDEC decode + libavformat/avcodec host demux to Annex-B (the nv-codec-headers carry the `cuvid*` decls).
-    # The libav headers live under the multiarch `/usr/include/<triple>` prefix.
+    # Video: NVDEC decode over the host demux to Annex-B (the nv-codec-headers carry the `cuvid*` decls).
     target_include_directories(uform_loaders SYSTEM PRIVATE "${ffnvcodec_SOURCE_DIR}/include")
-    target_link_libraries(
-        uform_loaders PRIVATE "${UFORM_NVCUVID_LIBRARY}" "${UFORM_AVFORMAT_LIBRARY}" "${UFORM_AVCODEC_LIBRARY}"
-                              "${UFORM_AVUTIL_LIBRARY}"
-    )
-
-    # Audio: libavcodec decode + libswresample resample to mono float (no GPU audio codec exists). Shares the libav*
-    # demux targets already linked above for video; adds the resampler, and the scaler the host video decode uses.
-    target_link_libraries(uform_loaders PRIVATE "${UFORM_SWRESAMPLE_LIBRARY}" "${UFORM_SWSCALE_LIBRARY}")
+    target_link_libraries(uform_loaders PRIVATE "${UFORM_NVCUVID_LIBRARY}")
 
     # The host-side media demux and decode run on ForkUnion pools, public because the loader headers take `fu::pool_t`.
     target_link_libraries(uform_loaders PUBLIC forkunion::cpp)
@@ -638,6 +611,8 @@ endif ()
 if (NOT UFORM_BUILD_LIBRARIES)
     set(uform_library_exclusion_ EXCLUDE_FROM_ALL)
 endif ()
+# Both flavors start ForkUnion's pools, whose `pthread_*` glibc before 2.34 keeps in `libpthread`.
+find_package(Threads REQUIRED)
 # WASI SDK's `libc++.a` is not position-independent, so WASI builds the static flavor alone.
 if (CMAKE_SYSTEM_NAME STREQUAL "WASI")
     set(uform_libraries_ uform_static)
@@ -647,7 +622,9 @@ else ()
     set_target_properties(uform_shared PROPERTIES EXPORT_NAME shared)
     # The encoder's variants follow `uform_host`, so the baseline's copy of an inline function they share comes first.
     target_link_libraries(uform_shared PRIVATE uform_host ${uform_encoder_variants_})
-    target_link_libraries(uform_shared PUBLIC uform_abi PRIVATE $<BUILD_INTERFACE:uform_engine_>)
+    target_link_libraries(
+        uform_shared PUBLIC uform_abi PRIVATE $<BUILD_INTERFACE:uform_engine_> Threads::Threads ${CMAKE_DL_LIBS}
+    )
     if (TARGET uform_nvidia_train)
         target_link_libraries(uform_shared PRIVATE uform_nvidia_train uform::train)
     endif ()
@@ -681,21 +658,13 @@ add_library(
 )
 add_library(uform::static ALIAS uform_static)
 set_target_properties(uform_static PROPERTIES EXPORT_NAME static)
-target_link_libraries(uform_static PUBLIC uform_abi PRIVATE $<BUILD_INTERFACE:uform_engine_>)
-# The system codecs the host decoders call stay shared libraries, which an archive can only name to its consumers.
-if (UFORM_WITH_CODECS)
-    target_link_libraries(
-        uform_static
-        INTERFACE "${UFORM_TURBOJPEG_LIBRARY}"
-                  PNG::PNG
-                  "${UFORM_WEBP_LIBRARY}"
-                  "${UFORM_AVFORMAT_LIBRARY}"
-                  "${UFORM_AVCODEC_LIBRARY}"
-                  "${UFORM_AVUTIL_LIBRARY}"
-                  "${UFORM_SWRESAMPLE_LIBRARY}"
-                  "${UFORM_SWSCALE_LIBRARY}"
-    )
+# NumKong's objects are bitcode when its archive optimizes at link time, so this archive indexes and links them alike.
+get_target_property(uform_numkong_ipo_ numkong_static INTERPROCEDURAL_OPTIMIZATION)
+if (uform_numkong_ipo_)
+    set_target_properties(uform_static PROPERTIES INTERPROCEDURAL_OPTIMIZATION TRUE)
+    target_link_options(uform_static INTERFACE ${CMAKE_C_COMPILE_OPTIONS_IPO} ${CMAKE_C_LINK_OPTIONS_IPO})
 endif ()
+target_link_libraries(uform_static PUBLIC uform_abi Threads::Threads PRIVATE $<BUILD_INTERFACE:uform_engine_>)
 # NumKong compiles each GPU generation into an object library of its own beside its archive's objects, which the
 # archive therefore takes one by one, naming to its consumers the vendor runtime those units launch through.
 foreach (
@@ -726,10 +695,9 @@ endif ()
 if (TARGET numkong_metal_)
     target_link_libraries(uform_static INTERFACE "-framework Metal" "-framework Foundation")
 endif ()
-# Each GPU vendor's variants join both flavors above and open that vendor's driver at first use, linking none.
-if (TARGET uform_encoder_vram_nvidia_variants OR TARGET uform_encoder_vram_amd_variants)
-    target_link_libraries(uform_static INTERFACE ${CMAKE_DL_LIBS})
-endif ()
+# The host code opens each GPU vendor's driver and each codec at first use, linking none, and glibc before 2.34 keeps
+# `dlopen` in libdl.
+target_link_libraries(uform_static INTERFACE ${CMAKE_DL_LIBS})
 # The training verbs join both flavors with UFORM_BUILD_TRAIN, and the archive names the training stack to its
 # consumers.
 if (TARGET uform_nvidia_train)

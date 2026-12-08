@@ -36,22 +36,32 @@
  *  An executor runs one call at a time. A call that finds another one holding its executor, from
  *  any thread, finishes @c uform_status_contended_k without running.
  *
- *  A deferred call on a caller-exclusive executor returns once handed to the executor's thread 0,
- *  which runs it there, forks included, and finishes it, so polling alone sees it final. A deferred
- *  call on a caller-inclusive executor, whose threads need their caller, or on a VRAM executor,
- *  whose caller stages and feeds its devices, runs at submission and is final on return. Submission
- *  copies the structure; everything it points to must stay allocated and unchanged until the call
- *  is final, and @c outcome->status reads @c uform_status_deferred_k until then.
+ *  A call that runs inline runs its sequential host steps on the submitting thread, joins its
+ *  parallel host steps, waits for any device work, and returns with the call final; the submitting
+ *  thread contributes its own slice when the pool is caller-inclusive. A deferred call on a RAM
+ *  executor is handed to the pool, whose first worker runs the sequential steps and forks and joins
+ *  each parallel step. A deferred call may return before its outcome is final. A call without an
+ *  executor, or any call in a build without OS threads, runs inline: the submitting thread runs
+ *  every step and returns with the call final.
+ *
+ *  On a VRAM executor the submitting thread runs the sequential host steps and submits the device
+ *  work; for a verb whose documentation says its stream finishes it, a completion callback
+ *  publishes the final outcome, and every other VRAM verb waits for its device and returns with the
+ *  call final. Read the outcome through @c uform_outcome_status or @c uform_outcome_wait before
+ *  using any output. Input bytes the structure points to stay allocated and unchanged until the
+ *  call is final, and output storage stays allocated until then and is read only once the final
+ *  outcome is acquired.
  *
  *  A call lets go of its arena and of the handles it names, then of its executor, and only then
  *  stores the message and the final status with release ordering. A caller that reads the status
  *  final with acquire ordering may reuse the arena, submit the next call or free any handle at
- *  once. Waits, drains and frees only wait: the executor's own threads finish every call. A free
- *  waits for the calls naming its handle, so one issued from a callback of such a call waits on
- *  itself. A call stops early only when its progress handler returns @c uform_cancel_k.
+ *  once. Waits, drains and frees only wait: the executor's threads, or a stream's callback, finish
+ *  every call. A free waits for the calls naming its handle, so one issued from a callback of such
+ *  a call waits on itself, while an executor's drain issued from one answers
+ *  @c uform_status_contended_k. Only a progress handler that returns @c uform_cancel_k stops a call
+ *  before its last step.
  *
- *  One thread keeps several executors busy by giving each a deferred call and polling the statuses.
- *  A VRAM call is final when it returns, so a manager submits it last:
+ *  One thread keeps several executors busy by giving each a deferred call and polling the statuses:
  *
  *  @code{.c}
  *  uform_outcome_t text_outcome = {0}, image_outcome = {0};
@@ -782,8 +792,9 @@ typedef struct uform_executor_for_ram_t {
      *  monoversioned build's class, @c uform_status_unsupported_k. */
     uform_cpu_class_t cpu_class_ceiling;
 
-    /** Threads to spawn; zero takes 7/8 of the cores those domains span, less the coordinating
-     *  caller's own. More than one is @c uform_status_unsupported_k in a build without threads. */
+    /** Threads to spawn; zero takes seven eighths of the cores near the one memory domain @c ram
+     *  names, or of the whole machine for none or several. More than one is
+     *  @c uform_status_unsupported_k in a build without threads. */
     size_t threads;
 
     /** The @b optional ceiling on each thread's scratch, past which a call answers
@@ -834,6 +845,9 @@ typedef struct uform_executor_for_vram_t {
      *  most; zero lets scratch grow as batches ask. A call whose activations would pass the
      *  ceiling answers @c uform_status_out_of_memory_k . */
     size_t scratch_limit;
+
+    /** Host decoder threads, the caller included; zero takes the default for their placement. */
+    size_t threads;
 } uform_executor_for_vram_t;
 
 /**
@@ -856,9 +870,9 @@ typedef struct uform_executor_for_vram_t {
  *
  *  Text and JPEG images never leave the device; the rest of decoding - container demux, PNG and
  *  WebP, audio, and every modality on AMD - runs on host threads the executor spawns beside its
- *  streams, 7/8 of the cores local to the memory domains @c ram names, dispatching under its
- *  @c cpu_class_ceiling . Their thread 0 runs a deferred call, and a GPU executor never changes any
- *  device flag that spans the process.
+ *  streams, @c threads of them near the one memory domain @c ram names, dispatching under its
+ *  @c cpu_class_ceiling . The submitting thread joins them as their first, and a GPU executor never
+ *  changes any device flag that spans the process.
  */
 UFORM_EXPORT void uform_executor_for_vram(uform_executor_for_vram_t* arguments);
 
@@ -891,13 +905,23 @@ typedef struct uform_executor_drain_t {
  *  from a callback of the call it would wait on. */
 UFORM_EXPORT void uform_executor_drain(uform_executor_drain_t* arguments);
 
-/** Waits until no call holds the executor, releases what it owns, its streams included, and frees
- *  it; @c NULL is safe. Answers @c uform_status_contended_k and frees nothing while an arena made
- *  with it lives, as @c uform_arena_free does while an export is open. Free every trainer and mesh
- *  made with it first; a thread must not free an executor another thread still submits to. Never
- *  call it from a callback of a call on the same executor: it would wait on that call forever,
- *  which Debug builds assert. */
-UFORM_EXPORT uform_status_t uform_executor_free(uform_executor_t executor);
+/**
+ *  @brief Closes an executor: refuses every later call on it and every new arena made with it with
+ *      @c uform_status_uninitialized_k, waits until no call holds it, then joins its threads and
+ *      releases its devices and streams at once, keeping a shell; while arenas made with it are
+ *      open, the free of the last one releases instead. @c NULL and a second close do nothing.
+ *
+ *  For bindings whose references are shared, where the last reference may die long after the
+ *  caller is done; C, C++ and Rust may call @c uform_executor_free alone. Never call it from a
+ *  callback of a call it holds, as the close waits for that call.
+ */
+UFORM_EXPORT void uform_executor_close(uform_executor_t executor);
+
+/** Frees an executor, closing it first if no close did; @c NULL is safe, and it cannot fail, so
+ *  takes no outcome. Free every arena, trainer and mesh made with it first; a thread must not free
+ *  an executor another thread still submits to. Never call it from a callback of a call it holds:
+ *  it would wait on that call forever. */
+UFORM_EXPORT void uform_executor_free(uform_executor_t executor);
 
 /** The arguments of @c uform_executor_stream. */
 typedef struct uform_executor_stream_t {
@@ -921,9 +945,10 @@ typedef struct uform_executor_stream_t {
  *      work against the calls the executor runs there.
  *
  *  @par Statuses:
- *  - @c uform_status_unsupported_k A RAM executor, which drives no stream.
- *  - @c uform_status_invalid_argument_k A @c NULL executor or output, or a position past
- *    every stream the executor drives.
+ *  - @c uform_status_unsupported_k A RAM executor.
+ *  - @c uform_status_uninitialized_k A @c NULL executor.
+ *  - @c uform_status_invalid_argument_k A @c NULL output, or a position
+ *    past every stream the executor drives.
  */
 UFORM_EXPORT void uform_executor_stream(uform_executor_stream_t* arguments);
 
@@ -960,8 +985,9 @@ typedef struct uform_executor_follow_t {
  *  - @c uform_status_contended_k A call holds the executor.
  *  - @c uform_status_config_mismatch_k A foreign stream on another device.
  *  - @c uform_status_unsupported_k A RAM or Metal executor.
- *  - @c uform_status_invalid_argument_k Neither or both of @c event and @c stream, a @c NULL
- *    executor, or a position past the executor's streams.
+ *  - @c uform_status_uninitialized_k A @c NULL executor.
+ *  - @c uform_status_invalid_argument_k Neither or both of @c event and @c stream, or a position
+ *    past the executor's streams.
  *  - @c uform_status_device_k The driver refused the wait.
  */
 UFORM_EXPORT void uform_executor_follow(uform_executor_follow_t* arguments);
@@ -992,8 +1018,8 @@ typedef struct uform_executor_accepts_t {
  *  @par Statuses:
  *  - @c uform_status_config_mismatch_k The foreign stream sits on another device.
  *  - @c uform_status_unsupported_k A RAM or Metal executor.
- *  - @c uform_status_invalid_argument_k A @c NULL executor, or a position past the executor's
- *    streams.
+ *  - @c uform_status_uninitialized_k A @c NULL executor.
+ *  - @c uform_status_invalid_argument_k A position past the executor's streams.
  *  - @c uform_status_device_k The driver could not name the foreign stream's device.
  */
 UFORM_EXPORT void uform_executor_accepts(uform_executor_accepts_t* arguments);
@@ -1009,7 +1035,7 @@ UFORM_EXPORT void uform_executor_accepts(uform_executor_accepts_t* arguments);
  *  everything it held, so a steady loop allocates once. To keep one call's outputs alive past the
  *  next call, pass the next call another arena.
  *
- *  - A @c NULL arena is refused with @c uform_status_invalid_argument_k.
+ *  - A @c NULL arena is refused with @c uform_status_uninitialized_k.
  *  - A call whose inputs point into the arena it is about to rewind reports
  *    @c uform_status_invalid_argument_k.
  *  - An arena serves one call at a time; a second call naming it finishes @c uform_status_contended_k, and a
@@ -1050,20 +1076,30 @@ typedef struct uform_arena_init_t {
 UFORM_EXPORT void uform_arena_init(uform_arena_init_t* arguments);
 
 /**
- *  @brief Frees the arena and every output in it, unless an export of them is open.
- *  @param[in,out] arena The arena to be freed; invalid afterwards, unless the free was refused.
- *  @return @c uform_status_success_k once freed, @c NULL included, or @c uform_status_contended_k
- *      with nothing freed while @c uform_arena_export_open counts an open export.
+ *  @brief Closes an arena: refuses every later call naming it with @c uform_status_uninitialized_k,
+ *      waits until every deferred call naming it is final, then frees every output in it, keeping a
+ *      shell. @c NULL and a second close do nothing. Close every export of its outputs first.
+ *
+ *  For bindings whose references are shared, where the last reference may die long after the
+ *  caller is done; C, C++ and Rust may call @c uform_arena_free alone. Never call it from a
+ *  callback of a call it holds, as the close waits for that call.
+ */
+UFORM_EXPORT void uform_arena_close(uform_arena_t arena);
+
+/**
+ *  @brief Frees the arena and every output in it, closing it first if no close did; @c NULL is
+ *      safe, and it cannot fail, so takes no outcome. Close every export of its outputs first.
+ *  @param[in,out] arena The arena to be freed; invalid afterwards.
  *
  *  Waits until every deferred call naming the handle is final.
  */
-UFORM_EXPORT uform_status_t uform_arena_free(uform_arena_t arena);
+UFORM_EXPORT void uform_arena_free(uform_arena_t arena);
 
 /**
  *  @brief Counts one more export of the arena's outputs, a view a consumer reads in place, so no
  *      call rewinds them and no free releases them until @c uform_arena_export_close .
- *  @return @c uform_status_success_k once counted; @c uform_status_invalid_argument_k for a
- *      @c NULL arena; @c uform_status_contended_k while a call holds the arena; and
+ *  @return @c uform_status_success_k once counted; @c uform_status_uninitialized_k for a
+ *      @c NULL or closed arena; @c uform_status_contended_k while a call holds the arena; and
  *      @c uform_status_overflow_k past @c UINT32_MAX open exports.
  *
  *  While any export is open, every call naming the arena answers @c uform_status_contended_k
@@ -1148,7 +1184,8 @@ typedef struct uform_arena_describe_t {
  *      reads them as host memory or hands them to device code without remembering that executor.
  *
  *  @par Statuses:
- *  - @c uform_status_invalid_argument_k A @c NULL arena or description.
+ *  - @c uform_status_uninitialized_k A @c NULL arena.
+ *  - @c uform_status_invalid_argument_k A @c NULL description.
  */
 UFORM_EXPORT void uform_arena_describe(uform_arena_describe_t* arguments);
 

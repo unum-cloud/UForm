@@ -262,7 +262,9 @@ typedef struct landed_t {
     size_t tokens;
 } landed_t;
 
-/** Runs @p verb over @p inputs into @p landed, final on return even when deferred. */
+/** Runs @p verb over @p inputs into @p landed and returns with the call final: a blocking call runs
+ *  inline, and a deferred one on one GPU, finished by the stream, is waited on before its stats,
+ *  which live in this frame, go out of scope. */
 static void encode(verb_t verb, inputs_t const* inputs, uform_model_t model, uform_executor_t executor,
                    uform_arena_t arena, uform_completion_t completion, uform_progress_t progress, landed_t* landed) {
     memset(landed, 0, sizeof(*landed));
@@ -317,6 +319,12 @@ static void encode(verb_t verb, inputs_t const* inputs, uform_model_t model, ufo
                                              .progress = progress,
                                              .stats = &audio_stats});
         break;
+    }
+    // A deferred encode may still read deferred until its stream finishes it
+    if (completion == uform_completion_deferred_k) {
+        uform_status_t const submitted = uform_outcome_status(&landed->outcome);
+        expect_(submitted == uform_status_deferred_k || submitted == uform_status_success_k);
+        uform_outcome_wait(&landed->outcome);
     }
     expect_(landed->outcome.status != uform_status_deferred_k);
     landed->tokens = text_stats.tokens + image_stats.tokens + audio_stats.tokens;
@@ -478,7 +486,7 @@ static void test_executor_leaves_its_creator_cores(void) {
         &(uform_executor_for_vram_t) {.executor = &executor, .outcome = &outcome, .vram = {&device, 1}});
     expect_success_at(&outcome, __FILE__, __LINE__);
     expect_(caller_cores() == cores);
-    expect_(uform_executor_free(executor) == uform_status_success_k);
+    uform_executor_free(executor);
 }
 
 /** A mesh spans every visible GPU, so it gets an executor of its own over all of them; a build
@@ -504,9 +512,27 @@ static char const* test_mesh_dispatches_as_a_known_class(void) {
         expect_(layout.gpu_class != uform_gpu_class_unknown_k);
         printf("- Mesh: %zu GPUs dispatching as %s\n", layout.gpus_per_host_domain,
                uform_gpu_class_name(layout.gpu_class));
+        // A closed trainer refuses every later step, and a second close does nothing
+        uform_trainer_t trainer = NULL;
+        uform_trainer_init_vram(&(uform_trainer_init_vram_t) {
+            .trainer = &trainer,
+            .executor = box,
+            .outcome = &outcome,
+            .depth = 2,
+            .hidden = 128,
+            .batch = {.max_rows_per_device = 2, .max_segments_per_device = 4, .max_columns_per_row = 64},
+            .schedule = {.steps = 1},
+            .mesh = mesh});
+        if (expect_success_at(&outcome, __FILE__, __LINE__)) {
+            uform_trainer_close(trainer);
+            uform_trainer_step(&(uform_trainer_step_t) {.trainer = trainer, .executor = box, .outcome = &outcome});
+            expect_(outcome.status == uform_status_uninitialized_k);
+            uform_trainer_close(trainer);
+            uform_trainer_free(trainer);
+        }
         uform_mesh_free(mesh);
     }
-    expect_(uform_executor_free(box) == uform_status_success_k);
+    uform_executor_free(box);
     return trains ? NULL : "built without UFORM_BUILD_TRAIN";
 }
 
@@ -535,7 +561,7 @@ static void test_model_loads_on_every_listed_ordinal(uform_bytes_view_t path) {
                                                           .quantization = uform_scalar_bf16_k});
         expect_success_at(&outcome, __FILE__, __LINE__);
         uform_model_free(replica);
-        expect_(uform_executor_free(single) == uform_status_success_k);
+        uform_executor_free(single);
     }
 }
 
@@ -697,8 +723,8 @@ int main(int argc, char* argv[]) {
     uform_arena_free(host.arena);
     uform_model_free(gpu.model);
     uform_model_free(host.model);
-    expect_(uform_executor_free(gpu.executor) == uform_status_success_k);
-    expect_(uform_executor_free(host.executor) == uform_status_success_k);
+    uform_executor_free(gpu.executor);
+    uform_executor_free(host.executor);
     cuDevicePrimaryCtxRelease(handle);
     return finish_test_run();
 }

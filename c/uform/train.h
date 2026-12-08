@@ -494,8 +494,8 @@ typedef struct uform_mesh_describe_t {
 /** Reports a mesh's shape and this process's place in it. */
 UFORM_EXPORT void uform_mesh_describe(uform_mesh_describe_t* arguments);
 
-/** Leaves the mesh; @c NULL is safe, and it cannot fail, so takes no outcome. Each trainer made
- *  over it holds it, so the last of them and this free, in any order, deletes it. */
+/** Waits for the calls naming the mesh, then frees it; @c NULL is safe, and it cannot fail, so
+ *  takes no outcome. Free every trainer made over it first. */
 UFORM_EXPORT void uform_mesh_free(uform_mesh_t mesh);
 
 /** The canonical spelling of a multimem tier, as
@@ -766,8 +766,20 @@ typedef struct uform_trainer_save_t {
  *  return at once. */
 UFORM_EXPORT void uform_trainer_save(uform_trainer_save_t* arguments);
 
-/** Frees a trainer and leaves the mesh; @c NULL is safe, and it cannot fail, so takes no outcome.
- *  Every call using it must be final. */
+/**
+ *  @brief Closes a trainer: waits out the calls already naming it, then releases its optimizer
+ *      state, device buffers, threads and a one-process mesh of its own at once, keeping a shell
+ *      that answers @c uform_status_uninitialized_k to every later step or save naming it.
+ *      @c NULL and a second close do nothing.
+ *
+ *  For bindings whose references are shared, where the last reference may die long after the
+ *  caller is done; C, C++ and Rust may call @c uform_trainer_free alone. Never call it from a
+ *  callback of a call it holds, such as a progress handler, as the close waits for that call.
+ */
+UFORM_EXPORT void uform_trainer_close(uform_trainer_t trainer);
+
+/** Frees a trainer, closing it first if no close did; @c NULL is safe, and it cannot fail, so
+ *  takes no outcome. */
 UFORM_EXPORT void uform_trainer_free(uform_trainer_t trainer);
 
 #ifdef __cplusplus

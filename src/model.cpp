@@ -20,7 +20,7 @@
 using namespace unum::uform;
 namespace ue = unum::uform::encoder;
 
-uform_model_handle_t::~uform_model_handle_t() noexcept {
+void uform_model_handle_t::release() noexcept {
     std::visit(
         [&]<vendored_residency_t residency_>(encoder_verbs<residency_> const* verbs) noexcept {
             for (uf::vram_replica_t& replica : towers) {
@@ -33,6 +33,8 @@ uform_model_handle_t::~uform_model_handle_t() noexcept {
             }
         },
         tables);
+    towers.clear();
+    choice_inverse_temperatures = {};
 }
 
 /** What a load was doing when the engine failed, which picks the message a malformed file gets. */
@@ -290,55 +292,52 @@ static bool rejects_load(arguments_type_ const& arguments, uform_bytes_view_t so
     if constexpr (a_path_naming_load<arguments_type_>) // a NUL inside the path names another file
         if (std::memchr(source.data, 0, source.length))
             return !propagate_error(uform_status_invalid_argument_k, outcome, "The checkpoint path holds a NUL byte");
+    // A value the enum never names is malformed; a named one blocks never run in is unsupported
+    if (!listed_in(scalars_k, arguments.quantization))
+        return !propagate_error(uform_status_invalid_argument_k, outcome, "The quantization names no value");
     return !precision_of(arguments.quantization, precision, outcome);
 }
 
-extern "C" {
-
-UFORM_EXPORT void uform_model_load_ram(uform_model_load_ram_t* arguments) {
-    if (submitted<uform_model_load_ram>(arguments)) return;
-    call_outcome_t outcome(*arguments);
+static prepared_call_t serve_model_load_ram(uform_model_load_ram_t& arguments) noexcept {
+    prepared_call_t prepared;
     ue::precision_t precision {};
-    if (rejects_load(*arguments, arguments->path, precision, outcome)) return;
-    load_ram(arguments->model, arguments->executor, arguments->cpu_class_ceiling, map_checkpoint(arguments->path),
-             precision, arguments->progress, outcome);
+    if (!rejects_load(arguments, arguments.path, precision, &prepared.outcome))
+        load_ram(arguments.model, arguments.executor, arguments.cpu_class_ceiling, map_checkpoint(arguments.path),
+                 precision, arguments.progress, &prepared.outcome);
+    return prepared;
 }
 
-UFORM_EXPORT void uform_model_load_ram_buffer(uform_model_load_ram_buffer_t* arguments) {
-    if (submitted<uform_model_load_ram_buffer>(arguments)) return;
-    call_outcome_t outcome(*arguments);
+static prepared_call_t serve_model_load_ram_buffer(uform_model_load_ram_buffer_t& arguments) noexcept {
+    prepared_call_t prepared;
     ue::precision_t precision {};
-    if (rejects_load(*arguments, arguments->buffer, precision, outcome)) return;
-    load_ram(arguments->model, arguments->executor, arguments->cpu_class_ceiling, view_checkpoint(arguments->buffer),
-             precision, arguments->progress, outcome);
+    if (!rejects_load(arguments, arguments.buffer, precision, &prepared.outcome))
+        load_ram(arguments.model, arguments.executor, arguments.cpu_class_ceiling, view_checkpoint(arguments.buffer),
+                 precision, arguments.progress, &prepared.outcome);
+    return prepared;
 }
 
-UFORM_EXPORT void uform_model_load_vram(uform_model_load_vram_t* arguments) {
-    if (submitted<uform_model_load_vram>(arguments)) return;
-    call_outcome_t outcome(*arguments);
+static prepared_call_t serve_model_load_vram(uform_model_load_vram_t& arguments) noexcept {
+    prepared_call_t prepared;
     ue::precision_t precision {};
-    if (rejects_load(*arguments, arguments->path, precision, outcome)) return;
-    load_vram(arguments->model, arguments->executor, arguments->vram, arguments->gpu_class_ceiling,
-              map_checkpoint(arguments->path), precision, arguments->progress, outcome);
+    if (!rejects_load(arguments, arguments.path, precision, &prepared.outcome))
+        load_vram(arguments.model, arguments.executor, arguments.vram, arguments.gpu_class_ceiling,
+                  map_checkpoint(arguments.path), precision, arguments.progress, &prepared.outcome);
+    return prepared;
 }
 
-UFORM_EXPORT void uform_model_load_vram_buffer(uform_model_load_vram_buffer_t* arguments) {
-    if (submitted<uform_model_load_vram_buffer>(arguments)) return;
-    call_outcome_t outcome(*arguments);
+static prepared_call_t serve_model_load_vram_buffer(uform_model_load_vram_buffer_t& arguments) noexcept {
+    prepared_call_t prepared;
     ue::precision_t precision {};
-    if (rejects_load(*arguments, arguments->buffer, precision, outcome)) return;
-    load_vram(arguments->model, arguments->executor, arguments->vram, arguments->gpu_class_ceiling,
-              view_checkpoint(arguments->buffer), precision, arguments->progress, outcome);
+    if (!rejects_load(arguments, arguments.buffer, precision, &prepared.outcome))
+        load_vram(arguments.model, arguments.executor, arguments.vram, arguments.gpu_class_ceiling,
+                  view_checkpoint(arguments.buffer), precision, arguments.progress, &prepared.outcome);
+    return prepared;
 }
 
-UFORM_EXPORT void uform_model_describe(uform_model_describe_t* arguments) {
-    if (submitted<uform_model_describe>(arguments)) return;
-    call_outcome_t outcome(*arguments);
-    if (!arguments->model)
-        return propagate_error(uform_status_uninitialized_k, outcome, "The model must not be null"), void();
-    if (!arguments->description)
-        return propagate_error(uform_status_invalid_argument_k, outcome, "The description must not be null"), void();
-    uform_model_handle_t const& model = *arguments->model;
+static prepared_call_t serve_model_describe(uform_model_describe_t& arguments) noexcept {
+    if (!arguments.model) return {{uform_status_uninitialized_k, "The model is null or closed"}};
+    if (!arguments.description) return {{uform_status_invalid_argument_k, "The description must not be null"}};
+    uform_model_handle_t const& model = *arguments.model;
     cpu_class_t picked_cpu = cpu_class_t::unknown_k;
     gpu_class_t picked_gpu = gpu_class_t::unknown_k;
     std::visit(
@@ -346,7 +345,7 @@ UFORM_EXPORT void uform_model_describe(uform_model_describe_t* arguments) {
             if (verbs) picked_cpu = verbs->cpu_class, picked_gpu = verbs->gpu_class;
         },
         model.tables);
-    *arguments->description = {
+    *arguments.description = {
         model.geometry.hidden,
         model.geometry.context,
         model.precision == ue::precision_t::e4m3_k ? uform_scalar_e4m3_k : uform_scalar_bf16_k,
@@ -356,12 +355,36 @@ UFORM_EXPORT void uform_model_describe(uform_model_describe_t* arguments) {
         model.geometry.token_width,
         model.geometry.choice_temperature_groups,
     };
-    propagate_error(uform_status_success_k, outcome, nullptr);
+    return {{uform_status_success_k, nullptr}};
+}
+
+extern "C" {
+
+UFORM_EXPORT void uform_model_load_ram(uform_model_load_ram_t* arguments) { route<&serve_model_load_ram>(arguments); }
+
+UFORM_EXPORT void uform_model_load_ram_buffer(uform_model_load_ram_buffer_t* arguments) {
+    route<&serve_model_load_ram_buffer>(arguments);
+}
+
+UFORM_EXPORT void uform_model_load_vram(uform_model_load_vram_t* arguments) {
+    route<&serve_model_load_vram>(arguments);
+}
+
+UFORM_EXPORT void uform_model_load_vram_buffer(uform_model_load_vram_buffer_t* arguments) {
+    route<&serve_model_load_vram_buffer>(arguments);
+}
+
+UFORM_EXPORT void uform_model_describe(uform_model_describe_t* arguments) { route<&serve_model_describe>(arguments); }
+
+UFORM_EXPORT void uform_model_close(uform_model_t model) {
+    if (!model || !model->lifetime.close()) return;
+    model->release();
+    model->lifetime.settle();
 }
 
 UFORM_EXPORT void uform_model_free(uform_model_t model) {
     if (!model) return;
-    host_verbs().wait_named_calls(&model->named_calls);
+    if (model->lifetime.close()) model->release();
     delete model;
 }
 

@@ -24,13 +24,13 @@
 #if !UFORM_TEST_STUB   // the stand-in runs every call on its caller, built as C99 without threads to race
 #include <stdatomic.h> // `atomic_int` - the gate a deferred call waits at
 #endif
+#include <math.h>   // `fabs`, `fmax`, `isfinite`, `sqrtf`, `INFINITY`
 #include <stdio.h>  // `printf`, `snprintf`, `fopen`, `fwrite`, `remove`
 #include <stdlib.h> // `exit`, `getenv`, `strtod`, `strtoull`
 #include <string.h> // `memcmp`, `memset`, `strcmp`, `strlen`
-#include <time.h>   // `time` - the deadline a spin gives up at
+#include <time.h>   // `time`, `clock` - the deadline a spin gives up at, and a lingering handler
 
 #include <inttypes.h> // `PRIu64`
-#include <math.h>     // `sqrtf`
 #include <stdbool.h>  // `bool`
 #include <stdint.h>   // `uint8_t`, `uint32_t`
 
@@ -473,13 +473,13 @@ static void test_executors(void) {
     uform_executor_for_ram(
         &(uform_executor_for_ram_t) {.executor = &placed, .outcome = &outcome, .ram = {first_domain, 1}, .threads = 2});
     expect_(outcome.status == uform_status_success_k && placed != NULL);
-    expect_(uform_executor_free(placed) == uform_status_success_k);
+    uform_executor_free(placed);
 
     uform_executor_t gpu = NULL;
     uform_executor_for_vram(&(uform_executor_for_vram_t) {.executor = &gpu, .outcome = &outcome});
     expect_(outcome.status == uform_status_success_k || outcome.status == uform_status_device_k);
     expect_((outcome.status == uform_status_success_k) == (gpu != NULL));
-    expect_(uform_executor_free(gpu) == uform_status_success_k);
+    uform_executor_free(gpu);
 
     // Streams pair with the devices named beside them, one each, which every build checks before
     // looking for a device; a null stream is refused once the device answers.
@@ -516,12 +516,12 @@ static void test_executors(void) {
                                                           .streams = caller_streams});
     expect_(outcome.status == uform_status_invalid_argument_k);
 
-    expect_(uform_executor_free(NULL) == uform_status_success_k);
+    uform_executor_free(NULL);
     uform_arena_free(NULL);
     uform_model_free(NULL);
     uform_mesh_free(NULL);
     uform_trainer_free(NULL);
-    expect_(uform_executor_free(executor) == uform_status_success_k);
+    uform_executor_free(executor);
 }
 
 /** A RAM executor names no stream, follows none and accepts none, and every malformed request is
@@ -545,7 +545,7 @@ static void test_executor_streams(void) {
     uform_executor_accepts(&(uform_executor_accepts_t) {.executor = executor, .stream = &named, .outcome = &outcome});
     expect_(outcome.status == uform_status_unsupported_k);
     uform_executor_accepts(&(uform_executor_accepts_t) {.executor = NULL, .outcome = &outcome});
-    expect_(outcome.status == uform_status_invalid_argument_k);
+    expect_(outcome.status == uform_status_uninitialized_k);
     uform_executor_free(executor);
 
     uform_executor_t gpu = NULL;
@@ -719,7 +719,7 @@ static void test_model_load(void) {
 
     uform_model_free(buffered);
     uform_model_free(model);
-    expect_(uform_executor_free(executor) == uform_status_success_k);
+    uform_executor_free(executor);
 }
 
 /** Text in every output scalar: one embedding per item, one state per byte up to the context, and
@@ -789,11 +789,11 @@ static void test_text_shapes(void) {
     expect_(outcome.status == uform_status_out_of_memory_k);
     expect_(embeddings.data == NULL);
     uform_arena_free(capped_arena);
-    expect_(uform_executor_free(capped) == uform_status_success_k);
+    uform_executor_free(capped);
 
     uform_model_free(model);
     uform_arena_free(arena);
-    expect_(uform_executor_free(executor) == uform_status_success_k);
+    uform_executor_free(executor);
 }
 
 /** Token vectors and choices: with the heads, unit-length vectors on the states' offsets and
@@ -871,7 +871,7 @@ static void test_heads(void) {
 
     uform_model_free(model);
     uform_arena_free(arena);
-    expect_(uform_executor_free(executor) == uform_status_success_k);
+    uform_executor_free(executor);
 }
 
 /** CRC-32 of @p length bytes, as PNG chunks store it. */
@@ -965,6 +965,12 @@ static void check_media(media_outputs_t const* outputs, size_t count, uform_mode
         expect_(outputs->states.offsets[item + 1] > outputs->states.offsets[item]);
 }
 
+/** Whether a media call refused its batch whole: its codec is absent on this host, or the file
+ *  does not decode. Each codec is optional on its own, so each call decides for itself. */
+static bool refused_whole(media_outputs_t const* outputs) {
+    return outputs->outcome.status == uform_status_unsupported_k || outputs->outcome.status == uform_status_malformed_k;
+}
+
 /** Every media verb lands one embedding per item and states whose offsets agree with its stats. A
  *  file the engine cannot decode fails whole as malformed, leaving its outputs null; the stand-in
  *  decodes nothing, so it encodes any bytes. */
@@ -1016,8 +1022,7 @@ static void test_media_shapes(void) {
                                                 .outputs_scalar = uform_scalar_f32_k,
                                                 .stats = &image_stats});
     outputs.truncated = image_stats.truncated, outputs.tokens = image_stats.tokens;
-    if (!decodes_files || outputs.outcome.status == uform_status_malformed_k)
-        expect_(outputs.embeddings.data == NULL && outputs.states.offsets == NULL);
+    if (refused_whole(&outputs)) expect_(outputs.embeddings.data == NULL && outputs.states.offsets == NULL);
     else check_media(&outputs, 1, &model);
 
 #if !UFORM_TEST_STUB // the stand-in decodes nothing, so it encodes any bytes
@@ -1085,8 +1090,7 @@ static void test_media_shapes(void) {
                                                 .outputs_scalar = uform_scalar_f32_k,
                                                 .stats = &video_stats});
     outputs.truncated = video_stats.truncated, outputs.tokens = video_stats.tokens;
-    if (!decodes_files || outputs.outcome.status == uform_status_malformed_k)
-        expect_(outputs.embeddings.data == NULL && outputs.states.offsets == NULL);
+    if (refused_whole(&outputs)) expect_(outputs.embeddings.data == NULL && outputs.states.offsets == NULL);
     else check_media(&outputs, 1, &model);
 
     uint8_t recording[wav_bytes];
@@ -1104,8 +1108,9 @@ static void test_media_shapes(void) {
                                                 .outputs_scalar = uform_scalar_f32_k,
                                                 .stats = &audio_stats});
     outputs.truncated = audio_stats.truncated, outputs.tokens = audio_stats.tokens;
-    if (decodes_files) check_media(&outputs, 1, &model);
-    else expect_(outputs.embeddings.data == NULL && outputs.states.offsets == NULL);
+    if (outputs.outcome.status == uform_status_unsupported_k)
+        expect_(outputs.embeddings.data == NULL && outputs.states.offsets == NULL);
+    else check_media(&outputs, 1, &model);
 
     enum { samples_count = 1000 + 300 };
     float samples[samples_count];
@@ -1130,7 +1135,7 @@ static void test_media_shapes(void) {
 
     uform_model_free(handle);
     uform_arena_free(arena);
-    expect_(uform_executor_free(executor) == uform_status_success_k);
+    uform_executor_free(executor);
 }
 
 /** One text call's outputs, the arena they land in, and its outcome, which a deferred call
@@ -1198,19 +1203,9 @@ static void test_arena_generation(void) {
     expect_(outputs.outcome.status == uform_status_contended_k && uform_arena_generation(outputs.arena) == 3);
     uform_arena_export_close(outputs.arena);
 
-    expect_(uform_arena_free(outputs.arena) == uform_status_success_k);
+    uform_arena_free(outputs.arena);
     uform_model_free(model);
-    expect_(uform_executor_free(executor) == uform_status_success_k);
-}
-
-/** An executor refuses to be freed while an arena made with it lives, a RAM one included, and
- *  frees once that arena is gone. */
-static void test_executor_free_with_live_arena(void) {
-    uform_executor_t const executor = create_executor();
-    uform_arena_t const arena = create_arena(executor);
-    expect_(uform_executor_free(executor) == uform_status_contended_k);
-    expect_(uform_arena_free(arena) == uform_status_success_k);
-    expect_(uform_executor_free(executor) == uform_status_success_k);
+    uform_executor_free(executor);
 }
 
 /** A deferred call finishes on the executor's own thread while its caller only polls, lands what a
@@ -1249,10 +1244,10 @@ static void test_blocking_and_deferred(void) {
     expect_(!blocking.outcome.message);
 
     // Freeing the executor waits for the call holding it, over host pages no executor made.
-    expect_(uform_arena_free(deferred.arena) == uform_status_success_k);
+    uform_arena_free(deferred.arena);
     deferred.arena = create_arena(NULL);
     encode_texts(model, executor, uform_completion_deferred_k, &texts, &deferred, silent);
-    expect_(uform_executor_free(executor) == uform_status_success_k);
+    uform_executor_free(executor);
     expect_(deferred.outcome.status == uform_status_success_k);
     expect_(same_outputs(&blocking, &deferred, texts.count));
 
@@ -1287,6 +1282,17 @@ static uform_continuation_t wait_at_gate(size_t completed, size_t total, void* s
     atomic_store(&gate->reached, 1);
     time_t const deadline = time(NULL) + wait_limit_seconds;
     while (!atomic_load(&gate->opened) && time(NULL) < deadline) {}
+    return uform_continue_k;
+}
+
+/** Marks the gate reached, then lingers a tenth of a CPU second, so a close starts while the call
+ *  still runs. */
+static uform_continuation_t linger_at_gate(size_t completed, size_t total, void* state) {
+    gate_t* const gate = (gate_t*)state;
+    gate->completed = completed, gate->total = total;
+    atomic_store(&gate->reached, 1);
+    clock_t const start = clock();
+    while (clock() - start < CLOCKS_PER_SEC / 10) {}
     return uform_continue_k;
 }
 
@@ -1336,10 +1342,122 @@ static void test_held_calls(void) {
     uform_arena_free(deferred.arena);
     uform_arena_free(blocking.arena);
     uform_model_free(model);
-    expect_(uform_executor_free(executor) == uform_status_success_k);
+    uform_executor_free(executor);
 }
 
 #endif
+
+/** A close waits out the call already running, which lands, then the closed model refuses every
+ *  later call without advancing the open arena it names; a second close, a null model and a null
+ *  trainer do nothing, and a free follows. A closed arena and a closed executor refuse likewise,
+ *  and an arena made before its executor's close is freed after it. */
+static void test_closes(void) {
+    uform_executor_t const executor = create_executor();
+    uform_model_description_t description = {0};
+    uform_model_t const model = load_model(executor, &description);
+    size_t const lengths[] = {5, 9};
+    texts_t texts;
+    fill_texts(&texts, 2, lengths);
+    text_outputs_t outputs = {.arena = create_arena(executor)};
+    uform_progress_t const silent = {0};
+#if !UFORM_TEST_STUB
+    gate_t gate = {0, 0, 0, 0};
+    encode_texts(model, executor, uform_completion_deferred_k, &texts, &outputs,
+                 (uform_progress_t) {linger_at_gate, &gate, 1});
+    time_t const deadline = time(NULL) + wait_limit_seconds;
+    while (!atomic_load(&gate.reached) && time(NULL) < deadline) {}
+    uform_model_close(model);
+    expect_(uform_outcome_status(&outputs.outcome) == uform_status_success_k);
+#else
+    uform_model_close(model);
+#endif
+    uint64_t const generation = uform_arena_generation(outputs.arena);
+    encode_texts(model, executor, uform_completion_blocking_k, &texts, &outputs, silent);
+    expect_(outputs.outcome.status == uform_status_uninitialized_k && outputs.embeddings.data == NULL);
+    encode_texts(model, NULL, uform_completion_deferred_k, &texts, &outputs, silent);
+    expect_(uform_outcome_wait(&outputs.outcome) == uform_status_uninitialized_k);
+    expect_(uform_arena_generation(outputs.arena) == generation);
+    uform_model_description_t closed = {0};
+    uform_model_describe(&(uform_model_describe_t) {.model = model,
+                                                    .executor = executor,
+                                                    .outcome = &outputs.outcome,
+                                                    .description = &closed});
+    expect_(outputs.outcome.status == uform_status_uninitialized_k);
+    uform_model_close(model);
+    uform_model_close(NULL);
+    uform_trainer_close(NULL);
+    uform_model_free(model);
+
+    // A closed arena and a closed executor refuse the calls naming them, and an arena made before
+    // its executor's close is freed after it
+    uform_model_t const reloaded = load_model(executor, &description);
+    uform_arena_close(outputs.arena);
+    uform_arena_close(outputs.arena);
+    uform_arena_close(NULL);
+    encode_texts(reloaded, executor, uform_completion_blocking_k, &texts, &outputs, silent);
+    expect_(outputs.outcome.status == uform_status_uninitialized_k && outputs.embeddings.data == NULL);
+    text_outputs_t kept = {.arena = create_arena(executor)};
+    uform_executor_close(executor);
+    uform_executor_close(executor);
+    uform_executor_close(NULL);
+    encode_texts(reloaded, executor, uform_completion_blocking_k, &texts, &kept, silent);
+    expect_(kept.outcome.status == uform_status_uninitialized_k);
+    uform_arena_t refused = NULL;
+    uform_outcome_t init_outcome = {0};
+    uform_arena_init(&(uform_arena_init_t) {.arena = &refused, .executor = executor, .outcome = &init_outcome});
+    expect_(init_outcome.status == uform_status_uninitialized_k && refused == NULL);
+    uform_arena_free(kept.arena);
+    uform_model_free(reloaded);
+    uform_arena_free(outputs.arena);
+    uform_executor_free(executor);
+}
+
+/** Copies the file at @p from to @p to , answering whether every byte arrived. */
+static bool copy_file(char const* from, char const* to) {
+    FILE* const source = fopen(from, "rb");
+    FILE* const target = fopen(to, "wb");
+    bool copied = source && target;
+    char buffer[65536];
+    for (size_t read = 0; copied && (read = fread(buffer, 1, sizeof(buffer), source)) != 0;)
+        copied = fwrite(buffer, 1, read, target) == read;
+    if (source) fclose(source);
+    if (target) fclose(target);
+    return copied;
+}
+
+/** A close releases the model at once, the checkpoint it loaded from included: that file is then
+ *  removed and rewritten under the same path, which loads again while the closed shell still
+ *  refuses its own calls. */
+static void test_close_releases(void) {
+    char path[1024];
+    char const* directory = getenv("TMPDIR");
+    if (!directory || !*directory) directory = getenv("TEMP");
+    if (!directory || !*directory) directory = "/tmp";
+    snprintf(path, sizeof(path), "%s/uform-test-closing.safetensors", directory);
+    expect_(copy_file(checkpoint_path, path));
+    uform_outcome_t outcome = {0};
+    uform_model_t closed = NULL, reloaded = NULL;
+    uform_model_load_ram_t load = {.model = &closed,
+                                   .outcome = &outcome,
+                                   .path = view_of(path),
+                                   .quantization = uform_scalar_bf16_k};
+    uform_model_load_ram(&load);
+    expect_at(!outcome.message, __FILE__, __LINE__, outcome.message);
+    uform_model_close(closed);
+    expect_(remove(path) == 0 && copy_file(checkpoint_path, path));
+    load.model = &reloaded;
+    uform_model_load_ram(&load);
+    expect_at(!outcome.message, __FILE__, __LINE__, outcome.message);
+    uform_model_description_t description = {0};
+    uform_model_describe(&(uform_model_describe_t) {.model = closed, .outcome = &outcome, .description = &description});
+    expect_(outcome.status == uform_status_uninitialized_k);
+    uform_model_describe(
+        &(uform_model_describe_t) {.model = reloaded, .outcome = &outcome, .description = &description});
+    expect_(outcome.status == uform_status_success_k && description.dimensions > 0);
+    uform_model_free(closed);
+    uform_model_free(reloaded);
+    expect_(remove(path) == 0);
+}
 
 /** An arena keeps its high-water mark, so a repeated call lands where the last did; inputs inside
  *  it are refused; a running call holds it, refusing another call meanwhile, until final; and it
@@ -1383,31 +1501,29 @@ static void test_arenas(void) {
             placement.device == -1 && placement.vendor == uform_gpu_vendor_unknown_k &&
             placement.vendor_ordinal == -1 && placement.host_access == uform_host_access_readable_k);
     uform_arena_describe(&(uform_arena_describe_t) {.arena = NULL, .outcome = &outcome, .description = &placement});
-    expect_(outcome.status == uform_status_invalid_argument_k);
+    expect_(outcome.status == uform_status_uninitialized_k);
     uform_arena_describe(&(uform_arena_describe_t) {.arena = outputs.arena, .outcome = &outcome, .description = NULL});
     expect_(outcome.status == uform_status_invalid_argument_k);
 
-    // An open export refuses every call naming the arena and its free, until the last one closes.
-    expect_(uform_arena_export_open(NULL) == uform_status_invalid_argument_k);
+    // An open export refuses every call naming the arena, until the last one closes.
+    expect_(uform_arena_export_open(NULL) == uform_status_uninitialized_k);
     expect_(uform_arena_export_open(outputs.arena) == uform_status_success_k);
     expect_(uform_arena_export_open(outputs.arena) == uform_status_success_k);
     encode_texts(model, executor, uform_completion_blocking_k, &texts, &outputs, silent);
     expect_(outputs.outcome.status == uform_status_contended_k);
-    expect_(uform_arena_free(outputs.arena) == uform_status_contended_k);
     uform_arena_describe(
         &(uform_arena_describe_t) {.arena = outputs.arena, .outcome = &outcome, .description = &placement});
     expect_(outcome.status == uform_status_success_k);
     uform_arena_export_close(outputs.arena);
-    expect_(uform_arena_free(outputs.arena) == uform_status_contended_k);
     uform_arena_export_close(outputs.arena);
     uform_arena_export_close(outputs.arena); // a close past the last open leaves the count at zero
     uform_arena_export_close(NULL);
     encode_texts(model, executor, uform_completion_blocking_k, &texts, &outputs, silent);
     expect_at(!outputs.outcome.message, __FILE__, __LINE__, outputs.outcome.message);
 
-    expect_(uform_arena_free(outputs.arena) == uform_status_success_k);
+    uform_arena_free(outputs.arena);
     uform_model_free(model);
-    expect_(uform_executor_free(executor) == uform_status_success_k);
+    uform_executor_free(executor);
 }
 
 /** What a progress handler heard over one call, and the report at which it stops the call;
@@ -1418,6 +1534,8 @@ typedef struct progress_reports_t {
     size_t total;
     bool ascending;
     size_t cancel_at;
+    uform_executor_t drain_executor;
+    uform_status_t drain_status;
 } progress_reports_t;
 
 static uform_continuation_t record_progress(size_t completed, size_t total, void* state) {
@@ -1426,12 +1544,18 @@ static uform_continuation_t record_progress(size_t completed, size_t total, void
     reports->calls++;
     reports->completed = completed;
     reports->total = total;
+    if (reports->drain_executor != NULL && reports->calls == 1) {
+        uform_outcome_t drain_outcome = {0};
+        uform_executor_drain(
+            &(uform_executor_drain_t) {.executor = reports->drain_executor, .outcome = &drain_outcome});
+        reports->drain_status = drain_outcome.status;
+    }
     return reports->calls == reports->cancel_at ? uform_cancel_k : uform_continue_k;
 }
 
-/** A handler asking for four reports hears four, in order, the last covering the batch; zero steps
- *  derive ten; a handler stopping the call at its first report cancels it with every output left
- *  null, blocking or deferred. */
+/** A handler asking for four reports hears four, in order, the last covering the batch, and cannot
+ *  drain the executor running it; zero steps derive ten; a handler stopping the call at its first
+ *  report cancels it with every output left null, blocking or deferred. */
 static void test_progress(void) {
     uform_executor_t const executor = create_executor();
     uform_model_description_t description = {0};
@@ -1442,26 +1566,32 @@ static void test_progress(void) {
     fill_texts(&texts, 13, lengths);
     text_outputs_t outputs = {.arena = create_arena(executor)};
 
-    progress_reports_t reports = {0, 0, 0, true, 0};
+    progress_reports_t reports = {0, 0, 0, true, 0, NULL, uform_status_success_k};
+#if !UFORM_TEST_STUB
+    reports.drain_executor = executor;
+#endif
     encode_texts(model, executor, uform_completion_blocking_k, &texts, &outputs,
                  (uform_progress_t) {record_progress, &reports, 4});
     expect_at(!outputs.outcome.message, __FILE__, __LINE__, outputs.outcome.message);
     expect_(reports.ascending && reports.calls == 4);
     expect_(reports.completed == texts.count && reports.total == texts.count);
+#if !UFORM_TEST_STUB
+    expect_(reports.drain_status == uform_status_contended_k);
+#endif
 
-    reports = (progress_reports_t) {0, 0, 0, true, 0};
+    reports = (progress_reports_t) {0, 0, 0, true, 0, NULL, uform_status_success_k};
     encode_texts(model, executor, uform_completion_blocking_k, &texts, &outputs,
                  (uform_progress_t) {record_progress, &reports, 0});
     expect_(reports.ascending && reports.calls == 10);
 
-    reports = (progress_reports_t) {0, 0, 0, true, 1};
+    reports = (progress_reports_t) {0, 0, 0, true, 1, NULL, uform_status_success_k};
     encode_texts(model, executor, uform_completion_blocking_k, &texts, &outputs,
                  (uform_progress_t) {record_progress, &reports, 4});
     expect_(outputs.outcome.status == uform_status_cancelled_k);
     expect_(reports.calls == 1);
     expect_(outputs.embeddings.data == NULL && outputs.states.offsets == NULL);
 
-    reports = (progress_reports_t) {0, 0, 0, true, 1};
+    reports = (progress_reports_t) {0, 0, 0, true, 1, NULL, uform_status_success_k};
     encode_texts(model, executor, uform_completion_deferred_k, &texts, &outputs,
                  (uform_progress_t) {record_progress, &reports, 4});
     expect_(uform_outcome_wait(&outputs.outcome) == uform_status_cancelled_k);
@@ -1469,7 +1599,7 @@ static void test_progress(void) {
 
     uform_arena_free(outputs.arena);
     uform_model_free(model);
-    expect_(uform_executor_free(executor) == uform_status_success_k);
+    uform_executor_free(executor);
 }
 
 #if !UFORM_TEST_STUB
@@ -1521,8 +1651,24 @@ static void test_refusals(void) {
                                   .arena = NULL,
                                   .outputs_scalar = uform_scalar_f32_k};
     uform_text_encode(&encode);
-    expect_(outcome.status == uform_status_invalid_argument_k);
+    expect_(outcome.status == uform_status_uninitialized_k);
     expect_(embeddings.data == NULL && states.offsets == NULL);
+
+    // An enum field outside its enumeration is refused before any work, its outputs left null; a
+    // declared scalar no output lands as is unsupported; and a drain checks its mood first
+    encode.arena = arena, encode.completion = (uform_completion_t)7;
+    embeddings.data = &outcome;
+    uform_text_encode(&encode);
+    expect_(outcome.status == uform_status_invalid_argument_k && embeddings.data == NULL);
+    encode.completion = uform_completion_blocking_k, encode.outputs_scalar = (uform_scalar_t)99;
+    uform_text_encode(&encode);
+    expect_(outcome.status == uform_status_invalid_argument_k);
+    encode.outputs_scalar = uform_scalar_i8_k;
+    uform_text_encode(&encode);
+    expect_(outcome.status == uform_status_unsupported_k);
+    encode.outputs_scalar = uform_scalar_f32_k;
+    uform_executor_drain(&(uform_executor_drain_t) {.executor = NULL, .outcome = &outcome, .mood = (uform_mood_t)7});
+    expect_(outcome.status == uform_status_invalid_argument_k);
 
     encode.arena = arena, encode.embeddings = NULL, encode.states = NULL;
     uform_text_encode(&encode);
@@ -1621,7 +1767,95 @@ static void test_refusals(void) {
 
     uform_model_free(model);
     uform_arena_free(arena);
-    expect_(uform_executor_free(executor) == uform_status_success_k);
+    uform_executor_free(executor);
+}
+
+/** The largest difference between the @p columns values at @p actual and @p expected , relative to
+ *  the largest of @p expected , and infinite once either holds a NaN or an infinity. */
+static double row_relative_error(float const* actual, float const* expected, size_t columns) {
+    double difference = 0, scale = 0;
+    for (size_t column = 0; column != columns; ++column) {
+        if (!isfinite(actual[column]) || !isfinite(expected[column])) return INFINITY;
+        difference = fmax(difference, fabs((double)actual[column] - expected[column]));
+        scale = fmax(scale, fabs((double)expected[column]));
+    }
+    return scale ? difference / scale : difference;
+}
+
+/** On a GPU whose arena the host reads, an Apple one, a text encode lands what the host tower
+ *  lands, deferred and blocking alike, its stream finishing the call, and a drain waits for the
+ *  device; the other vendors' runs live in @c test/vram.c . */
+static void test_vram_encodes(void) {
+    uform_outcome_t outcome = {0};
+    uform_executor_t gpu = NULL;
+    uform_executor_for_vram(&(uform_executor_for_vram_t) {.executor = &gpu, .outcome = &outcome, .threads = 2});
+    if (outcome.status != uform_status_success_k) {
+        printf("- skipped: no GPU this build drives\n");
+        return;
+    }
+    text_outputs_t device = {.arena = create_arena(gpu)};
+    uform_arena_description_t placement = {0};
+    uform_arena_describe(
+        &(uform_arena_describe_t) {.arena = device.arena, .outcome = &outcome, .description = &placement});
+    if (placement.host_access != uform_host_access_readable_k) {
+        printf("- skipped: the host reads no output of this GPU\n");
+        uform_arena_free(device.arena);
+        uform_executor_free(gpu);
+        return;
+    }
+    uform_model_t gpu_model = NULL;
+    uform_model_load_vram(&(uform_model_load_vram_t) {.model = &gpu_model,
+                                                      .executor = gpu,
+                                                      .outcome = &outcome,
+                                                      .path = view_of(checkpoint_path),
+                                                      .quantization = uform_scalar_bf16_k});
+    expect_at(!outcome.message, __FILE__, __LINE__, outcome.message);
+
+    uform_executor_t const executor = create_executor();
+    uform_model_description_t description = {0};
+    uform_model_t const model = load_model(executor, &description);
+    size_t const lengths[] = {3, 40, 17, 1, 64};
+    texts_t texts;
+    fill_texts(&texts, 5, lengths);
+    text_outputs_t host = {.arena = create_arena(executor)};
+    uform_progress_t const silent = {0};
+    encode_texts(model, executor, uform_completion_blocking_k, &texts, &host, silent);
+    expect_at(!host.outcome.message, __FILE__, __LINE__, host.outcome.message);
+
+    uform_completion_t const completions[] = {uform_completion_deferred_k, uform_completion_blocking_k};
+    for (size_t round = 0; round != 2; ++round) {
+        encode_texts(gpu_model, gpu, completions[round], &texts, &device, silent);
+        expect_(uform_outcome_wait(&device.outcome) == uform_status_success_k);
+        expect_at(!device.outcome.message, __FILE__, __LINE__, device.outcome.message);
+        if (device.outcome.status != uform_status_success_k) break;
+        if (!expect_(memcmp(host.states.offsets, device.states.offsets, (texts.count + 1) * sizeof(size_t)) == 0))
+            break;
+        for (size_t row = 0; row != host.states.offsets[texts.count]; ++row) {
+            float const* const expected = (float const*)((uint8_t const*)host.states.rows.data +
+                                                         row * host.states.rows.stride);
+            float const* const landed = (float const*)((uint8_t const*)device.states.rows.data +
+                                                       row * device.states.rows.stride);
+            expect_(row_relative_error(landed, expected, description.dimensions) <= 0.05);
+        }
+        for (size_t item = 0; item != texts.count; ++item) {
+            float const* const expected = (float const*)((uint8_t const*)host.embeddings.data +
+                                                         item * host.embeddings.stride);
+            float const* const landed = (float const*)((uint8_t const*)device.embeddings.data +
+                                                       item * device.embeddings.stride);
+            expect_(row_relative_error(landed, expected, description.dimensions) <= 0.05);
+        }
+    }
+    // A drain waits for the device after a deferred call its stream finishes
+    encode_texts(gpu_model, gpu, uform_completion_deferred_k, &texts, &device, silent);
+    drain(gpu);
+    expect_(uform_outcome_wait(&device.outcome) == uform_status_success_k);
+
+    uform_arena_free(host.arena);
+    uform_model_free(model);
+    uform_executor_free(executor);
+    uform_arena_free(device.arena);
+    uform_model_free(gpu_model);
+    uform_executor_free(gpu);
 }
 
 /** Writes a small stand-in checkpoint to the temporary directory, answering its path. */
@@ -1709,7 +1943,7 @@ static void test_quickstart(void) {
 
     uform_arena_free(images_arena), uform_arena_free(texts_arena);
     uform_model_free(model);
-    expect_(uform_executor_free(executor) == uform_status_success_k);
+    uform_executor_free(executor);
 }
 
 /** Prints the version line, then the capabilities as "- Compiled for:" and "- This machine:". */
@@ -1744,15 +1978,17 @@ int main(int argc, char* argv[]) {
     run_test_case("test_text_shapes", test_text_shapes, needs_bf16);
     run_test_case("test_heads", test_heads, needs_bf16);
     run_test_case("test_media_shapes", test_media_shapes, needs_bf16);
-    run_test_case("test_executor_free_with_live_arena", test_executor_free_with_live_arena, NULL);
     run_test_case("test_arena_generation", test_arena_generation, needs_bf16);
     run_test_case("test_blocking_and_deferred", test_blocking_and_deferred, needs_bf16);
 #if !UFORM_TEST_STUB
     run_test_case("test_held_calls", test_held_calls, needs_bf16);
 #endif
+    run_test_case("test_closes", test_closes, needs_bf16);
+    run_test_case("test_close_releases", test_close_releases, needs_bf16);
     run_test_case("test_arenas", test_arenas, needs_bf16);
     run_test_case("test_progress", test_progress, needs_bf16);
     run_test_case("test_refusals", test_refusals, needs_bf16);
+    run_test_case("test_vram_encodes", test_vram_encodes, needs_bf16);
     run_test_case("test_quickstart", test_quickstart, needs_bf16);
 
     if (scratch) remove(scratch);

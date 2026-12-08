@@ -150,6 +150,15 @@ void uform_trainer_save(uform_trainer_save_t* arguments) {
     propagate_error(uform_status_unsupported_k, outcome, "This build trains on no GPU");
 }
 
+/** Refuses later calls naming @p trainer and waits out those running; the stand-in holds nothing
+ *  more to release. */
+void uform_trainer_close(uform_trainer_t trainer) {
+    if (!trainer) return;
+    if (trainer->lifetime.close<serial_waiter_t, serial_atomic_ref>())
+        trainer->lifetime.settle<serial_waiter_t, serial_atomic_ref>();
+    wait_for_calls_using(trainer);
+}
+
 void uform_trainer_free(uform_trainer_t trainer) {
     wait_for_calls_using(trainer);
     delete trainer;

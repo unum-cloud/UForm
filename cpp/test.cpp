@@ -417,7 +417,15 @@ int main(int argc, char* argv[]) {
         if (failed_checks != 0) return EXIT_FAILURE;
         return refuse_skips ? 3 : EXIT_SUCCESS;
     }
-    expect_true(!model_status.failed());
+    if (model_status.failed()) {
+        // A checkpoint named and refused fails the suite; with none named, the engine loads nothing
+        expect_true(!checkpoint);
+        fmt::println("- Model cases ... skipped: {}; name a checkpoint with --checkpoint or UFORM_TEST_CHECKPOINT",
+                     model_status.note ? model_status.note : "the model failed to load");
+        fmt::println("{} failed checks", failed_checks);
+        if (failed_checks != 0) return EXIT_FAILURE;
+        return refuse_skips ? 3 : EXIT_SUCCESS;
+    }
     fixture.model = std::move(model);
     auto [description, describe_status] = fixture.model.describe(); // the calling thread
     expect_true(!describe_status.failed());

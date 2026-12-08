@@ -175,10 +175,6 @@ host_verbs_t const* host_class_tables<cpu_class_>::find() noexcept {
             return wait_while_holds<cpu_class_>(outcome->status, uform_status_deferred_k);
         },
         [](call_claim_t const* claim) noexcept { wait_while_holds<cpu_class_>(*claim, call_claim_t::held_k); },
-        [](util::u32_t const* named_calls) noexcept {
-            // Waits out each count it reads, from any nonzero guess, until it reads none
-            for (util::u32_t seen = 1; seen;) seen = wait_while_holds<cpu_class_>(*named_calls, seen);
-        },
     };
     return &verbs_k;
 }

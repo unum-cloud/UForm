@@ -256,9 +256,20 @@ typedef struct uform_model_describe_t {
 /** Reports a model's geometry and placement in one call. */
 UFORM_EXPORT void uform_model_describe(uform_model_describe_t* arguments);
 
-/** Frees a model; @c NULL is safe, and it cannot fail, so takes no outcome. Every call using it
- *  must be final. A VRAM model's weights free on their own device, waiting until it is done with
- *  them, so a model may outlive the executor that loaded it. */
+/**
+ *  @brief Closes a model: waits out the calls already naming it, then releases its weights and
+ *      device memory at once, keeping a shell that answers @c uform_status_uninitialized_k to
+ *      every later call naming it. @c NULL and a second close do nothing.
+ *
+ *  For bindings whose references are shared, where the last reference may die long after the
+ *  caller is done; C, C++ and Rust may call @c uform_model_free alone. Never call it from a
+ *  callback of a call it holds, such as a progress handler, as the close waits for that call.
+ */
+UFORM_EXPORT void uform_model_close(uform_model_t model);
+
+/** Frees a model, closing it first if no close did; @c NULL is safe, and it cannot fail, so takes
+ *  no outcome. Every call using it must be final. A VRAM model's weights free on their own device,
+ *  waiting until it is done with them, so a model may outlive the executor that loaded it. */
 UFORM_EXPORT void uform_model_free(uform_model_t model);
 
 #ifdef __cplusplus

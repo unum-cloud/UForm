@@ -28,6 +28,22 @@
 
 using namespace unum::uform;
 
+/** The arguments of the encode verbs, the only bodies that hand their call to a stream. */
+template <typename arguments_type_>
+concept an_encode_call =
+    std::same_as<arguments_type_, uform_text_encode_t> || std::same_as<arguments_type_, uform_text_choose_t> ||
+    std::same_as<arguments_type_, uform_image_encode_t> || std::same_as<arguments_type_, uform_image_encode_pixels_t> ||
+    std::same_as<arguments_type_, uform_video_encode_t> || std::same_as<arguments_type_, uform_audio_encode_t> ||
+    std::same_as<arguments_type_, uform_audio_encode_samples_t>;
+
+void uf::clear_held_outputs(holding_call_t& call) noexcept {
+    std::visit(
+        []<typename arguments_type_>(arguments_type_& arguments) noexcept {
+            if constexpr (an_encode_call<arguments_type_>) clear_outputs(arguments);
+        },
+        call.delegated_arguments);
+}
+
 #pragma region Packers
 
 /** UTF-8 bytes, each a token, cut at the context. */
@@ -222,45 +238,48 @@ struct samples_packer_t {
 
 #pragma endregion Packers
 
+static prepared_call_t serve_text_encode(uform_text_encode_t& arguments) noexcept {
+    uform_tape_view_t const tape = arguments.texts;
+    text_packer_t packer {tape_of<util::b8_t const>(tape, arguments.count)};
+    return encode_call(arguments, packer, tape, uform_scalar_u8_k, {tape.data, tape.offsets});
+}
+
+static prepared_call_t serve_text_choose(uform_text_choose_t& arguments) noexcept {
+    uform_tape_view_t const tape = arguments.texts;
+    choice_packer_t packer {tape_of<util::b8_t const>(tape, arguments.count)};
+    return encode_call(
+        arguments, packer, tape, uform_scalar_u8_k,
+        {tape.data, tape.offsets, arguments.choices.data, arguments.choices.offsets, arguments.temperature_groups});
+}
+
+static prepared_call_t serve_image_encode_pixels(uform_image_encode_pixels_t& arguments) noexcept {
+    uform_tape_view_t const tape = arguments.pixels;
+    std::size_t const count = arguments.count;
+    pixels_packer_t packer {tape_of<util::b8_t const>(tape, count),
+                            {arguments.heights, arguments.heights ? count : 0},
+                            {arguments.widths, arguments.widths ? count : 0}};
+    return encode_call(arguments, packer, tape, uform_scalar_u8_k,
+                       {tape.data, tape.offsets, arguments.heights, arguments.widths});
+}
+
+static prepared_call_t serve_audio_encode_samples(uform_audio_encode_samples_t& arguments) noexcept {
+    uform_tape_view_t const tape = arguments.samples;
+    samples_packer_t packer {tape_of<util::f32_t const>(tape, arguments.count), arguments.sample_rate};
+    return encode_call(arguments, packer, tape, uform_scalar_f32_k, {tape.data, tape.offsets});
+}
+
 extern "C" {
 
-UFORM_EXPORT void uform_text_encode(uform_text_encode_t* arguments) {
-    if (submitted<uform_text_encode>(arguments)) return;
-    call_outcome_t outcome(*arguments);
-    uform_tape_view_t const tape = arguments->texts;
-    text_packer_t packer {tape_of<util::b8_t const>(tape, arguments->count)};
-    encode_call(*arguments, packer, tape, uform_scalar_u8_k, {tape.data, tape.offsets}, outcome);
-}
+UFORM_EXPORT void uform_text_encode(uform_text_encode_t* arguments) { route<&serve_text_encode>(arguments); }
 
-UFORM_EXPORT void uform_text_choose(uform_text_choose_t* arguments) {
-    if (submitted<uform_text_choose>(arguments)) return;
-    call_outcome_t outcome(*arguments);
-    uform_tape_view_t const tape = arguments->texts;
-    choice_packer_t packer {tape_of<util::b8_t const>(tape, arguments->count)};
-    encode_call(
-        *arguments, packer, tape, uform_scalar_u8_k,
-        {tape.data, tape.offsets, arguments->choices.data, arguments->choices.offsets, arguments->temperature_groups},
-        outcome);
-}
+UFORM_EXPORT void uform_text_choose(uform_text_choose_t* arguments) { route<&serve_text_choose>(arguments); }
 
 UFORM_EXPORT void uform_image_encode_pixels(uform_image_encode_pixels_t* arguments) {
-    if (submitted<uform_image_encode_pixels>(arguments)) return;
-    call_outcome_t outcome(*arguments);
-    uform_tape_view_t const tape = arguments->pixels;
-    std::size_t const count = arguments->count;
-    pixels_packer_t packer {tape_of<util::b8_t const>(tape, count),
-                            {arguments->heights, arguments->heights ? count : 0},
-                            {arguments->widths, arguments->widths ? count : 0}};
-    encode_call(*arguments, packer, tape, uform_scalar_u8_k,
-                {tape.data, tape.offsets, arguments->heights, arguments->widths}, outcome);
+    route<&serve_image_encode_pixels>(arguments);
 }
 
 UFORM_EXPORT void uform_audio_encode_samples(uform_audio_encode_samples_t* arguments) {
-    if (submitted<uform_audio_encode_samples>(arguments)) return;
-    call_outcome_t outcome(*arguments);
-    uform_tape_view_t const tape = arguments->samples;
-    samples_packer_t packer {tape_of<util::f32_t const>(tape, arguments->count), arguments->sample_rate};
-    encode_call(*arguments, packer, tape, uform_scalar_f32_k, {tape.data, tape.offsets}, outcome);
+    route<&serve_audio_encode_samples>(arguments);
 }
 
 } // extern "C"

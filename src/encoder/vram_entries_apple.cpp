@@ -15,7 +15,8 @@
  *  into the GPU address of the same bytes through the buffers the device's context records, making
  *  each buffer it touches resident. A copy or fill between registered buffers runs as a kernel; one
  *  touching other host memory waits for the stream's work and runs on the host, as memory is
- *  unified and no kernel is then needed.
+ *  unified and no kernel is then needed. Every launch encodes into the stream's open command
+ *  buffer, which the stream commits once per call.
  */
 #include <cstddef> // `std::size_t`
 #include <cstring> // `std::memcpy`, `std::memset`, `std::strncpy`
@@ -110,7 +111,7 @@ static char const* const kernel_names_k[] = {
 };
 
 static_assert(sizeof(kernel_names_k) / sizeof(kernel_names_k[0]) == std::size_t(kernel_t::count_k),
-              "Every kernel has a name");
+              "Launches look each kernel's name up by its enum value, so every kernel needs one");
 
 /** Most threadgroups NumKong's kernels take along one axis of their grids. */
 static constexpr std::size_t grid_axis_max_k = 65535;
@@ -333,8 +334,8 @@ using stream_t = vram_apple_entries_kit_t::stream_t;
 
 /** The executor's stream record @p stream is the raw handle of, as
  *  @ref vram_apple_entries_kit_t::raw hands it out; null for none. */
-[[nodiscard]] static stream_t const* record_of_(nk_stream_t stream) noexcept {
-    return static_cast<stream_t const*>(static_cast<void const*>(stream)); // vendor-boundary: NumKong's handle
+[[nodiscard]] static stream_t* record_of_(nk_stream_t stream) noexcept {
+    return static_cast<stream_t*>(static_cast<void*>(stream)); // vendor-boundary: NumKong's handle
 }
 
 /** The context of the Apple GPU @p stream submits to, or null for no stream. */
@@ -343,14 +344,9 @@ using stream_t = vram_apple_entries_kit_t::stream_t;
     return record ? record->handle.context() : nullptr;
 }
 
-/** The queue @p stream submits to on @p context 's device. */
-[[nodiscard]] static void* queue_of_(metal_context_t const&, nk_stream_t stream) noexcept {
-    return record_of_(stream)->handle.queue();
-}
-
-/** Waits for the work committed to @p stream on @p context 's device. */
-[[nodiscard]] static nk_status_t drain_(metal_context_t const& context, nk_stream_t stream) noexcept {
-    return util::metal_synchronize(*context.api, queue_of_(context, stream)) ? nk_success_k : nk_device_code_mismatch_k;
+/** Commits the call's open buffer on @p stream and waits for everything committed there. */
+[[nodiscard]] static nk_status_t drain_(nk_stream_t stream) noexcept {
+    return record_of_(stream)->wait().succeeded() ? nk_success_k : nk_device_code_mismatch_k;
 }
 
 /**
@@ -391,14 +387,14 @@ using stream_t = vram_apple_entries_kit_t::stream_t;
     return resolve_(context, nullptr, pointer, address, bytes);
 }
 
-/** One call's command buffer on @p stream , and the context of its device. */
+/** One launch into the open command buffer of @p stream , and the context of its device. */
 struct metal_call_t {
-    stream_t const* record = nullptr;
+    stream_t* record = nullptr;
     metal_context_t* context = nullptr;
     metal_launch_t launch;
 
-    /** Opens the call on @p stream 's queue for kernel @p name of @p source , whose pipeline the
-     *  stream's kernel tables build on first use. */
+    /** Opens the launch in @p stream 's open buffer for kernel @p name of @p source , whose
+     *  pipeline the stream's kernel tables build on first use. */
     [[nodiscard]] nk_status_t open(nk_stream_t stream, char const* source, char const* name) noexcept {
         record = record_of_(stream);
         context = context_of_(stream);
@@ -406,7 +402,7 @@ struct metal_call_t {
         metal_pipeline_state_t state;
         if (record->kernels->pipeline(*context, record->ordinal, source, name, state).failed())
             return nk_device_code_mismatch_k;
-        launch = metal_launch_t {*context->api, queue_of_(*context, stream), state.pipeline};
+        launch = metal_launch_t {*context->api, record->handle.commands(), state.pipeline};
         return launch ? nk_success_k : nk_device_code_mismatch_k;
     }
 
@@ -447,7 +443,8 @@ struct metal_call_t {
         launch.bind_bytes(&arguments, sizeof(arguments), 0);
     }
 
-    /** Dispatches @p groups of @p threads and commits the call. */
+    /** Dispatches @p groups of @p threads into the stream's open buffer, which the stream
+     *  commits once per call. */
     [[nodiscard]] nk_status_t submit(metal_size_t groups, metal_size_t threads) noexcept {
         return launch.submit(groups, threads) == util::status_code_t::success_k ? nk_success_k
                                                                                 : nk_device_code_mismatch_k;
@@ -465,7 +462,8 @@ struct metal_call_t {
 template <typename arguments_type_, std::size_t count_>
 [[nodiscard]] static nk_status_t launch_(kernel_t kernel, std::size_t groups, std::size_t threads, nk_stream_t stream,
                                          void const* const (&operands)[count_], arguments_type_& arguments) noexcept {
-    static_assert(sizeof(arguments.addresses) / sizeof(u64_t) == count_, "Every operand has an address");
+    static_assert(sizeof(arguments.addresses) / sizeof(u64_t) == count_,
+                  "Each operand's GPU address fills one argument entry, so the counts must match");
     if (groups == 0) return nk_success_k;
     metal_call_t call;
     if (nk_status_t const opened = call.open(stream, metal_source_k, kernel_names_k[std::size_t(kernel)]);
@@ -1309,7 +1307,7 @@ nk_status_t ue::vram_apple_entries_kit_t::copy(bytes_span_t target, bytes_view_t
         return launch_(kernel_t::copy_bytes_k, stride_blocks_(source.size()), entries_block_threads_k, stream,
                        {target.data(), source.data()}, arguments);
     }
-    if (nk_status_t const drained = drain_(*context, stream); drained != nk_success_k) return drained;
+    if (nk_status_t const drained = drain_(stream); drained != nk_success_k) return drained;
     std::memcpy(target.data(), source.data(), source.size());
     return nk_success_k;
 }
@@ -1326,7 +1324,7 @@ nk_status_t ue::vram_apple_entries_kit_t::zero(bytes_span_t target,
         return launch_(kernel_t::zero_bytes_k, stride_blocks_(target.size()), entries_block_threads_k, stream,
                        {target.data(), nullptr}, arguments);
     }
-    if (nk_status_t const drained = drain_(*context, stream); drained != nk_success_k) return drained;
+    if (nk_status_t const drained = drain_(stream); drained != nk_success_k) return drained;
     std::memset(target.data(), 0, target.size());
     return nk_success_k;
 }

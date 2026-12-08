@@ -48,13 +48,21 @@ static void clear_outputs(arguments_& arguments) {
     if (arguments.stats) *arguments.stats = {};
 }
 
-/** The refusals every encode verb shares: no model, no output named, token vectors the stand-in's
- *  model has no head for, an output scalar it does not write, and a tape without storage or one
- *  holding another element. */
+/** The refusals every encode verb shares: no model or a closed one, a completion or an output
+ *  scalar the enums never name, no output named, token vectors the stand-in's model has no head
+ *  for, an output scalar it does not write, and a tape without storage or of another element. */
 template <typename arguments_>
 static bool reject_call(arguments_ const& arguments, uform_tape_view_t tape, uform_scalar_t element,
                         uform_outcome_t* outcome) {
-    if (reject_if(!arguments.model, uform_status_uninitialized_k, "The model must not be null", outcome)) return true;
+    if (reject_if(missing(arguments.model), uform_status_uninitialized_k, "The model is null or closed", outcome))
+        return true;
+    if (reject_if(
+            arguments.completion != uform_completion_blocking_k && arguments.completion != uform_completion_deferred_k,
+            uform_status_invalid_argument_k, "The completion names no value", outcome))
+        return true;
+    if (reject_if(!names_scalar(arguments.outputs_scalar), uform_status_invalid_argument_k,
+                  "The outputs scalar names no value", outcome))
+        return true;
     if (reject_if(!arguments.embeddings && !arguments.states && !arguments.token_vectors,
                   uform_status_invalid_argument_k, "Name the embeddings, the states or the token vectors", outcome))
         return true;
@@ -160,7 +168,8 @@ void uform_text_choose(uform_text_choose_t* arguments) {
     deferred_outcome_t outcome(arguments->outcome, arguments->arena);
     if (arguments->probabilities) *arguments->probabilities = {};
     if (arguments->stats) *arguments->stats = {};
-    if (reject_if(!arguments->model, uform_status_uninitialized_k, "The model must not be null", outcome)) return;
+    if (reject_if(missing(arguments->model), uform_status_uninitialized_k, "The model is null or closed", outcome))
+        return;
     reject_if(true, uform_status_unsupported_k, "The model has no byte decoder", outcome);
 }
 

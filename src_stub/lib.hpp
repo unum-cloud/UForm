@@ -31,16 +31,15 @@
 
 #include <uform_features.h> // `encoder_dtype_compiled` - generated from `cmake/uform_features.cmake`
 
-#include <forkunion.hpp> // `fu::standard_atomic_ref`, `fu::standard_yield_t` - the serial class's verbs
+#include <forkunion.hpp> // `fu::standard_atomic_ref`, `fu::standard_yield_t`, `fu::lifetime_t` - the serial class's verbs
 
 #include "uform/uform.h" // every argument structure a call copies
 
-/** What @c uform_executor_t owns: its arena count alone, as each call runs on its caller. */
+/** What @c uform_executor_t owns: nothing, as each call runs on its caller. */
 struct uform_executor_handle_t {
 
-    /** Arenas made with the executor and not yet freed, which refuse its free; read and written
-     *  under the running calls' lock. */
-    std::uint32_t arenas = 0;
+    /** Closed by @c uform_executor_close , after which its calls and new arenas refuse. */
+    ashvardanian::forkunion::lifetime_t lifetime;
 };
 
 /** What @c uform_arena_t owns: one host buffer, rewound by every call and grown to
@@ -49,20 +48,20 @@ struct uform_arena_handle_t {
     std::unique_ptr<std::byte[]> memory;
     std::size_t capacity = 0;
 
-    /** The executor the arena was made with, which counts it until its free. */
-    uform_executor_t executor = nullptr;
-
     /** The outcome of the call holding the arena, null while free; read and written under
      *  the running calls' lock. */
     uform_outcome_t const* holder = nullptr;
 
-    /** Open exports of the outputs, which refuse every call naming the arena and its free; read
+    /** Open exports of the outputs, which refuse every call naming the arena; read
      *  and written under the running calls' lock. */
     std::uint32_t exports = 0;
 
     /** Calls that took the arena and found no export open, each advancing it once before writing;
      *  written under the running calls' lock, read through @c serial_atomic_ref . */
     std::uint64_t generation = 0;
+
+    /** Closed by @c uform_arena_close , after which calls naming the arena refuse. */
+    ashvardanian::forkunion::lifetime_t lifetime;
 };
 
 /** What @c uform_model_t owns: the geometry a checkpoint would hold, and the bytes it
@@ -70,13 +69,20 @@ struct uform_arena_handle_t {
 struct uform_model_handle_t {
     uform_scalar_t quantization = uform_scalar_bf16_k;
     std::size_t memory_usage = 0;
+
+    /** Closed by @c uform_model_close , after which calls naming the model refuse. */
+    ashvardanian::forkunion::lifetime_t lifetime;
 };
 
 /** A mesh no stand-in can bootstrap, declared so its free stays callable. */
 struct uform_mesh_handle_t {};
 
-/** A trainer no stand-in can create, declared so its free stays callable. */
-struct uform_trainer_handle_t {};
+/** A trainer no stand-in can create, declared so its close and free stay callable. */
+struct uform_trainer_handle_t {
+
+    /** Closed by @c uform_trainer_close , after which calls naming the trainer refuse. */
+    ashvardanian::forkunion::lifetime_t lifetime;
+};
 
 namespace unum::uform {
 
@@ -235,6 +241,13 @@ std::vector<void const*> handles_used_by(arguments_ const& arguments) {
     return handles;
 }
 
+/** Whether @p handle , a model or a trainer, is null or closed, so a call naming it is refused; the
+ *  stand-in lists its running calls rather than entering their handles' lifetimes. */
+template <typename handle_type_>
+bool missing(handle_type_* handle) {
+    return !handle || handle->lifetime.template closed<serial_atomic_ref>();
+}
+
 /**
  *  @brief Every verb's first act. A call without an executor answers false and runs the verb's
  *      body in place.
@@ -246,6 +259,10 @@ template <auto verb_, typename arguments_>
 bool through_executor(arguments_* arguments) {
     uform_executor_handle_t* const executor = arguments->executor;
     if (!executor) return false;
+    if (executor->lifetime.closed<serial_atomic_ref>()) {
+        propagate_error(uform_status_uninitialized_k, arguments->outcome, "The executor was closed");
+        return true;
+    }
     arguments_ copy = *arguments;
     copy.executor = nullptr;
     call_t call {executor, copy, [](void* erased) { verb_(static_cast<arguments_*>(erased)); },
@@ -258,7 +275,9 @@ bool through_executor(arguments_* arguments) {
  *  holds, and any of @p inputs inside the memory the call is about to rewind. */
 inline uform_arena_handle_t* claim_arena(uform_arena_t arena, uform_outcome_t const* call,
                                          std::initializer_list<void const*> inputs, uform_outcome_t* outcome) {
-    if (reject_if(!arena, uform_status_invalid_argument_k, "The arena must not be null", outcome)) return nullptr;
+    if (reject_if(!arena || arena->lifetime.closed<serial_atomic_ref>(), uform_status_uninitialized_k,
+                  "The arena is null or closed", outcome))
+        return nullptr;
     if (reject_if(!hold_arena(arena, call), uform_status_contended_k, "The arena serves another call or an open export",
                   outcome))
         return nullptr;
@@ -286,6 +305,18 @@ inline void* rewind(uform_arena_handle_t& arena, std::size_t bytes, uform_outcom
 /** The quotient of @p value by @p divisor, rounded up. */
 inline std::size_t divide_round_up(std::size_t value, std::size_t divisor) noexcept {
     return value / divisor + (value % divisor != 0);
+}
+
+/** Whether @p scalar is one the C enum names; a value outside it is an invalid argument, while a
+ *  named one a verb cannot take is unsupported. */
+inline bool names_scalar(uform_scalar_t scalar) {
+    constexpr uform_scalar_t scalars_k[] {
+        uform_scalar_unknown_k, uform_scalar_f64_k,  uform_scalar_f32_k,  uform_scalar_bf16_k, uform_scalar_f16_k,
+        uform_scalar_e5m2_k,    uform_scalar_e4m3_k, uform_scalar_e3m2_k, uform_scalar_e2m3_k, uform_scalar_i8_k,
+        uform_scalar_i4x2_k,    uform_scalar_i32_k,  uform_scalar_u8_k,   uform_scalar_u4x2_k, uform_scalar_u1x8_k};
+    for (uform_scalar_t const named : scalars_k)
+        if (named == scalar) return true;
+    return false;
 }
 
 /** The stored width of one output value, zero for a scalar the stand-in does not write. */

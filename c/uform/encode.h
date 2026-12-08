@@ -99,7 +99,8 @@ typedef struct uform_text_encode_t {
     uform_text_encode_stats_t* stats;
 } uform_text_encode_t;
 
-/** Encodes @c count texts through one forward, keeping the surfaces the caller names. */
+/** Encodes @c count texts through one forward, keeping the surfaces the caller names. On one GPU
+ *  and without a progress handler, its stream finishes the call. */
 UFORM_EXPORT void uform_text_encode(uform_text_encode_t* arguments);
 
 /** The arguments of @c uform_text_choose. */
@@ -207,7 +208,8 @@ typedef struct uform_image_encode_t {
 } uform_image_encode_t;
 
 /** Decodes and encodes @c count image files; an undecodable file fails the call with
- *  @c uform_status_malformed_k. */
+ *  @c uform_status_malformed_k. On one GPU and without a progress handler, its stream finishes the
+ *  call, as for the other encodes. */
 UFORM_EXPORT void uform_image_encode(uform_image_encode_t* arguments);
 
 /** The arguments of @c uform_image_encode_pixels. */
@@ -262,7 +264,8 @@ typedef struct uform_image_encode_pixels_t {
 } uform_image_encode_pixels_t;
 
 /** Encodes @c count decoded images, resizing on the executor's side; a tape entry whose length
- *  isn't @c heights[i] × @c widths[i] × 3 fails with @c uform_status_shape_mismatch_k. */
+ *  isn't heights[i] × widths[i] × 3 fails with @c uform_status_shape_mismatch_k. On one GPU and
+ *  without a progress handler, its stream finishes the call. */
 UFORM_EXPORT void uform_image_encode_pixels(uform_image_encode_pixels_t* arguments);
 
 /** What a video call reports beside its outputs. */
@@ -320,7 +323,8 @@ typedef struct uform_video_encode_t {
     uform_video_encode_stats_t* stats;
 } uform_video_encode_t;
 
-/** Decodes and encodes @c count clips. */
+/** Decodes and encodes @c count clips. On one GPU and without a progress handler, its stream
+ *  finishes the call. */
 UFORM_EXPORT void uform_video_encode(uform_video_encode_t* arguments);
 
 /** What an audio call reports beside its outputs. */
@@ -378,7 +382,8 @@ typedef struct uform_audio_encode_t {
     uform_audio_encode_stats_t* stats;
 } uform_audio_encode_t;
 
-/** Decodes and encodes @c count recordings. */
+/** Decodes and encodes @c count recordings. On one GPU and without a progress handler, its stream
+ *  finishes the call. */
 UFORM_EXPORT void uform_audio_encode(uform_audio_encode_t* arguments);
 
 /** The arguments of @c uform_audio_encode_samples. */
@@ -428,7 +433,8 @@ typedef struct uform_audio_encode_samples_t {
     uform_audio_encode_stats_t* stats;
 } uform_audio_encode_samples_t;
 
-/** Encodes @c count decoded recordings. */
+/** Encodes @c count decoded recordings. On one GPU and without a progress handler, its stream
+ *  finishes the call. */
 UFORM_EXPORT void uform_audio_encode_samples(uform_audio_encode_samples_t* arguments);
 
 #ifdef __cplusplus

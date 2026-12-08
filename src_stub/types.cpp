@@ -132,7 +132,10 @@ void uform_executor_for_ram(uform_executor_for_ram_t* arguments) {
 
 void uform_executor_for_vram(uform_executor_for_vram_t* arguments) {
     deferred_outcome_t outcome(arguments->outcome);
-    if (arguments->executor) *arguments->executor = nullptr;
+    if (reject_if(!arguments->executor, uform_status_invalid_argument_k, "The executor output must not be null",
+                  outcome))
+        return;
+    *arguments->executor = nullptr;
     uform_vram_options_t const& requested = arguments->vram;
     if (reject_if(arguments->streams && !requested.devices_count, uform_status_invalid_argument_k,
                   "Streams pair with the devices named beside them", outcome))
@@ -150,25 +153,37 @@ void uform_executor_for_vram(uform_executor_for_vram_t* arguments) {
 
 void uform_executor_drain(uform_executor_drain_t* arguments) {
     deferred_outcome_t outcome(arguments->outcome);
+    if (reject_if(arguments->mood != uform_mood_parked_k && arguments->mood != uform_mood_spinning_k,
+                  uform_status_invalid_argument_k, "The mood names no value", outcome))
+        return;
+    if (reject_if(arguments->executor && arguments->executor->lifetime.closed<serial_atomic_ref>(),
+                  uform_status_uninitialized_k, "The executor was closed", outcome))
+        return;
     if (arguments->executor) wait_for_calls_using(arguments->executor);
 }
 
-uform_status_t uform_executor_free(uform_executor_t executor) {
-    if (!executor) return uform_status_success_k;
-    {
-        std::lock_guard<std::mutex> lock(calls.guard);
-        if (executor->arenas) return uform_status_contended_k;
-    }
+/** Refuses later calls on @p executor and waits out the one running; the stand-in holds nothing
+ *  more to release. */
+void uform_executor_close(uform_executor_t executor) {
+    if (!executor) return;
+    if (executor->lifetime.close<serial_waiter_t, serial_atomic_ref>())
+        executor->lifetime.settle<serial_waiter_t, serial_atomic_ref>();
+    wait_for_calls_using(executor);
+}
+
+void uform_executor_free(uform_executor_t executor) {
     wait_for_calls_using(executor);
     delete executor;
-    return uform_status_success_k;
 }
 
 /* Every stand-in executor computes on the host, so each stream verb refuses it as a RAM one. */
 void uform_executor_stream(uform_executor_stream_t* arguments) {
     deferred_outcome_t outcome(arguments->outcome);
-    if (reject_if(!arguments->executor || !arguments->stream, uform_status_invalid_argument_k,
-                  "The executor and output must not be null", outcome))
+    if (reject_if(!arguments->executor, uform_status_uninitialized_k, "The executor must not be null", outcome)) return;
+    if (reject_if(arguments->executor->lifetime.closed<serial_atomic_ref>(), uform_status_uninitialized_k,
+                  "The executor was closed", outcome))
+        return;
+    if (reject_if(!arguments->stream, uform_status_invalid_argument_k, "The stream output must not be null", outcome))
         return;
     *arguments->stream = nullptr;
     propagate_error(uform_status_unsupported_k, outcome, "A RAM executor drives no stream");
@@ -176,15 +191,21 @@ void uform_executor_stream(uform_executor_stream_t* arguments) {
 
 void uform_executor_follow(uform_executor_follow_t* arguments) {
     deferred_outcome_t outcome(arguments->outcome);
-    if (reject_if(!arguments->executor || !arguments->event == !arguments->stream, uform_status_invalid_argument_k,
-                  "A non-null executor and exactly one of an event and a stream", outcome))
+    if (reject_if(!arguments->executor, uform_status_uninitialized_k, "The executor must not be null", outcome)) return;
+    if (reject_if(arguments->executor->lifetime.closed<serial_atomic_ref>(), uform_status_uninitialized_k,
+                  "The executor was closed", outcome))
+        return;
+    if (reject_if(!arguments->event == !arguments->stream, uform_status_invalid_argument_k,
+                  "Exactly one of an event and a stream", outcome))
         return;
     propagate_error(uform_status_unsupported_k, outcome, "A RAM executor drives no stream");
 }
 
 void uform_executor_accepts(uform_executor_accepts_t* arguments) {
     deferred_outcome_t outcome(arguments->outcome);
-    if (reject_if(!arguments->executor, uform_status_invalid_argument_k, "The executor must not be null", outcome))
+    if (reject_if(!arguments->executor, uform_status_uninitialized_k, "The executor must not be null", outcome)) return;
+    if (reject_if(arguments->executor->lifetime.closed<serial_atomic_ref>(), uform_status_uninitialized_k,
+                  "The executor was closed", outcome))
         return;
     propagate_error(uform_status_unsupported_k, outcome, "A RAM executor drives no stream");
 }
@@ -194,37 +215,32 @@ void uform_arena_init(uform_arena_init_t* arguments) {
     if (reject_if(!arguments->arena, uform_status_invalid_argument_k, "The arena output must not be null", outcome))
         return;
     *arguments->arena = nullptr;
+    if (reject_if(arguments->executor && arguments->executor->lifetime.closed<serial_atomic_ref>(),
+                  uform_status_uninitialized_k, "The executor was closed", outcome))
+        return;
     uform_arena_handle_t* const arena = new (std::nothrow) uform_arena_handle_t {};
     if (reject_if(!arena, uform_status_out_of_memory_k, "The arena could not be allocated", outcome)) return;
-    if (uform_executor_t const executor = arguments->executor) {
-        std::lock_guard<std::mutex> lock(calls.guard);
-        if (executor->arenas == (std::numeric_limits<std::uint32_t>::max)())
-            return delete arena,
-                   propagate_error(uform_status_overflow_k, outcome, "The executor counts too many arenas");
-        ++executor->arenas;
-        arena->executor = executor;
-    }
     *arguments->arena = arena;
 }
 
-uform_status_t uform_arena_free(uform_arena_t arena) {
-    if (!arena) return uform_status_success_k;
+/** Refuses later calls naming @p arena , waits out those running, then frees its buffer. */
+void uform_arena_close(uform_arena_t arena) {
+    if (!arena) return;
+    if (arena->lifetime.close<serial_waiter_t, serial_atomic_ref>())
+        arena->lifetime.settle<serial_waiter_t, serial_atomic_ref>();
     wait_for_calls_using(arena);
-    {
-        std::lock_guard<std::mutex> lock(calls.guard);
-        if (arena->exports) return uform_status_contended_k;
-    }
-    uform_executor_t const executor = arena->executor;
+    std::lock_guard<std::mutex> lock(calls.guard);
+    arena->memory.reset();
+    arena->capacity = 0;
+}
+
+void uform_arena_free(uform_arena_t arena) {
+    wait_for_calls_using(arena);
     delete arena;
-    if (executor) {
-        std::lock_guard<std::mutex> lock(calls.guard);
-        --executor->arenas;
-    }
-    return uform_status_success_k;
 }
 
 uform_status_t uform_arena_export_open(uform_arena_t arena) {
-    if (!arena) return uform_status_invalid_argument_k;
+    if (!arena || arena->lifetime.closed<serial_atomic_ref>()) return uform_status_uninitialized_k;
     std::lock_guard<std::mutex> lock(calls.guard);
     if (arena->holder) return uform_status_contended_k;
     if (arena->exports == (std::numeric_limits<std::uint32_t>::max)()) return uform_status_overflow_k;
@@ -244,7 +260,7 @@ uint64_t uform_arena_generation(uform_arena_t arena) {
 
 void uform_arena_describe(uform_arena_describe_t* arguments) {
     deferred_outcome_t outcome(arguments->outcome);
-    if (reject_if(!arguments->arena, uform_status_invalid_argument_k, "The arena must not be null", outcome)) return;
+    if (reject_if(!arguments->arena, uform_status_uninitialized_k, "The arena must not be null", outcome)) return;
     if (reject_if(!arguments->description, uform_status_invalid_argument_k, "The description must not be null",
                   outcome))
         return;
