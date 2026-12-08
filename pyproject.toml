@@ -106,6 +106,7 @@ cmake.version = ">=4.3"
 install.components = ["uform_python"]
 minimum-version = "build-system.requires"
 wheel.packages = ["python/uform"]
+wheel.py-api = "cp312"
 
 [tool.scikit-build.cmake.define]
 UFORM_BUILD_PYTHON = "ON"
@@ -118,7 +119,7 @@ provider = "scikit_build_core.metadata.regex"
 regex = "(?P<value>.+)"
 
 [tool.cibuildwheel]
-build = "cp312-* cp313-* cp314-* cp314t-* cp315-* cp315t-*"
+build = "cp312-* cp314t-* cp315t-*"
 build-verbosity = 0
 test-command = "python -X faulthandler -m pytest -x {project}/test/python"
 test-groups = ["test"]
@@ -126,17 +127,11 @@ test-groups = ["test"]
 [tool.cibuildwheel.linux]
 archs = ["x86_64", "aarch64"]
 before-build = ["rm -rf {project}/CMakeCache.txt {project}/build_python {project}/.pytest_cache"]
-# The manylinux images ship GCC 14, below the C++23 floor, so `build-wheels.yml` installs GCC 15 from their AppStream.
-manylinux-aarch64-image = "manylinux_2_34"
-manylinux-x86_64-image = "manylinux_2_34"
+manylinux-aarch64-image = "ghcr.io/ashvardanian/fatwheels:sdk-python@sha256:4fbf4a19dc07a18553d82740c6e31152d0a6807604c82bca8cfb5e57bc696001"
+manylinux-x86_64-image = "ghcr.io/ashvardanian/fatwheels:sdk-python@sha256:4fbf4a19dc07a18553d82740c6e31152d0a6807604c82bca8cfb5e57bc696001"
 musllinux-aarch64-image = "musllinux_1_2"
 musllinux-x86_64-image = "musllinux_1_2"
 repair-wheel-command = "auditwheel repair --lib-sdir . -w {dest_dir} {wheel}"
-
-[tool.cibuildwheel.linux.environment]
-PATH = "/opt/rh/gcc-toolset-15/root/usr/bin:$PATH"
-# The image lists GCC 14's libraries first, so GCC 15's linker would load their older `libctf` and `libsframe`.
-LD_LIBRARY_PATH = "/opt/rh/gcc-toolset-15/root/usr/lib64:$LD_LIBRARY_PATH"
 
 [tool.cibuildwheel.macos]
 archs = ["x86_64", "universal2", "arm64"]

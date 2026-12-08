@@ -1,7 +1,7 @@
 # UForm's own checks, behind the settings the shared checks read.
 
 settings(
-    shared_sha256 = "0c784effea3787127e1567be5c163908f4d364a1062e715474497a66202ec2f8",
+    shared_sha256 = "ffb989aa6f512a828fae90806e0c7990cfeb3e1eaa05097c273f59420cf9bdbe",
     project_name = "UForm",
     project_namespace = "unum::uform",
     project_include_prefix = "uform",
@@ -20,7 +20,7 @@ settings(
     # Words a member access may repeat beyond the shared idioms, such as a symmetric link `rival->rival`.
     self_repeat_words_kept = [],
     # Name prefixes of third-party APIs the code calls, whose abbreviations are not this project's to spell out.
-    third_party_identifier_prefixes = [],
+    third_party_identifier_prefixes = ["Py"],
     rustfmt_command = "cargo +stable fmt",
     std_collections_baseline_paths = [],
     # The types of the static objects that predate the rule against them, as an alternation added lines may still name.
@@ -954,7 +954,7 @@ check("call_value_unwrap", paths = CPP_FAMILY, exclude = ["*.cxx"], view = "code
                 "            and check the status:")
 example(rejects = "call_value_unwrap", path = "tools/probe.hpp", text = source_file("tools/probe.hpp", r"""inline int probe(text_t text) { return parse(text).value_; }
 """))
-example(accepts = "call_value_unwrap", path = "tools/probe.hpp", text = source_file("tools/probe.hpp", r"""inline int probe(text_t text) { auto [value, status] = parse(text); static_assert(std::is_same_v<int, int> && std::is_integral<int>::value); return value; }
+example(accepts = "call_value_unwrap", path = "tools/probe.hpp", text = source_file("tools/probe.hpp", r"""inline int probe(text_t text) { auto [value, status] = parse(text); static_assert(std::is_same_v<int, int> && std::is_integral<int>::value, "The parsed value stays an int, so callers read it as one"); return value; }
 """))
 
 check("expected_local_binding", paths = CPP_FAMILY, exclude = ["*.cxx"], view = "code", unless = ["keyword"], patterns = {

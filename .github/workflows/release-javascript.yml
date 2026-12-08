@@ -9,11 +9,6 @@ permissions:
 
 env:
   NODE_VERSION: 22
-  EMSCRIPTEN_VERSION: 6.0.9
-  UBUNTU_CODECS: >-
-    libturbojpeg0-dev libpng-dev libwebp-dev libavformat-dev libavcodec-dev libavutil-dev libswresample-dev
-    libswscale-dev
-  MACOS_CODECS: jpeg-turbo libpng webp ffmpeg
 
 jobs:
   hooks:
@@ -26,28 +21,65 @@ jobs:
       - name: Check the Release Commit
         run: .github/scripts/check-release.sh "$GITHUB_REF_NAME"
 
-  build_javascript:
-    name: Build JavaScript Addon for ${{ matrix.os }}
+  build_core:
+    name: Build Portable Core
     needs: hooks
-    runs-on: ${{ matrix.os }}
+    uses: ./.github/workflows/build-core.yml
+
+  build_javascript_linux:
+    name: Build JavaScript Addon for Linux ${{ matrix.machine }}
+    needs: build_core
+    runs-on: ${{ matrix.machine == 'aarch64' && 'ubuntu-26.04-arm' || 'ubuntu-26.04' }}
+    container: ghcr.io/ashvardanian/fatwheels:core-cpu@sha256:93472cd443a241391adf8e56c2c4b29ffd7535931eed38ede2018ccccf0e0295
+    defaults:
+      run:
+        shell: bash
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-26.04, ubuntu-26.04-arm, macos-26]
+        include:
+          - { machine: x86_64, node_arch: x64 }
+          - { machine: aarch64, node_arch: arm64 }
+    env:
+      CC: ${{ matrix.machine }}-portable-linux-gnu-clang
+      CXX: ${{ matrix.machine }}-portable-linux-gnu-clang++
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v7
-      - name: Install Codecs on Linux
-        if: runner.os == 'Linux'
+      - name: Download the Portable Core
+        uses: actions/download-artifact@v8
+        with:
+          name: core-linux-${{ matrix.machine }}
+          path: core
+      - name: Set Up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - name: Install Dependencies
+        run: npm install --ignore-scripts
+      - name: Prebuild over the Core
         run: |
-          sudo apt-get update
-          sudo apt-get install -y ninja-build $UBUNTU_CODECS
-      - name: Install Codecs on macOS
-        if: runner.os == 'macOS'
-        run: |
-          brew install ninja $MACOS_CODECS
-          echo "CMAKE_PREFIX_PATH=$(brew --prefix);$(brew --prefix jpeg-turbo)" >> "$GITHUB_ENV"
+          npx cmake-js compile --out build_node --CDUFORM_BUILD_NODE=ON --CDUFORM_LIBRARY_DIR="$PWD/core/lib" \
+            --target uform_node
+          node javascript/stage-prebuild.js build_node ${{ matrix.node_arch }}
+      - name: Upload Prebuilds
+        uses: actions/upload-artifact@v7
+        with:
+          name: prebuilds-linux-${{ matrix.node_arch }}
+          path: prebuilds
+          retention-days: 1
+
+  build_javascript_macos:
+    name: Build JavaScript Addon for macOS
+    needs: hooks
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v7
+      - name: Install Ninja
+        run: brew install ninja
       - name: Set Up Node.js
         uses: actions/setup-node@v7
         with:
@@ -59,7 +91,7 @@ jobs:
       - name: Upload Prebuilds
         uses: actions/upload-artifact@v7
         with:
-          name: prebuilds-${{ matrix.os }}
+          name: prebuilds-macos-26
           path: prebuilds
           retention-days: 1
 
@@ -67,20 +99,13 @@ jobs:
     name: Build WASM Module
     needs: hooks
     runs-on: ubuntu-26.04
+    container: ghcr.io/ashvardanian/fatwheels:sdk-wasm@sha256:1cc2261b3d63f3a16beb3d569e8ed7e96eaeef5ec0e262aaaf0606d77285d721
     timeout-minutes: 30
     permissions:
       contents: write
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v7
-      - name: Set Up Emscripten
-        uses: mymindstorm/setup-emsdk@v16
-        with:
-          version: ${{ env.EMSCRIPTEN_VERSION }}
-      - name: Set Up Node.js
-        uses: actions/setup-node@v7
-        with:
-          node-version: ${{ env.NODE_VERSION }}
       - name: Build and Test C
         run: |
           cmake --preset wasm32_emscripten -D UFORM_BUILD_TEST=ON
@@ -105,7 +130,7 @@ jobs:
 
   publish_javascript:
     name: Publish JavaScript to npm
-    needs: [build_javascript, build_wasm]
+    needs: [build_javascript_linux, build_javascript_macos, build_wasm]
     runs-on: ubuntu-26.04
     timeout-minutes: 15
     environment:

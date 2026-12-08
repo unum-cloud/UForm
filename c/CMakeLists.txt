@@ -15,7 +15,11 @@ target_include_directories(
 # The test is C, so it reaches the C++ runtime and the host's thread library through the archive's link language.
 if (UFORM_BUILD_TEST)
     add_executable(uform_test_c test.c)
-    target_link_libraries(uform_test_c PRIVATE uform_static forkunion::header)
+    if (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND TARGET uform_shared)
+        target_link_libraries(uform_test_c PRIVATE uform_shared forkunion::header)
+    else ()
+        target_link_libraries(uform_test_c PRIVATE uform_static forkunion::header)
+    endif ()
     # `<stdatomic.h>` needs C11, which MSVC also keeps behind an experimental switch
     set_target_properties(
         uform_test_c

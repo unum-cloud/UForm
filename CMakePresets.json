@@ -103,10 +103,7 @@
       "displayName": "Check - fastest compile cycle",
       "description": "Does it still compile, nothing more: -O0 without debug information on the host and in ptxas where CUDA is added, cicc at -O1 because nvcc 13.4 rejects __dp4a at -O0, with warnings as errors.",
       "cacheVariables": {
-        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
-        "CMAKE_C_FLAGS_RELWITHDEBINFO": "-O0 -g0 -DNDEBUG",
-        "CMAKE_CXX_FLAGS_RELWITHDEBINFO": "-O0 -g0 -DNDEBUG",
-        "CMAKE_CUDA_FLAGS_RELWITHDEBINFO": "-O0 -Xcicc -O1 -Xptxas -O0 -DNDEBUG",
+        "CMAKE_BUILD_TYPE": "Check",
         "UFORM_BUILD_LIBRARIES": "ON",
         "UFORM_BUILD_TEST": "ON",
         "UFORM_BUILD_TOOLS": "ON",
@@ -122,8 +119,7 @@
       "displayName": "RelWithDebInfo - optimized with symbols and device line tables",
       "description": "Optimized, with host DWARF and -lineinfo device line tables for cuda-gdb and Nsight. The tree `.clangd` reads.",
       "cacheVariables": {
-        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
-        "CMAKE_CUDA_FLAGS_RELWITHDEBINFO": "-O2 -g -lineinfo -DNDEBUG",
+        "CMAKE_BUILD_TYPE": "Develop",
         "UFORM_BUILD_LIBRARIES": "ON",
         "UFORM_BUILD_TEST": "ON",
         "UFORM_BUILD_TOOLS": "ON"
@@ -136,9 +132,6 @@
       "description": "The host libraries and the conformance suites, fully optimized, with build paths remapped so the binaries name none.",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Release",
-        "CMAKE_C_FLAGS": "-ffile-prefix-map=${sourceDir}=.",
-        "CMAKE_CXX_FLAGS": "-ffile-prefix-map=${sourceDir}=.",
-        "CMAKE_CUDA_FLAGS": "-Xcompiler=-ffile-prefix-map=${sourceDir}=.",
         "UFORM_BUILD_LIBRARIES": "ON",
         "UFORM_BUILD_TEST": "ON",
         "UFORM_BUILD_TOOLS": "ON"
@@ -153,9 +146,7 @@
       "displayName": "Profile - benchmarks under perf",
       "description": "The profiling tree behind bench/README.md: full optimization, plus the symbols `perf` needs to attribute samples.",
       "cacheVariables": {
-        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
-        "CMAKE_C_FLAGS_RELWITHDEBINFO": "-O3 -g -DNDEBUG",
-        "CMAKE_CXX_FLAGS_RELWITHDEBINFO": "-O3 -g -DNDEBUG",
+        "CMAKE_BUILD_TYPE": "Profile",
         "UFORM_BUILD_BENCH": "ON",
         "UFORM_BUILD_LIBRARIES": "ON"
       }
@@ -210,9 +201,6 @@
       "description": "The C library alone, fully optimized, without the trainer or the conformance suites, with build paths remapped.",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Release",
-        "CMAKE_C_FLAGS": "-ffile-prefix-map=${sourceDir}=.",
-        "CMAKE_CXX_FLAGS": "-ffile-prefix-map=${sourceDir}=.",
-        "CMAKE_CUDA_FLAGS": "-Xcompiler=-ffile-prefix-map=${sourceDir}=.",
         "UFORM_BUILD_LIBRARIES": "ON"
       }
     },
@@ -283,33 +271,49 @@
     },
     {
       "name": "wasm32_emscripten",
-      "inherits": "library_options",
+      "inherits": "base",
       "displayName": "WebAssembly Emscripten - the C library for browsers and Node",
       "toolchainFile": "${sourceDir}/cmake/toolchain-wasm32-emscripten.cmake",
       "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "UFORM_BUILD_LIBRARIES": "ON",
         "UFORM_MARCH": "v128",
-        "UFORM_WITH_CODECS": "OFF",
-        "CMAKE_CROSSCOMPILING_EMULATOR": "node"
+        "UFORM_WITH_CODECS": "OFF"
       }
     },
     {
       "name": "wasm64_emscripten",
-      "inherits": "library_options",
+      "inherits": "base",
       "displayName": "WebAssembly Emscripten 64 - the extended C library for isolated pages and Node",
       "toolchainFile": "${sourceDir}/cmake/toolchain-wasm64-emscripten.cmake",
       "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "UFORM_BUILD_LIBRARIES": "ON",
         "UFORM_MARCH": "v128relaxed",
-        "UFORM_WITH_CODECS": "OFF",
-        "CMAKE_CROSSCOMPILING_EMULATOR": "node"
+        "UFORM_WITH_CODECS": "OFF"
       }
     },
     {
       "name": "wasm32_wasi",
-      "inherits": "library_options",
+      "inherits": "base",
       "displayName": "WebAssembly WASI - the C library for standalone runtimes",
       "toolchainFile": "${sourceDir}/cmake/toolchain-wasm32-wasi.cmake",
       "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "UFORM_BUILD_LIBRARIES": "ON",
         "UFORM_MARCH": "v128",
+        "UFORM_WITH_CODECS": "OFF"
+      }
+    },
+    {
+      "name": "wasm32_wasi_threads",
+      "inherits": "base",
+      "displayName": "WebAssembly WASI with threads - the C library for threaded runtimes",
+      "toolchainFile": "${sourceDir}/cmake/toolchain-wasm32-wasi-threads.cmake",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "UFORM_BUILD_LIBRARIES": "ON",
+        "UFORM_MARCH": "v128relaxed",
         "UFORM_WITH_CODECS": "OFF"
       }
     },
@@ -325,6 +329,14 @@
       }
     },
     {
+      "name": "android_armv7",
+      "inherits": "android_arm64",
+      "displayName": "Android ARMv7 - the C library through the NDK's toolchain - compile only",
+      "cacheVariables": {
+        "ANDROID_ABI": "armeabi-v7a"
+      }
+    },
+    {
       "name": "msvc2026_x64",
       "inherits": [
         "library_options",
@@ -334,9 +346,6 @@
       "generator": "Visual Studio 18 2026",
       "architecture": "x64",
       "cacheVariables": {
-        "CMAKE_C_FLAGS": "/DWIN32 /D_WINDOWS /pathmap:${sourceDir}=.",
-        "CMAKE_CXX_FLAGS": "/DWIN32 /D_WINDOWS /EHsc /pathmap:${sourceDir}=.",
-        "CMAKE_CUDA_FLAGS": null,
         "UFORM_WITH_CODECS": "OFF"
       }
     },
@@ -350,9 +359,6 @@
       "generator": "Visual Studio 18 2026",
       "architecture": "ARM64",
       "cacheVariables": {
-        "CMAKE_C_FLAGS": "/DWIN32 /D_WINDOWS /pathmap:${sourceDir}=.",
-        "CMAKE_CXX_FLAGS": "/DWIN32 /D_WINDOWS /EHsc /pathmap:${sourceDir}=.",
-        "CMAKE_CUDA_FLAGS": null,
         "UFORM_WITH_CODECS": "OFF"
       }
     },
@@ -374,7 +380,7 @@
         "library_options",
         "linux"
       ],
-      "displayName": "Linux RISC-V 64 - the C library through GCC 16",
+      "displayName": "Linux RISC-V 64 - the C library through GCC",
       "toolchainFile": "${sourceDir}/cmake/toolchain-riscv64-gnu.cmake",
       "cacheVariables": {
         "UFORM_WITH_CODECS": "OFF"
@@ -386,8 +392,20 @@
         "library_options",
         "linux"
       ],
-      "displayName": "Linux POWER - the C library through GCC 15",
+      "displayName": "Linux POWER - the C library through GCC",
       "toolchainFile": "${sourceDir}/cmake/toolchain-ppc64le-gnu.cmake",
+      "cacheVariables": {
+        "UFORM_WITH_CODECS": "OFF"
+      }
+    },
+    {
+      "name": "linux_armv7",
+      "inherits": [
+        "library_options",
+        "linux"
+      ],
+      "displayName": "Linux ARMv7 - the C library through GCC",
+      "toolchainFile": "${sourceDir}/cmake/toolchain-armv7-gnu.cmake",
       "cacheVariables": {
         "UFORM_WITH_CODECS": "OFF"
       }
@@ -657,8 +675,16 @@
       "configurePreset": "wasm32_wasi"
     },
     {
+      "name": "wasm32_wasi_threads",
+      "configurePreset": "wasm32_wasi_threads"
+    },
+    {
       "name": "android_arm64",
       "configurePreset": "android_arm64"
+    },
+    {
+      "name": "android_armv7",
+      "configurePreset": "android_armv7"
     },
     {
       "name": "msvc2026_x64",
@@ -681,6 +707,10 @@
     {
       "name": "linux_ppc64le",
       "configurePreset": "linux_ppc64le"
+    },
+    {
+      "name": "linux_armv7",
+      "configurePreset": "linux_armv7"
     },
     {
       "name": "xeon4_hopper",
@@ -757,6 +787,36 @@
       "name": "rocm",
       "inherits": "base",
       "configurePreset": "rocm"
+    },
+    {
+      "name": "wasm32_wasi",
+      "inherits": "base",
+      "configurePreset": "wasm32_wasi",
+      "filter": {
+        "include": {
+          "name": "^uform_(tiny_checkpoint|test_inference)$"
+        }
+      }
+    },
+    {
+      "name": "wasm32_wasi_threads",
+      "inherits": "base",
+      "configurePreset": "wasm32_wasi_threads",
+      "filter": {
+        "include": {
+          "name": "^uform_(tiny_checkpoint|test_inference|test_c)$"
+        }
+      }
+    },
+    {
+      "name": "linux_armv7",
+      "inherits": "base",
+      "configurePreset": "linux_armv7",
+      "filter": {
+        "include": {
+          "name": "^uform_(tiny_checkpoint|test_inference|test_c)$"
+        }
+      }
     }
   ],
   "workflowPresets": [

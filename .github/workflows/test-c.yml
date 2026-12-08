@@ -7,16 +7,12 @@ permissions:
   contents: read
 
 env:
-  EMSCRIPTEN_VERSION: 6.0.9
-  NODE_VERSION: 22
-  WASI_SDK_VERSION: "34"
-  WASMTIME_VERSION: v50.0.1
   CUDA_VERSION: "13-5"
   # The host codecs the engine decodes images, video and audio with; WebAssembly builds take decoded media instead.
   UBUNTU_CODECS: >-
     libturbojpeg0-dev libpng-dev libwebp-dev libavformat-dev libavcodec-dev libavutil-dev libswresample-dev
     libswscale-dev
-  MACOS_CODECS: jpeg-turbo libpng webp ffmpeg
+  MACOS_CODECS: jpeg-turbo libpng webp ffmpeg@8
 
 jobs:
   test_c_ubuntu:
@@ -75,18 +71,11 @@ jobs:
   test_wasm_node:
     name: Test WASM under Node
     runs-on: ubuntu-26.04
+    container: ghcr.io/ashvardanian/fatwheels:sdk-wasm@sha256:1cc2261b3d63f3a16beb3d569e8ed7e96eaeef5ec0e262aaaf0606d77285d721
     timeout-minutes: 30
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v7
-      - name: Set Up Emscripten
-        uses: mymindstorm/setup-emsdk@v16
-        with:
-          version: ${{ env.EMSCRIPTEN_VERSION }}
-      - name: Set Up Node.js
-        uses: actions/setup-node@v7
-        with:
-          node-version: ${{ env.NODE_VERSION }}
 
       # The preset runs every test under Node, the C test over the tiny checkpoint the suites write.
       - name: Build and Test C
@@ -98,28 +87,35 @@ jobs:
   test_wasm_wasmtime:
     name: Test WASM under Wasmtime
     runs-on: ubuntu-26.04
+    container: ghcr.io/ashvardanian/fatwheels:sdk-wasm@sha256:1cc2261b3d63f3a16beb3d569e8ed7e96eaeef5ec0e262aaaf0606d77285d721
     timeout-minutes: 30
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v7
-      - name: Set Up WASI SDK and Wasmtime
-        run: |
-          curl -sSL "https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-${WASI_SDK_VERSION}/wasi-sdk-${WASI_SDK_VERSION}.0-x86_64-linux.tar.gz" \
-            | tar xz -C "$HOME"
-          echo "WASI_SDK_PATH=$HOME/wasi-sdk-${WASI_SDK_VERSION}.0-x86_64-linux" >> "$GITHUB_ENV"
-          curl https://wasmtime.dev/install.sh -sSf | bash -s -- --version "$WASMTIME_VERSION"
-          "$HOME/.wasmtime/bin/wasmtime" --version
-          echo "$HOME/.wasmtime/bin" >> "$GITHUB_PATH"
       - name: Build and Test C
         run: |
           cmake --preset wasm32_wasi -D UFORM_BUILD_TEST=ON
           cmake --build --preset wasm32_wasi
-          ctest --test-dir build_wasm32_wasi --output-on-failure
+          ctest --preset wasm32_wasi --output-on-failure
+
+  test_wasm_wasmtime_threads:
+    name: Test Threaded WASM under Wasmtime
+    runs-on: ubuntu-26.04
+    container: ghcr.io/ashvardanian/fatwheels:sdk-wasm@sha256:1cc2261b3d63f3a16beb3d569e8ed7e96eaeef5ec0e262aaaf0606d77285d721
+    timeout-minutes: 30
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v7
+      - name: Build and Test C
+        run: |
+          cmake --preset wasm32_wasi_threads -D UFORM_BUILD_TEST=ON
+          cmake --build --preset wasm32_wasi_threads
+          ctest --preset wasm32_wasi_threads --output-on-failure
 
   verify_models:
     name: Check Promela Models
     runs-on: ubuntu-26.04
-    container: ghcr.io/ashvardanian/fatwheels:verify@sha256:fadf4fa2c51c50d8e80e1ccaca682bbcdaa9df93a67d51f573a4361f7af64b42
+    container: ghcr.io/ashvardanian/fatwheels:core-verify@sha256:02df3e0ac8523be3af2b5068deb1b2b2c983cd1ddac450a0a7606079d7113265
     timeout-minutes: 30
     steps:
       - name: Checkout Repository
@@ -137,7 +133,7 @@ jobs:
     runs-on: ubuntu-26.04
     timeout-minutes: 60
     container:
-      image: ghcr.io/ashvardanian/fatwheels:gpu@sha256:37ed62e501192d5ae2d1abed73758f6504cc8ad7c554aa01c0074dd9d9c174cd
+      image: ghcr.io/ashvardanian/fatwheels:core-gpu@sha256:e2dba98e1e3c733aa05add16103ba9cc8ae97b63991d502bc4b87cff9232d693
       options: -v /usr/share/dotnet:/host/dotnet -v /usr/local/lib/android:/host/android -v /opt/ghc:/host/ghc
     steps:
       - name: Free Disk Space
@@ -166,7 +162,7 @@ jobs:
     name: Check the Inference Library Links No GPU Driver
     runs-on: ubuntu-26.04
     timeout-minutes: 30
-    container: ghcr.io/ashvardanian/fatwheels:gpu@sha256:37ed62e501192d5ae2d1abed73758f6504cc8ad7c554aa01c0074dd9d9c174cd
+    container: ghcr.io/ashvardanian/fatwheels:core-gpu@sha256:e2dba98e1e3c733aa05add16103ba9cc8ae97b63991d502bc4b87cff9232d693
     steps:
       - name: Install the Codecs
         run: apt-get update && apt-get install -y $UBUNTU_CODECS
@@ -189,7 +185,7 @@ jobs:
     runs-on: ${{ contains(fromJSON('["grace_hopper", "vera_rubin"]'), matrix.preset) && 'ubuntu-26.04-arm' || 'ubuntu-26.04' }}
     timeout-minutes: 60
     container:
-      image: ghcr.io/ashvardanian/fatwheels:gpu@sha256:37ed62e501192d5ae2d1abed73758f6504cc8ad7c554aa01c0074dd9d9c174cd
+      image: ghcr.io/ashvardanian/fatwheels:core-gpu@sha256:e2dba98e1e3c733aa05add16103ba9cc8ae97b63991d502bc4b87cff9232d693
       options: -v /usr/share/dotnet:/host/dotnet -v /usr/local/lib/android:/host/android -v /opt/ghc:/host/ghc
     strategy:
       fail-fast: false
@@ -220,7 +216,7 @@ jobs:
     name: Build Machine Profile venice_mi450
     runs-on: ubuntu-26.04
     timeout-minutes: 60
-    container: ghcr.io/ashvardanian/fatwheels:gpu@sha256:37ed62e501192d5ae2d1abed73758f6504cc8ad7c554aa01c0074dd9d9c174cd
+    container: ghcr.io/ashvardanian/fatwheels:core-gpu@sha256:e2dba98e1e3c733aa05add16103ba9cc8ae97b63991d502bc4b87cff9232d693
     env:
       CC: clang
       CXX: clang++
@@ -233,3 +229,32 @@ jobs:
         run: |
           cmake --preset venice_mi450
           cmake --build --preset venice_mi450
+
+  test_odd_builds:
+    name: Test Odd Build with ${{ matrix.selection }}
+    runs-on: ubuntu-26.04
+    container: ghcr.io/ashvardanian/fatwheels:core-cpu@sha256:93472cd443a241391adf8e56c2c4b29ffd7535931eed38ede2018ccccf0e0295
+    defaults:
+      run:
+        shell: bash
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - selection: no codecs
+            flags: >-
+              -D UFORM_WITH_CODECS=OFF -D UFORM_BUILD_TEST=ON -D UFORM_BUILD_LIBRARIES=ON
+            tests: "^uform_(tiny_checkpoint|test_c)$"
+            targets: uform_test_c uform_tiny_checkpoint
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v7
+        with:
+          submodules: recursive
+      - name: Build
+        run: |
+          cmake --preset relwithdebinfo -B build_odd ${{ matrix.flags }}
+          cmake --build build_odd --target ${{ matrix.targets }}
+      - name: Test C
+        run: ctest --test-dir build_odd --output-on-failure --tests-regex '${{ matrix.tests }}'

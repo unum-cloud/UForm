@@ -67,6 +67,23 @@ project(
     HOMEPAGE_URL "https://www.unum.cloud/docs/uform"
 )
 
+# The floors are the newest GCC and Clang an Ubuntu LTS packages; the Android NDK pins a Clang of its own.
+foreach (language_ C CXX)
+    set(compiler_ "${CMAKE_${language_}_COMPILER_ID}")
+    set(version_ "${CMAKE_${language_}_COMPILER_VERSION}")
+    if (compiler_ STREQUAL "GNU" AND version_ VERSION_LESS 15)
+        message(FATAL_ERROR "${language_} needs GCC 15 or newer, not ${version_}")
+    elseif (
+        compiler_ STREQUAL "Clang"
+        AND NOT ANDROID
+        AND version_ VERSION_LESS 22
+    )
+        message(FATAL_ERROR "${language_} needs Clang 22 or newer, not ${version_}")
+    elseif (compiler_ STREQUAL "MSVC" AND MSVC_VERSION VERSION_LESS 1950)
+        message(FATAL_ERROR "${language_} needs Visual Studio 2026 or newer, not MSVC ${version_}")
+    endif ()
+endforeach ()
+
 # Enable the in-repo Git hooks. Git will not auto-run hooks shipped inside a clone (that would let any
 # cloned repo execute code), so point `core.hooksPath` at `.githooks` here — configuring the build arms
 # the `pre-commit` / `commit-msg` checks. Skipped when there is no `.git` (tarball / export builds).
@@ -144,6 +161,22 @@ set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
 include(cmake/uform_flags.cmake)
 
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+
+# An installed core's imported targets would collide with in-tree ones, so a binding over it builds nothing else.
+set(UFORM_LIBRARY_DIR
+    ""
+    CACHE PATH "The lib/ of an installed portable core, which bindings wrap instead of a build"
+)
+if (UFORM_LIBRARY_DIR)
+    find_package(uform CONFIG REQUIRED PATHS "${UFORM_LIBRARY_DIR}/cmake/uform" NO_DEFAULT_PATH)
+    if (UFORM_BUILD_PYTHON)
+        add_subdirectory(python)
+    endif ()
+    if (UFORM_BUILD_NODE)
+        add_subdirectory(javascript)
+    endif ()
+    return()
+endif ()
 
 get_property(uform_multi_config_ GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
 if (NOT uform_multi_config_ AND NOT CMAKE_BUILD_TYPE)

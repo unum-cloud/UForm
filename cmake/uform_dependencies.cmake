@@ -1,25 +1,54 @@
 # Host codecs, InfiniBand, and the vendor libraries the loaders link: cuDF and NVDEC.
 
-# Host codecs: libjpeg-turbo / libpng / libwebp decode images on the CPU, libav* demuxes video and decodes audio (no GPU
-# audio codec exists). Without UFORM_WITH_CODECS, as on WebAssembly, a build takes already-decoded media and discovers
-# none of them.
+# Host codecs: libjpeg-turbo / libpng / libwebp decode images on the CPU, FFmpeg demuxes video and decodes audio (no GPU
+# audio codec exists). The media units open each library with `dlopen` at first use, so a build takes only the headers of
+# the majors they name, from release tarballs pinned by checksum; FFmpeg's one generated header, `avconfig.h`, is
+# vendored. Without UFORM_WITH_CODECS, as on WebAssembly, a build takes already-decoded media and fetches none of them.
 if (UFORM_WITH_CODECS)
-    find_package(PNG REQUIRED)
-    find_library(UFORM_WEBP_LIBRARY webp REQUIRED)
-    uform_find_library(UFORM_AVFORMAT_LIBRARY avformat)
-    uform_find_library(UFORM_AVCODEC_LIBRARY avcodec)
-    uform_find_library(UFORM_AVUTIL_LIBRARY avutil)
-    uform_find_library(UFORM_SWRESAMPLE_LIBRARY swresample)
-    if (NOT
-        (UFORM_AVFORMAT_LIBRARY
-         AND UFORM_AVCODEC_LIBRARY
-         AND UFORM_AVUTIL_LIBRARY
-         AND UFORM_SWRESAMPLE_LIBRARY)
+    # The `SOURCE_SUBDIR` holds no `CMakeLists.txt`, so each release is unpacked and never built.
+    FetchContent_Declare(
+        uform_ffmpeg_headers
+        URL https://ffmpeg.org/releases/ffmpeg-8.1.4.tar.xz
+        URL_HASH SHA256=8155bdaf6640bfcec206d543a152832d1737a225eb64edf7d9e4f912f0f04bac
+        SOURCE_SUBDIR headers-only
     )
-        message(FATAL_ERROR "uform: libav* not found — install the ffmpeg dev packages: "
-                            "sudo apt install libavformat-dev libavcodec-dev libavutil-dev libswresample-dev."
+    FetchContent_Declare(
+        uform_turbojpeg_headers
+        URL https://github.com/libjpeg-turbo/libjpeg-turbo/releases/download/3.2.1/libjpeg-turbo-3.2.1.tar.gz
+        URL_HASH SHA256=c27ad72a68da151177929aa969ae773a2da5ac2af9ce946079314fdac8cece7f
+        SOURCE_SUBDIR headers-only
+    )
+    FetchContent_Declare(
+        uform_png_headers
+        URL https://download.sourceforge.net/libpng/libpng-1.6.59.tar.xz
+        URL_HASH SHA256=d80dd2a38a37f803cb9b6ac7b14bd6e74ddc3b654780a8380bdf93523fdb4389
+        SOURCE_SUBDIR headers-only
+    )
+    FetchContent_Declare(
+        uform_webp_headers
+        URL https://storage.googleapis.com/downloads.webmproject.org/releases/webp/libwebp-1.6.0.tar.gz
+        URL_HASH SHA256=e4ab7009bf0629fd11982d4c2aa83964cf244cffba7347ecd39019a9e38c4564
+        SOURCE_SUBDIR headers-only
+    )
+    FetchContent_MakeAvailable(uform_ffmpeg_headers uform_turbojpeg_headers uform_png_headers uform_webp_headers)
+    # libpng's build generates `pnglibconf.h`; the release's prebuilt copy is the default configuration it would write.
+    configure_file(
+        "${uform_png_headers_SOURCE_DIR}/scripts/pnglibconf.h.prebuilt" "${PROJECT_BINARY_DIR}/codecs/pnglibconf.h"
+        COPYONLY
+    )
+    # FFmpeg's tarball root holds `VERSION`, which shadows `<version>` on case-insensitive file systems.
+    foreach (library_ libavcodec libavformat libavutil libswresample libswscale)
+        file(
+            COPY "${uform_ffmpeg_headers_SOURCE_DIR}/${library_}"
+            DESTINATION "${PROJECT_BINARY_DIR}/codecs"
+            FILES_MATCHING
+            PATTERN "*.h"
         )
-    endif ()
+    endforeach ()
+    set(uform_codec_includes_
+        "${PROJECT_SOURCE_DIR}/cmake/ffmpeg" "${uform_turbojpeg_headers_SOURCE_DIR}/src"
+        "${uform_png_headers_SOURCE_DIR}" "${PROJECT_BINARY_DIR}/codecs" "${uform_webp_headers_SOURCE_DIR}/src"
+    )
 endif ()
 
 # InfiniBand: the one optional transport (absent on consumer / workstation cards). Tri-state probe, see the module.

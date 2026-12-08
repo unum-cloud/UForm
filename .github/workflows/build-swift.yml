@@ -22,7 +22,7 @@ env:
   UBUNTU_CODECS: >-
     libturbojpeg0-dev libpng-dev libwebp-dev libavformat-dev libavcodec-dev libavutil-dev libswresample-dev
     libswscale-dev
-  MACOS_CODECS: jpeg-turbo libpng webp ffmpeg
+  MACOS_CODECS: jpeg-turbo libpng webp ffmpeg@8
 
 jobs:
   # The files the release commit stamps that land in the Swift artifacts: the library's version string and the bundle's.

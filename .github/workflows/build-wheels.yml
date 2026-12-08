@@ -15,20 +15,22 @@ env:
   PYTHONUTF8: 1
   PYTHONFAULTHANDLER: 1
   PYTHON_VERSION: "3.12"
-  MACOS_CODECS: jpeg-turbo libpng webp ffmpeg
 
 jobs:
-  # CPU wheels: the extension links the C library for the host alone, with the system codecs bundled by the repair step.
-  # The manylinux_2_34 images carry EPEL's FFmpeg, new enough for the channel-layout API the audio decoder calls.
+  build_core:
+    name: Build Portable Core
+    uses: ./.github/workflows/build-core.yml
+
   build_wheels:
     name: Build Python Wheels for ${{ matrix.os }} cp${{ matrix.python-version }}
+    needs: build_core
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
         os: ${{ fromJSON(inputs.smoke && '["ubuntu-26.04", "macos-26"]' || '["ubuntu-26.04", "ubuntu-26.04-arm", "macos-26", "macos-26-intel"]') }}
-        python-version: ${{ fromJSON(inputs.smoke && '["312", "315t"]' || '["312", "313", "314", "314t", "315", "315t"]') }}
+        python-version: ${{ fromJSON(inputs.smoke && '["312", "315t"]' || '["312", "314t", "315t"]') }}
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v7
@@ -36,11 +38,12 @@ jobs:
         uses: actions/setup-python@v7
         with:
           python-version: ${{ env.PYTHON_VERSION }}
-      - name: Install Codecs
-        if: runner.os == 'macOS'
-        run: |
-          brew install $MACOS_CODECS
-          echo "CMAKE_PREFIX_PATH=$(brew --prefix);$(brew --prefix jpeg-turbo)" >> "$GITHUB_ENV"
+      - name: Download the Portable Core
+        if: runner.os == 'Linux'
+        uses: actions/download-artifact@v8
+        with:
+          name: core-linux-${{ runner.arch == 'ARM64' && 'aarch64' || 'x86_64' }}
+          path: core
       - name: Install cibuildwheel
         uses: nick-fields/retry@v4
         with:
@@ -54,17 +57,14 @@ jobs:
         env:
           CIBW_BUILD: cp${{ matrix.python-version }}-*
           CIBW_ARCHS: native
-          CIBW_BEFORE_ALL_LINUX: >-
-            if command -v apk; then
-            apk add libjpeg-turbo-dev libpng-dev libwebp-dev ffmpeg-dev;
-            else
-            dnf install -y epel-release && dnf config-manager --set-enabled crb &&
-            dnf install -y gcc-toolset-15-gcc-c++ turbojpeg-devel libpng-devel libwebp-devel libavcodec-free-devel
-            libavformat-free-devel libavutil-free-devel libswresample-free-devel libswscale-free-devel;
-            fi
-          # Homebrew bottles target the runner's own macOS, which the wheels then require.
+          # The glibc core cannot link into a musl wheel, which builds the C library itself.
+          CIBW_ENVIRONMENT_LINUX: >-
+            SKBUILD_CMAKE_DEFINE="$(test -f /etc/alpine-release || echo UFORM_LIBRARY_DIR=/project/core/lib)"
           CIBW_ENVIRONMENT_MACOS: MACOSX_DEPLOYMENT_TARGET=26.0
           CIBW_TEST_COMMAND: python -c "import uform; print(uform.version(), uform.capabilities_compiled())"
+      - name: Audit the Stable ABI
+        if: matrix.python-version == '312'
+        run: python -m pip install abi3audit && abi3audit --strict --report wheelhouse/*abi3*.whl
       - name: Upload Wheels
         uses: actions/upload-artifact@v7
         with:

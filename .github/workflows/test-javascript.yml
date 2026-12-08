@@ -7,7 +7,6 @@ permissions:
   contents: read
 
 env:
-  EMSCRIPTEN_VERSION: 6.0.9
   NODE_VERSION: 22
   # The host codecs the engine decodes images, video and audio with; WebAssembly builds take decoded media instead.
   UBUNTU_CODECS: >-
@@ -46,18 +45,11 @@ jobs:
   test_javascript_wasm:
     name: Test JavaScript over WASM
     runs-on: ubuntu-26.04
+    container: ghcr.io/ashvardanian/fatwheels:sdk-wasm@sha256:1cc2261b3d63f3a16beb3d569e8ed7e96eaeef5ec0e262aaaf0606d77285d721
     timeout-minutes: 30
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v7
-      - name: Set Up Emscripten
-        uses: mymindstorm/setup-emsdk@v16
-        with:
-          version: ${{ env.EMSCRIPTEN_VERSION }}
-      - name: Set Up Node.js
-        uses: actions/setup-node@v7
-        with:
-          node-version: ${{ env.NODE_VERSION }}
       - name: Build the WASM Module over the Stub
         run: |
           cmake --preset wasm32_emscripten -B build_wasm32_emscripten_stub \
