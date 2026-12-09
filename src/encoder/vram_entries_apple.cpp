@@ -21,7 +21,8 @@
 #include <cstddef> // `std::size_t`
 #include <cstring> // `std::memcpy`, `std::memset`, `std::strncpy`
 
-#include <forkunion/locks.hpp> // `fu::fair_mutex_t` - a context's lock
+#include <forkunion/locks.hpp>   // `fu::fair_mutex_t` - a context's lock
+#include <numkong/cast/serial.h> // `nk_cast_hub_t`, the hubs the Metal cast kernel converts through
 
 #include "uform/encoder/vram_kits.hpp" // `vram_apple_entries_kit_t`, the Metal kits, `entries_block_threads_k`
 
@@ -1101,8 +1102,6 @@ uform_define_metal_attention_(metal_attention_kit_t)
  *  ends' @p addresses align; false when the cast writes nothing. */
 [[nodiscard]] static bool cast_plan_(nk_dtype_t from_dtype, nk_dtype_t to_dtype, std::size_t count,
                                      std::size_t addresses, nk_cast_plan_metal_t& plan) noexcept {
-    // `nk_cast_hub_t`: bytes, F32 to BF16, U64, I64, a quieted F32 pair and an F64 pair
-    constexpr u32_t bytes_hub_k = 0, bf16_hub_k = 1, u64_hub_k = 2, i64_hub_k = 3, f32c_hub_k = 4, f64c_hub_k = 5;
     constexpr std::size_t bits_per_byte_k = 8;
     std::size_t const from_bits = nk_dtype_bits(from_dtype), to_bits = nk_dtype_bits(to_dtype);
     nk_dtype_family_t const from_family = nk_dtype_family(from_dtype), to_family = nk_dtype_family(to_dtype);
@@ -1119,21 +1118,23 @@ uform_define_metal_attention_(metal_attention_kit_t)
     plan.unit_values = static_cast<u32_t>(from_per_byte > to_per_byte ? from_per_byte : to_per_byte);
     if (from_dtype == to_dtype) {
         plan.count = count * from_bits / bits_per_byte_k;
-        plan.hub = bytes_hub_k, plan.unit_values = 16;
+        plan.hub = nk_cast_hub_bytes_k, plan.unit_values = 16;
         while ((addresses | plan.count) & (plan.unit_values - 1)) plan.unit_values /= 2;
     }
-    else if (from_dtype == nk_f32_k && to_dtype == nk_bf16_k) plan.hub = bf16_hub_k;
-    else if (from_dtype == nk_f32c_k && to_dtype == nk_bf16c_k) plan.hub = bf16_hub_k, plan.count *= 2;
+    else if (from_dtype == nk_f32_k && to_dtype == nk_bf16_k) plan.hub = nk_cast_hub_bf16_from_f32_k;
+    else if (from_dtype == nk_f32c_k && to_dtype == nk_bf16c_k) plan.hub = nk_cast_hub_bf16_from_f32_k, plan.count *= 2;
+    else if (from_dtype == nk_bf16_k && to_dtype == nk_f32_k) plan.hub = nk_cast_hub_f32_from_bf16_k;
+    else if (from_dtype == nk_bf16c_k && to_dtype == nk_f32c_k) plan.hub = nk_cast_hub_f32_from_bf16_k, plan.count *= 2;
     else if (!from_bits || !to_bits) return false;
-    else if (from_family == nk_dtype_family_uint_k && to_family == nk_dtype_family_uint_k) plan.hub = u64_hub_k;
+    else if (from_family == nk_dtype_family_uint_k && to_family == nk_dtype_family_uint_k) plan.hub = nk_cast_hub_u64_k;
     else if (integer(from_family) && integer(to_family)) {
         // The serial I64 hub stores no U4 and no U1
         if (to_dtype == nk_u4_k || to_dtype == nk_u1_k) return false;
-        plan.hub = i64_hub_k;
+        plan.hub = nk_cast_hub_i64_k;
     }
     else if (f32_exact(from_dtype, from_family, from_bits) && f32_exact(to_dtype, to_family, to_bits))
-        plan.hub = f32c_hub_k;
-    else plan.hub = f64c_hub_k;
+        plan.hub = nk_cast_hub_f32c_k;
+    else plan.hub = nk_cast_hub_f64c_k;
     plan.units = divide_round_up(static_cast<std::size_t>(plan.count), std::size_t {plan.unit_values});
     return plan.units != 0;
 }
