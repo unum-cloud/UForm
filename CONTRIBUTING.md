@@ -319,7 +319,7 @@ template <typename query_type_>
 concept hinted_query = requires(query_type_& query) { query.find_hinted(0u); };
 
 if constexpr (hinted_query<query_type_>) seeds = query.find_hinted(shard); // allowed: a named concept
-else if constexpr (serial_class_k) seeds = {};                            // allowed: one chain, one level
+else if constexpr (serial_class_k) seeds = {};                             // allowed: one chain, one level
 ```
 
 The hook refuses each of these, in the directories its `gated_source_directories` names:
@@ -375,18 +375,18 @@ A comment that explains the line pins it just as well, and a bare `//` on a memb
 
 ### Vocabulary
 
-| Concept                                              | Word             | Refused               |
-| :--------------------------------------------------- | :--------------- | :-------------------- |
-| a kind of work in a plan, ended by a barrier         | phase            | stage, step, pass     |
-| the same work again, counted                         | repetition¹      | phase, pass           |
-| an independent unit of one phase²                    | task             | step, chunk           |
-| sequential work                                      | step             | task                  |
-| a per-capability kernel bundle                       | kit              | trait                 |
-| a compiled alternative per class, dtype or residency | variant          | arm, cell             |
-| RAM, VRAM or NVMe                                    | residency        | home, memory side     |
-| an exported operation and its table entry            | verb; trampoline | …                     |
-| a fixed-shape collection a verb fills                | outputs          | landing, lander       |
-| a member of a plan, cursor or walk                   | what it holds³   | bits, current, state⁴ |
+| Concept                                              | Word             | Refused                |
+| :--------------------------------------------------- | :--------------- | :--------------------- |
+| a kind of work in a plan, ended by a barrier         | phase            | stage, step, pass      |
+| the same work again, counted                         | repetition ¹     | phase, pass            |
+| an independent unit of one phase ²                   | task             | step, chunk            |
+| sequential work                                      | step             | task                   |
+| a per-capability kernel bundle                       | kit              | trait                  |
+| a compiled alternative per class, dtype or residency | variant          | arm, cell              |
+| RAM, VRAM or NVMe                                    | residency        | home, memory side      |
+| an exported operation and its table entry            | verb; trampoline | …                      |
+| a fixed-shape collection a verb fills                | outputs          | landing, lander        |
+| a member of a plan, cursor or walk                   | what it holds ³  | bits, current, state ⁴ |
 
 > ¹ Named for what repeats: round, depth or nesting.
 > ² Run by any thread in any order.
@@ -509,19 +509,19 @@ Swift formatting follows the `.swift-format` file at the root, applied with `swi
 
 The suites and benchmarks read these variables, and a C++ test or bench binary also takes each as a flag, which overrides it:
 
-| Variable                | Flag                | Default            | Meaning                                   |
-| :---------------------- | :------------------ | :----------------- | :---------------------------------------- |
-| `UFORM_SEED`            | `--seed`            | `42`               | the seed every draw derives from¹         |
-| `UFORM_FILTER`          | `--filter`          | unset              | C++ cases or benchmark rows to run²       |
-| `UFORM_SCALE`           | `--scale`           | `1`                | iteration multiplier, like `0.1` or `10`  |
-| `UFORM_TRAP_ON_FAILURE` | `--trap-on-failure` | unset              | C++: `SIGTRAP` at the first failed check³ |
-| `UFORM_NO_SKIPS`        | `--no-skips`        | unset              | C++: exit 3 when any case skipped⁴        |
-| `UFORM_DEVICES`         | `--devices`         | one of each vendor | C++: device ordinals the GPU cases run on |
-| `UFORM_TEST_CHECKPOINT` | `--checkpoint`      | unset              | the tiny checkpoint the suites load⁵      |
-| `UFORM_TEST_STATES`     | `--states`          | unset              | the Rust crate's BFloat16 states dump⁶    |
-| `UFORM_TEST_EMBEDDINGS` | `--embeddings`      | unset              | the Rust crate's embeddings dump⁶         |
-| `UFORM_WARMUP`          | `--warmup`          | `1s`               | benchmarks: untimed run, like `200ms`     |
-| `UFORM_TIME_LIMIT`      | `--time-limit`      | `10s`              | benchmarks: timed run, like `200ms`       |
+| Variable                | Flag                | Default            | Meaning                                    |
+| :---------------------- | :------------------ | :----------------- | :----------------------------------------- |
+| `UFORM_SEED`            | `--seed`            | `42`               | the seed every draw derives from ¹         |
+| `UFORM_FILTER`          | `--filter`          | unset              | C++ cases or benchmark rows to run ²       |
+| `UFORM_SCALE`           | `--scale`           | `1`                | iteration multiplier, like `0.1` or `10`   |
+| `UFORM_TRAP_ON_FAILURE` | `--trap-on-failure` | unset              | C++: `SIGTRAP` at the first failed check ³ |
+| `UFORM_NO_SKIPS`        | `--no-skips`        | unset              | C++: exit 3 when any case skipped ⁴        |
+| `UFORM_DEVICES`         | `--devices`         | one of each vendor | C++: device ordinals the GPU cases run on  |
+| `UFORM_TEST_CHECKPOINT` | `--checkpoint`      | unset              | the tiny checkpoint the suites load ⁵      |
+| `UFORM_TEST_STATES`     | `--states`          | unset              | the Rust crate's BFloat16 states dump ⁶    |
+| `UFORM_TEST_EMBEDDINGS` | `--embeddings`      | unset              | the Rust crate's embeddings dump ⁶         |
+| `UFORM_WARMUP`          | `--warmup`          | `1s`               | benchmarks: untimed run, like `200ms`      |
+| `UFORM_TIME_LIMIT`      | `--time-limit`      | `10s`              | benchmarks: timed run, like `200ms`        |
 
 > ¹ An unsigned 64-bit integer or `random`, which a run prints.
 > ² As an ECMAScript regex.
@@ -624,7 +624,7 @@ __Partial depths are named constants.__
 The doc comment names the hardware property the depth trades.
 
 ```c
-#pragma unroll 16                    // Before
+#pragma unroll 16                     // Before
 #pragma unroll band_loads_in_flight_k // After, documented as the loads kept ahead of the ordered sum
 ```
 

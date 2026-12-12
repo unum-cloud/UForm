@@ -106,7 +106,7 @@
  *      encode.texts = texts[batch], encode.arena = arena, encode.embeddings = &embeddings;
  *      uform_text_encode(&encode);
  *      if (encode.outcome->status != uform_status_success_k) break; // blocking, so already final
- *      consume(embeddings, encode.count); // valid until the next call given `arena`
+ *      consume(embeddings, encode.count);                           // valid until the next call given `arena`
  *  }
  *  uform_arena_free(arena);
  *  @endcode

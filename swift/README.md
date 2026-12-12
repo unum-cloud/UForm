@@ -58,78 +58,6 @@ let best = cosine(texts[1]) > cosine(texts[0]) ? 1 : 0
 print("'\(captions[best])' describes the photo best")
 ```
 
-## Receivers & Deferred Calls
-
-The receiver chooses where a verb runs and how it completes, and the verb stays the same.
-Called on the model, a verb runs on the calling thread; on `model.on(executor)` it blocks on that executor, throwing `contended` while another call holds it; on `model.deferred(executor)` it submits there and answers a `Deferred` at once.
-
-```swift
-let here = try model.textEncode(texts, arena: arena)                  // the calling thread
-let blocking = try model.on(executor).textEncode(texts, arena: arena) // blocking, on the executor
-let call = try model.deferred(executor).imageEncode(files, arena: arena) // Deferred<Encoded>
-let images = try await call.value  // or: try call.wait()
-```
-
-A `Deferred` owns its outcome, its outputs and copies of its inputs until the call is final, so the caller's arrays may go at once.
-The model, the executor and the arena stay the caller's, as in a blocking call, and releasing any of them waits for the calls naming it.
-`status` reads `deferred` until then, through `uform_outcome_status`, and `wait()` blocks through `uform_outcome_wait` and answers the result or throws the failure, the same every time it is asked.
-`value` polls `status` from the awaiting task, sleeping between reads, and then reads the result in the caller's isolation, so an `async` caller suspends rather than blocks.
-Releasing an unfinished one waits for it first.
-
-```swift
-let call = try model.deferred(executor).audioEncode(recordings, arena: arena)
-if call.status == .deferred {
-    // other work
-}
-let encoded = try await call.value  // or: try call.wait()
-```
-
-A failure this binding catches before the call crosses, like heights and widths that do not name one per image, throws at submission, and one the library catches arrives through `status` and `wait`.
-A call finding another one holding its executor finishes at once with `contended`.
-
-## Executors
-
-A model says where its weights live; an `Executor` says who runs the calls on them.
-One executor serves any number of models of its residency, so several models share one machine's cores or devices.
-
-```swift
-let hostThreads = try Executor.forRam(memoryDomains: [0, 1], threads: 0)
-let cappedThreads = try Executor.forRam(scratchLimit: 64 << 20)  // 64 MB of scratch per thread, past which calls fail
-let deviceStreams = try Executor.forVram(devices: [0, 1], streams: nil, scratchLimit: 1 << 30, threads: 0)
-try hostThreads.drain(mood: .parked)
-```
-
-Each factory takes every argument its C constructor has, and only those.
-A thread count of zero takes the default for the cores near the one memory domain named, or the whole machine, and the submitting thread drives `forVram`'s streams beside its decoder threads, counting itself among them.
-`drain(mood:)` waits until no call holds the executor and its devices are idle, then picks whether its threads park or spin.
-
-## Arenas
-
-Every output whose length scales with the call - pooled embeddings, per-token states and their offsets - lands in an `Arena` you pass, and the verb answers views over it without copying.
-There is one verb per operation: no allocating twin, no caller buffers, and no default arena.
-`Arena(on: executor)` places it where that executor computes, decided once, and `Arena()` makes host pages for the calling thread.
-Each call rewinds its arena, so the previous call's views die and a steady loop allocates once it reaches its high-water mark.
-A view read after a later call took its arena fails as `Contended`.
-A slice or segment an accessor returned is valid only until the arena's next call.
-To keep a result past the next call, pass that call another arena.
-An arena serves one call at a time, so each deferred call needs its own, and a call naming an arena another call holds finishes `contended`.
-An arena from a VRAM executor holds device memory, which `placement` describes; where its `hostAccess` is `.refused`, host accessors refuse with a trap, while managed memory and Apple's shared memory read like host pages.
-An arena never outlives the executor that made it: one in device memory holds that executor, so ARC releases the arena first, and one from `Arena()` has no executor and lives until its last reference goes.
-
-```swift
-let arena = try Arena(on: executor)
-for batch in batches {
-    let encoded = try model.on(executor).textEncode(batch, arena: arena) // rewinds: the last batch's rows are gone
-    index.add(encoded.embeddings!)
-}
-let calls = try zip(shards, arenas).map { shard, arena in
-    try model.deferred(executor).imageEncode(shard, arena: arena)        // one arena per submitted call
-}
-for call in calls { consume(try await call.value) }                      // or: try call.wait()
-```
-
-A result keeps the arena it reads alive, so it outlives the model and the caller's reference alike.
-
 ## Encoding
 
 Every verb runs one forward and keeps the surfaces `outputs` names, deciding which C output pointers the binding passes:
@@ -232,10 +160,80 @@ The step reports both terms as `lateInteractionLoss` and `choicesLoss`.
 A step over arrays of items gathers each into one tape, its one copy, while a step over `(data, offsets)` tapes has the library read their storage in place.
 The same types read a spelling back with `init?(name:)`, answering nil for a name the library's table would quietly read as its default.
 
+## Receivers & Deferred Calls
+
+The receiver chooses where a verb runs and how it completes, and the verb stays the same.
+Called on the model, a verb runs on the calling thread; on `model.on(executor)` it blocks on that executor, throwing `contended` while another call holds it; on `model.deferred(executor)` it submits there and answers a `Deferred` at once.
+
+```swift
+let here = try model.textEncode(texts, arena: arena)                     // the calling thread
+let blocking = try model.on(executor).textEncode(texts, arena: arena)    // blocking, on the executor
+let call = try model.deferred(executor).imageEncode(files, arena: arena) // Deferred<Encoded>
+let images = try await call.value                                        // or: try call.wait()
+```
+
+A `Deferred` owns its outcome, its outputs and copies of its inputs until the call is final, so the caller's arrays may go at once.
+`status` reads `deferred` until then, through `uform_outcome_status`, and `wait()` blocks through `uform_outcome_wait` and answers the result or throws the failure, the same every time it is asked.
+`value` polls `status` from the awaiting task, sleeping between reads, and then reads the result in the caller's isolation, so an `async` caller suspends rather than blocks.
+Releasing an unfinished one waits for it first.
+
+```swift
+let call = try model.deferred(executor).audioEncode(recordings, arena: arena)
+if call.status == .deferred {
+    // other work
+}
+let encoded = try await call.value  // or: try call.wait()
+```
+
+A failure this binding catches before the call crosses, like heights and widths that do not name one per image, throws at submission, and one the library catches arrives through `status` and `wait`.
+The rules every binding shares, such as contention and when the library reads inputs, are in the [C guide](../c/README.md#receivers--deferred-calls).
+
+## Executors
+
+A model says where its weights live; an `Executor` says who runs the calls on them.
+
+```swift
+let hostThreads = try Executor.forRam(memoryDomains: [0, 1], threads: 0)
+let cappedThreads = try Executor.forRam(scratchLimit: 64 << 20)  // 64 MB of scratch per thread, past which calls fail
+let deviceStreams = try Executor.forVram(devices: [0, 1], streams: nil, scratchLimit: 1 << 30, threads: 0)
+try hostThreads.drain(mood: .parked)
+```
+
+Each factory takes every argument its C constructor has, and only those.
+A thread count of zero takes the default for the cores near the one memory domain named, or the whole machine, and the submitting thread drives `forVram`'s streams beside its decoder threads, counting itself among them.
+`drain(mood:)` waits until no call holds the executor and its devices are idle, then picks whether its threads park or spin.
+What an executor owns, and how it serves models of its residency, is in the [C guide](../c/README.md#executors).
+
+## Arenas
+
+Every output whose length scales with the call - pooled embeddings, per-token states and their offsets - lands in an `Arena` you pass, and the verb answers views over it without copying.
+There is one verb per operation: no allocating twin, no caller buffers, and no default arena.
+`Arena(on: executor)` places it where that executor computes, decided once, and `Arena()` makes host pages for the calling thread.
+A view read after a later call took its arena fails as `Contended`.
+A slice or segment an accessor returned is valid only until the arena's next call.
+An arena from a VRAM executor holds device memory, which `placement` describes; where its `hostAccess` is `.refused`, host accessors refuse with a trap, while managed memory and Apple's shared memory read like host pages.
+An arena never outlives the executor that made it: one in device memory holds that executor, so ARC releases the arena first, and one from `Arena()` has no executor and lives until its last reference goes.
+
+```swift
+let arena = try Arena(on: executor)
+for batch in batches {
+    let encoded = try model.on(executor).textEncode(batch, arena: arena) // rewinds: the last batch's rows are gone
+    index.add(encoded.embeddings!)
+}
+let calls = try zip(shards, arenas).map { shard, arena in
+    try model.deferred(executor).imageEncode(shard, arena: arena)        // one arena per submitted call
+}
+for call in calls { consume(try await call.value) }                      // or: try call.wait()
+```
+
+A result keeps the arena it reads alive, so it outlives the model and the caller's reference alike.
+The rewind and one-call-at-a-time rules every binding shares are in the [C guide](../c/README.md#arenas).
+
 ## Errors
 
 `UFormError` is the only error the SDK throws, and every method says so with `throws(UFormError)`, so a `catch` reads `error.status` with no cast.
 `Status` has one constant per `uform_status_*_k` of the C interface, and its `description` spells it as the library does, like `invalid-argument`.
+The [C guide](../c/README.md#errors) lists what each status means.
 
 ```swift
 do {
@@ -248,6 +246,8 @@ do {
 `Scalar`, `Mood` and every other closed set read a spelling back with `init?(name:)`, and nil for one the library does not spell.
 
 ## Design
+
+The Swift package keeps the rules every UForm binding shares, spelled in its own idioms:
 
 - __A thin layer over the C ABI.__
   One Swift file per header - `Types`, `Model`, `Encode`, `Train` - and a C verb `uform_<noun>_<verb>` is a camel-cased method here, such as `imageEncodePixels`.

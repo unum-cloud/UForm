@@ -13,8 +13,8 @@ cmake --build --preset library
 ctest --test-dir build_library                   # c/test.c and the host suites, on the tiny checkpoint
 ```
 
-`cuda_rocm_library` adds the NVIDIA and AMD residencies, the trainer and the mesh; `wasm32_emscripten` and `wasm32_wasi` build for WebAssembly, which takes decoded media only; `stub_library` builds `src_stub/`, a stand-in answering every verb, whose archives use the engine's names so one `-L` swaps them.
-`find_package(uform)` reads an install as `uform::static`, `uform::shared`, `uform::abi` for the C headers alone, `uform::header` for the templates of `include/uform/` and `uform::cpp` for the C++ wrappers, and `pkg-config --libs uform` names the shared library.
+`stub_library` builds `src_stub/`, a stand-in answering every verb, whose archives use the engine's names so one `-L` swaps them.
+The other presets, the CMake targets an install exports and the `pkg-config` file are in [Build Controls](../cmake/README.md#targets).
 `uform/uform.h` includes `types.h`, `model.h`, `encode.h` and `train.h`, and a caller only encoding may include `encode.h` alone.
 Statuses, scalars, rows, tapes, arenas and the executor contract mirror USearch's `types.h` value for value, so embeddings and failures cross between the two libraries unchanged.
 
@@ -81,6 +81,111 @@ int main(void) {
 
 Every call stores its status in the `uform_outcome_t` it names, `uform_status_success_k` being zero, so a chain of calls proceeds while the status stays zero.
 
+## Encoding
+
+Every encode verb runs the same tower, the modality's entry, the transformer blocks and the final norm, and keeps whichever surfaces the caller names from one forward:
+
+- `embeddings` land one pooled row per item, past the attention pool and the projection head.
+- `states` land one row per token each item kept, the surface rerankers and masked heads read.
+- `token_vectors` land the token head's unit vectors, `token_width` wide, on the same offsets as the states, for late-interaction reranking.
+
+A `NULL` output skips its surface, naming none is refused with `uform_status_invalid_argument_k`, and a model without a token head refuses `token_vectors` with `uform_status_unsupported_k`.
+Every surface lands in the arena as `outputs_scalar`, and an item longer than the model's `context` is truncated and counted in the stats.
+One verb per input form takes only the fields that form needs:
+
+- `uform_text_encode` takes UTF-8 texts, a byte per token, since models are tokenizer-free.
+- `uform_image_encode` takes JPEG, PNG or WebP files, and `uform_image_encode_pixels` interleaved 8-bit RGB.
+- `uform_video_encode` takes MP4 or WebM clips.
+- `uform_audio_encode` takes WAV, FLAC, MP3 or Opus files, and `uform_audio_encode_samples` mono samples at a rate.
+
+```c
+uform_rows_view_t embeddings = {0};
+uform_rows_tape_view_t states = {0};
+uform_text_encode(&(uform_text_encode_t){
+    .model = model, .executor = executor, .outcome = &outcome, .count = n,
+    .texts = {bytes, offsets, uform_scalar_u8_k}, .embeddings = &embeddings, .states = &states,
+    .arena = arena, .outputs_scalar = uform_scalar_bf16_k});
+```
+
+## Choices
+
+`uform_text_choose` scores each text's legal choices, one byte each, through one forward of the byte decoder.
+The call appends the mask byte to every text, and a text longer than the model's `context` loses its head, never its end.
+Each item's probabilities are a softmax over its own choices alone, at the calibrated inverse temperature of its `temperature_groups` entry, and land in the arena as one `f32` tape in `choices` order.
+A model whose `choice_temperature_groups` is zero has no byte decoder and reports `uform_status_unsupported_k`.
+
+```c
+uform_tape_view_t probabilities = {0};
+uform_text_choose(&(uform_text_choose_t){
+    .model = model, .executor = executor, .outcome = &outcome, .count = n,
+    .texts = {bytes, offsets, uform_scalar_u8_k}, .choices = {letters, letter_offsets, uform_scalar_u8_k},
+    .probabilities = &probabilities, .arena = arena});
+```
+
+A checkpoint stores one inverse temperature per question type as `choices.inverse_temperatures`, and one without them chooses at an inverse temperature of one.
+`uform_eval --calibrate` fits them on held-out choices, as the [tools guide](../tools/README.md#evaluation--calibration) describes.
+
+## Models
+
+Residency is in the verb name, as in USearch and UStore, so a residency a build lacks has no verb to call:
+
+- __RAM__: `uform_model_load_ram` and `uform_model_load_ram_buffer` place the weights in host memory, on the NUMA nodes `uform_ram_options_t` names, and every build includes them.
+- __NVIDIA__: `uform_model_load_vram` and `uform_model_load_vram_buffer` place them on the CUDA devices `uform_vram_options_t` names, in builds with `UFORM_CUDA_ARCH`.
+- __AMD__: the same VRAM verbs place them on ROCm devices, in builds with `UFORM_ROCM_ARCH`.
+
+On NVIDIA, text and JPEG images never leave the device; container demux, PNG and WebP, audio, and every modality on AMD decode on host threads the executor spawns beside its streams.
+`uform_capabilities_compiled` and `uform_capabilities_available` report what the binary was built with and what the machine offers.
+`uform_encoder_dtypes_compiled` masks the block-product dtypes `UFORM_ENCODER_DTYPES` kept, and a load in any other answers `uform_status_unsupported_k`.
+
+`uform_model_describe` reports the model's `dimensions`, `context`, `quantization`, memory usage and the CPU or GPU class it dispatched to.
+It also reports the `cpu_class` a RAM model was packed for or the `gpu_class` a VRAM model runs as, the `token_width` of its token head, and the `choice_temperature_groups` of its byte decoder, each zero when the checkpoint has no such part.
+
+```c
+uform_model_t model = NULL;
+int32_t const devices[] = {0};
+uform_model_load_vram(&(uform_model_load_vram_t){.model = &model, .executor = gpus, .outcome = &outcome,
+    .path = {(uint8_t const*)path, strlen(path)}, .vram = {.devices = devices, .devices_count = 1},
+    .quantization = uform_scalar_e4m3_k}); // Float8 blocks, quantized at load
+uform_model_description_t description = {0};
+uform_model_describe(&(uform_model_describe_t){.model = model, .executor = gpus, .outcome = &outcome,
+    .description = &description});
+printf("%zu dimensions on %s\n", description.dimensions, uform_gpu_class_name(description.gpu_class));
+```
+
+## Training
+
+Training is GPU-only.
+`uform_mesh_bootstrap` joins this process to a run once, through files in a directory every host sees, and after it processes talk only over NVLink and InfiniBand.
+The mesh is the process-wide half of the transport, made by the caller and freed after every trainer made over it; `uform_mesh_describe` reports the topology every process agreed on, its multimem tier, and the `gpu_class` every GPU of the run dispatches as, the best class its devices load under the executor's ceiling.
+Every process bootstraps with the same count, multicast extent, directory, job and GPU class, or the call reports `uform_status_config_mismatch_k`.
+
+`uform_trainer_init_vram` makes a trainer on a VRAM executor, owning one replica of the tower per device, its gradients, the Adafactor moments, the reconstruction heads and the learnable temperatures.
+One `uform_trainer_step` is one optimizer step over this process's share of the global batch: forward, the losses, backward, the world gradient reduction, and the update.
+Items arrive tagged with a `uform_modality_t`, grouped into bags that travel together, with attract, repel and ignore relations indexing the step's own items.
+Beside the masked and pooled contrastive losses, a trainer relaxes two optional terms, each read when its weight is positive:
+
+- `late_interaction` trains the token head with hard MaxSim scores between the items each step's `sides` names a query, a document or both.
+- `choices` trains the byte decoder on the legal bytes each step's `choices` tape gives, the tape `uform_text_choose` reads, and their target probabilities in the `choice_targets` tape, shaped as the probabilities it lands, within the batch's `max_choices_per_item`.
+
+`uform_pair_loss_form_t` picks how a contrastive term turns a row of scores into forces: `balanced`, `ranked` or SigLIP's `sigmoid`, where `derived` keeps sigmoid for pooled embeddings and ranked for token vectors.
+The step's stats report every loss as its world mean, with `late_interaction_loss` and `choices_loss` beside the contrastive and masked terms, the items `truncated` at a row's width, and the segments `dropped` whole for want of room.
+A training call that fails after a GPU recorded a fault, such as a peer missing a multimem barrier or an InfiniBand round past its deadline, reports that fault as its outcome message.
+`uform_trainer_save` writes the safetensors checkpoint the model verbs load.
+Every path, the mesh's `directory`, a `resume` checkpoint and a save's `path`, arrives as the operating system's own bytes, not necessarily UTF-8, and one holding a NUL byte is refused with `uform_status_invalid_argument_k`; the mesh's `job` is a UTF-8 name.
+
+```c
+uform_mesh_t mesh = NULL;
+uform_mesh_bootstrap(&(uform_mesh_bootstrap_t){.mesh = &mesh, .executor = executor, .outcome = &outcome,
+    .options = {.host_domain_index = node, .host_domain_count = nodes, .directory = {exchange, exchange_length},
+                .job = {job, job_length}}});
+uform_trainer_t trainer = NULL;
+uform_trainer_init_vram(&(uform_trainer_init_vram_t){
+    .trainer = &trainer, .executor = executor, .outcome = &outcome, .mesh = mesh, .depth = 12, .hidden = 512,
+    .batch = {.max_rows_per_device = 64, .max_segments_per_device = 256, .max_columns_per_row = 1024,
+              .max_bags_per_device = 128, .image = {.patch_side = 16}},
+    .objective = uform_objective_joint_k, .schedule = {.steps = 100000}, .seed = 42});
+```
+
 ## Receivers & Deferred Calls
 
 Every call stores its result in the `uform_outcome_t` it names: a status, and a static message naming what broke, else the status's own name, `NULL` exactly on success.
@@ -114,7 +219,7 @@ Read the outcome through `uform_outcome_status` or `uform_outcome_wait` before u
 Because a deferred call needs nobody to drive it, one thread can keep several executors busy, here across UForm, USearch and UStore, by only reading status words:
 
 ```c
-text_encode.completion = uform_completion_deferred_k;   // UForm, on a VRAM executor
+text_encode.completion = uform_completion_deferred_k;    // UForm, on a VRAM executor
 dense_search.completion = usearch_completion_deferred_k; // USearch, on a RAM executor
 blobs_read.completion = ustore_completion_deferred_k;    // UStore, on an NVMe executor
 uform_text_encode(&text_encode);
@@ -209,111 +314,6 @@ Outputs are views the call writes packed into its arena, so none has a capacity 
 Ragged inputs are `uform_tape_view_t` tapes laid out as Apache Arrow lays them: elements end to end in `data`, and `count + 1` offsets in host memory around them.
 Ragged outputs, such as per-token states, are `uform_rows_tape_view_t`: packed rows and one more offset than items.
 On a VRAM executor every output is device memory, which the caller copies out itself or hands to a USearch VRAM index as it is.
-
-## Encoding
-
-Every encode verb runs the same tower, the modality's entry, the transformer blocks and the final norm, and keeps whichever surfaces the caller names from one forward:
-
-- `embeddings` land one pooled row per item, past the attention pool and the projection head.
-- `states` land one row per token each item kept, the surface rerankers and masked heads read.
-- `token_vectors` land the token head's unit vectors, `token_width` wide, on the same offsets as the states, for late-interaction reranking.
-
-A `NULL` output skips its surface, naming none is refused with `uform_status_invalid_argument_k`, and a model without a token head refuses `token_vectors` with `uform_status_unsupported_k`.
-Every surface lands in the arena as `outputs_scalar`, and an item longer than the model's `context` is truncated and counted in the stats.
-One verb per input form takes only the fields that form needs:
-
-- `uform_text_encode` takes UTF-8 texts, a byte per token, since models are tokenizer-free.
-- `uform_image_encode` takes JPEG, PNG or WebP files, and `uform_image_encode_pixels` interleaved 8-bit RGB.
-- `uform_video_encode` takes MP4 or WebM clips.
-- `uform_audio_encode` takes WAV, FLAC, MP3 or Opus files, and `uform_audio_encode_samples` mono samples at a rate.
-
-```c
-uform_rows_view_t embeddings = {0};
-uform_rows_tape_view_t states = {0};
-uform_text_encode(&(uform_text_encode_t){
-    .model = model, .executor = executor, .outcome = &outcome, .count = n,
-    .texts = {bytes, offsets, uform_scalar_u8_k}, .embeddings = &embeddings, .states = &states,
-    .arena = arena, .outputs_scalar = uform_scalar_bf16_k});
-```
-
-## Choices
-
-`uform_text_choose` scores each text's legal choices, one byte each, through one forward of the byte decoder.
-The call appends the mask byte to every text, and a text longer than the model's `context` loses its head, never its end.
-Each item's probabilities are a softmax over its own choices alone, at the calibrated inverse temperature of its `temperature_groups` entry, and land in the arena as one `f32` tape in `choices` order.
-A model whose `choice_temperature_groups` is zero has no byte decoder and reports `uform_status_unsupported_k`.
-
-```c
-uform_tape_view_t probabilities = {0};
-uform_text_choose(&(uform_text_choose_t){
-    .model = model, .executor = executor, .outcome = &outcome, .count = n,
-    .texts = {bytes, offsets, uform_scalar_u8_k}, .choices = {letters, letter_offsets, uform_scalar_u8_k},
-    .probabilities = &probabilities, .arena = arena});
-```
-
-A checkpoint stores one inverse temperature per question type as `choices.inverse_temperatures`, and one without them chooses at an inverse temperature of one.
-`uform_eval <checkpoint> --calibrate <choices.jsonl> --output <calibrated.safetensors>` fits them on held-out choices, prints each group's negative log-likelihood and the top-choice calibration error before and after, and writes the calibrated copy.
-
-## Models
-
-Residency is in the verb name, as in USearch and UStore, so a residency a build lacks has no verb to call:
-
-- __RAM__: `uform_model_load_ram` and `uform_model_load_ram_buffer` place the weights in host memory, on the NUMA nodes `uform_ram_options_t` names, and every build includes them.
-- __NVIDIA__: `uform_model_load_vram` and `uform_model_load_vram_buffer` place them on the CUDA devices `uform_vram_options_t` names, in builds with `UFORM_CUDA_ARCH`.
-- __AMD__: the same VRAM verbs place them on ROCm devices, in builds with `UFORM_ROCM_ARCH`.
-
-On NVIDIA, text and JPEG images never leave the device; container demux, PNG and WebP, audio, and every modality on AMD decode on host threads the executor spawns beside its streams.
-`uform_capabilities_compiled` and `uform_capabilities_available` report what the binary was built with and what the machine offers.
-`uform_encoder_dtypes_compiled` masks the block-product dtypes `UFORM_ENCODER_DTYPES` kept, and a load in any other answers `uform_status_unsupported_k`.
-
-`uform_model_describe` reports the model's `dimensions`, `context`, `quantization`, memory usage and the CPU or GPU class it dispatched to.
-It also reports the `cpu_class` a RAM model was packed for or the `gpu_class` a VRAM model runs as, the `token_width` of its token head, and the `choice_temperature_groups` of its byte decoder, each zero when the checkpoint has no such part.
-
-```c
-uform_model_t model = NULL;
-int32_t const devices[] = {0};
-uform_model_load_vram(&(uform_model_load_vram_t){.model = &model, .executor = gpus, .outcome = &outcome,
-    .path = {(uint8_t const*)path, strlen(path)}, .vram = {.devices = devices, .devices_count = 1},
-    .quantization = uform_scalar_e4m3_k}); // Float8 blocks, quantized at load
-uform_model_description_t description = {0};
-uform_model_describe(&(uform_model_describe_t){.model = model, .executor = gpus, .outcome = &outcome,
-    .description = &description});
-printf("%zu dimensions on %s\n", description.dimensions, uform_gpu_class_name(description.gpu_class));
-```
-
-## Training
-
-Training is GPU-only.
-`uform_mesh_bootstrap` joins this process to a run once, through files in a directory every host sees, and after it processes talk only over NVLink and InfiniBand.
-The mesh is the process-wide half of the transport, made by the caller and freed after every trainer made over it; `uform_mesh_describe` reports the topology every process agreed on, its multimem tier, and the `gpu_class` every GPU of the run dispatches as, the best class its devices load under the executor's ceiling.
-Every process bootstraps with the same count, multicast extent, directory, job and GPU class, or the call reports `uform_status_config_mismatch_k`.
-
-`uform_trainer_init_vram` makes a trainer on a VRAM executor, owning one replica of the tower per device, its gradients, the Adafactor moments, the reconstruction heads and the learnable temperatures.
-One `uform_trainer_step` is one optimizer step over this process's share of the global batch: forward, the losses, backward, the world gradient reduction, and the update.
-Items arrive tagged with a `uform_modality_t`, grouped into bags that travel together, with attract, repel and ignore relations indexing the step's own items.
-Beside the masked and pooled contrastive losses, a trainer relaxes two optional terms, each read when its weight is positive:
-
-- `late_interaction` trains the token head with hard MaxSim scores between the items each step's `sides` names a query, a document or both.
-- `choices` trains the byte decoder on the legal bytes each step's `choices` tape gives, the tape `uform_text_choose` reads, and their target probabilities in the `choice_targets` tape, shaped as the probabilities it lands, within the batch's `max_choices_per_item`.
-
-`uform_pair_loss_form_t` picks how a contrastive term turns a row of scores into forces: `balanced`, `ranked` or SigLIP's `sigmoid`, where `derived` keeps sigmoid for pooled embeddings and ranked for token vectors.
-The step's stats report every loss as its world mean, with `late_interaction_loss` and `choices_loss` beside the contrastive and masked terms, the items `truncated` at a row's width, and the segments `dropped` whole for want of room.
-A training call that fails after a GPU recorded a fault, such as a peer missing a multimem barrier or an InfiniBand round past its deadline, reports that fault as its outcome message.
-`uform_trainer_save` writes the safetensors checkpoint the model verbs load.
-Every path, the mesh's `directory`, a `resume` checkpoint and a save's `path`, arrives as the operating system's own bytes, not necessarily UTF-8, and one holding a NUL byte is refused with `uform_status_invalid_argument_k`; the mesh's `job` is a UTF-8 name.
-
-```c
-uform_mesh_t mesh = NULL;
-uform_mesh_bootstrap(&(uform_mesh_bootstrap_t){.mesh = &mesh, .executor = executor, .outcome = &outcome,
-    .options = {.host_domain_index = node, .host_domain_count = nodes, .directory = {exchange, exchange_length},
-                .job = {job, job_length}}});
-uform_trainer_t trainer = NULL;
-uform_trainer_init_vram(&(uform_trainer_init_vram_t){
-    .trainer = &trainer, .executor = executor, .outcome = &outcome, .mesh = mesh, .depth = 12, .hidden = 512,
-    .batch = {.max_rows_per_device = 64, .max_segments_per_device = 256, .max_columns_per_row = 1024,
-              .max_bags_per_device = 128, .image = {.patch_side = 16}},
-    .objective = uform_objective_joint_k, .schedule = {.steps = 100000}, .seed = 42});
-```
 
 ## Errors
 

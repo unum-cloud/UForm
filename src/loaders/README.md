@@ -1,32 +1,45 @@
 # Hot-Path Loaders
 
-UForm achieves massively faster training compared to other AI toolkits due to extreme attention to data-flow organization.
-Data copies are avoided.
-OS context switches are avoided.
-GPU Direct Storage is leveraged to the fullest.
-And it doesn't stop there.
+The bodies of the loaders `include/uform/loaders/` declares, which move training data from storage into every GPU's batch, for contributors working on the data path.
+For IO-heavy modalities like images and video, this path is worth as much optimization as the forward and backward passes, so nothing leaves the GPU between fetch and forward where a codec allows it.
 
-There are a few important constraints that shape everything:
+## Files
 
-- __Reproducible__ shuffling and batch composition must be part of training.
-  Caching and pre-shuffling are antipatterns that must be avoided in modern software.
-- All data-loaders should leverage GPUs as much as possible, be it for loading data, decoding images or videos, or shuffling.
-  Sometimes the bare action of moving the data from CPU to GPU costs more than the actual task, so keeping everything in one place is important.
-- Dataset shards may contain boring identical data, so each data loader must load 2+ shards from disk and sample batch contents from a mixture.
-  Never from the same file.
-  Example: all documents in one Parquet file have the same language or identical length.
-- Datasets must contain vastly non-uniform data, so using the "arena" model-oriented allocators or hoisting allocated buffers is heavily discouraged.
-  Data-structures for each individual file are re-allocated dynamically on the hot path and reclaimed once the batch has been populated.
-  Example: one dataset shard contains 20 Gigabytes of data, while others contain 100 Megabytes - hoisting 20 GB of owner reserved buffers per loader is a bad idea.
-- To amortize the cost of opening 2+ shards per call and the cost of the dynamic memory allocations, models must pre-populate multiple batches at once.
-  Those are later peeled off for several steps, and the process repeats.
+Each modality and pairing has one unit, beside the storage and shard readers they share:
 
-The loaders declared in `include/uform/loaders/`, with bodies in `src/loaders/`, are not designed in a vacuum: they must stay compatible with `include/uform/encoder/`.
-Most importantly, remember that:
+- `direct_storage.cpp`: the one process-wide storage session, configuring cuDF's KvikIO layer.
+- `dataset_shards.cpp`: the Parquet and JSONL shard readers.
+- `tokens_loader.cu`: byte-tokenizing, packing and span-masking texts on the GPU.
+- `image_loader.cu`: decoding, cropping, resizing and patchifying images.
+- `video_loader.cu`: the multi-engine NVDEC decoder and tube extraction.
+- `audio_loader.cu`: the libav decoder session on a ForkUnion pool and waveform framing.
+- `paired_loader.cu`: an anchor text and its positive, with an optional hard negative, each pair one bag.
+- `choices_loader.cu`: a text state, the single-byte labels legal after it, and their target probabilities.
 
-- Our models are compatible with different text lengths and dynamically pack short and long strings into segments of individual input rows.
-- Our models are compatible with different media aspect ratios by using positional encoding, so we don't have to crop or distort our files towards squares.
-- Our distributed training loop shuffles rows in composed batches across the "multimem domain" via NVLink and "colocated domain" via Infiniband, so the diversity is guaranteed through scaling horizontally and not vertically.
+## Constraints
+
+A few rules shape every loader:
+
+- __Reproducible:__ shuffling and batch composition are part of training, keyed by the seed, so caching and pre-shuffling are avoided.
+- __On the GPU:__ loading, decoding and shuffling run on GPUs wherever they can, since moving data from CPU to GPU can cost more than the task itself.
+- __Mixed shards:__ one shard may hold uniform data, such as one language or one length, so each loader reads 2 or more shards and samples a batch from their mixture.
+- __Sized per fill:__ shards differ wildly, 20 GB beside 100 MB, so per-file structures are allocated for one fill and reclaimed once its batches are packed, rather than reserved for the worst shard.
+- __Several batches per fill:__ opening shards and allocating cost something, so a fill packs several batches that later steps peel off.
+
+The loaders stay compatible with [`include/uform/encoder/`](../../include/uform/encoder/README.md): the towers pack short and long texts into segments of shared rows, keep media at their own aspect ratios through positional encoding, and the mixer shuffles rows across the whole mesh, so diversity comes from scaling out.
+
+## Modalities
+
+Parquet corpora are read into device memory by cuDF over GPUDirect Storage as Apache Arrow columns, so text takes no host-device copy in the loop.
+Every item, a caption, an image or a clip, becomes a variable-width segment on one shared grid of rows and columns, tagged by modality:
+
+- __Text:__ byte-tokenized, bucket-stratified, packed and span-masked in CUDA; paired sentences average a few hundred bytes, so packing many into one 4 KB row keeps the batch dense.
+- __Images:__ JPEG decoded on the GPU by nvJPEG, PNG and WebP on host threads, into 4-channel RGBA with alpha 255 where the codec has none, then cropped and resized by one NPP batch, patchified in 2D and masked.
+- __Video:__ decoded by NVDEC from NV12 to planar RGB, then extracted into 3D tubes and tube-masked.
+- __Audio:__ decoded from WAV, FLAC, MP3 or Opus by a pool of libavcodec workers, then chunked into raw waveform frames on the GPU, since the spectral frontend is a learned layer of the encoder.
+
+The binary-column path sustains 2–3 GB/s of media bytes at about 5 ms per batch, ahead of what a training step consumes, so the prefetcher rarely stalls.
+NVIDIA's own libraries do the decode and I/O: [nvJPEG](https://developer.nvidia.com/nvjpeg), [NPP](https://developer.nvidia.com/npp), [NVDEC](https://developer.nvidia.com/video-codec-sdk), [cuFile](https://developer.nvidia.com/gpudirect-storage) with a buffered fallback off GDS-capable mounts, and [cuDF](https://github.com/rapidsai/cudf) on explicit per-loader streams.
 
 ## Batch Assembly
 

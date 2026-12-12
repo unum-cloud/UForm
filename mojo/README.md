@@ -44,7 +44,7 @@ def main() raises:
     var library = Library()  # opens the engine once; every handle keeps it mapped
     var executor = Executor.for_ram(library)
     var model = Model.load_ram(executor, "model.safetensors")  # BFloat16 blocks, as the checkpoint stores them
-    var texts_arena = Arena(executor)  # a call rewinds its arena, so two outputs need two
+    var texts_arena = Arena(executor)                          # a call rewinds its arena, so two outputs need two
     var images_arena = Arena(executor)
 
     var captions: List[String] = ["a cat on a mat", "a sunrise over the bay"]
@@ -58,94 +58,6 @@ def main() raises:
     var best = 1 if cosine(texts.row[DType.float32](1), image) > cosine(texts.row[DType.float32](0), image) else 0
     print("'" + captions[best] + "' describes the photo best")
 ```
-
-## Receivers & Deferred Calls
-
-The receiver chooses where a verb runs and how it completes, and the verb stays the same.
-The model runs it on the calling thread, `model.on(executor)` blocks on an executor, and `model.deferred(executor)` submits it there and answers a `Deferred`:
-
-```mojo
-model.text_encode(texts, Outputs.EMBEDDINGS, arena)                          # the calling thread
-model.on(executor).text_encode(texts, Outputs.EMBEDDINGS, arena)             # blocking; `CONTENDED` while another call holds it
-var call = model.deferred(executor).text_encode(texts, Outputs.EMBEDDINGS, arena)  # running now
-other_work()
-ref encoded = call.wait()                                                    # blocks until final
-print(encoded.embeddings().value().row[DType.float32](0)[0])
-```
-
-`ModelOn` and `ModelDeferredOn` offer the same verbs with the same arguments, and the blocking verbs are written once, in the `ModelVerbs` trait the model and `ModelOn` conform to.
-A trainer has only the executor receivers, `trainer.on(executor)` and `trainer.deferred(executor)`, since its verbs run on the devices it was made over.
-Loads and `Mesh.bootstrap` address no handle yet, so they are constructors taking the executor they run on.
-
-A `Deferred` keeps its outcome and outputs inline and never moves: the receiver builds it in your variable and submits it there, so it allocates nothing.
-The model, the executor, the arena and every input it was handed stay the caller's, and Mojo keeps them alive for as long as the `Deferred` is.
-`wait` blocks in `uform_outcome_wait` until the call is final, then answers the result or raises the failure, as many times as it is asked.
-`status` reads the outcome without blocking, and destroying an unfinished `Deferred` waits for it.
-Inside an `async def`, `await call` answers the same, re-polling the status and yielding to Mojo's runtime while the call is pending; a task re-raises a failure as Mojo's own `Error`, which keeps the message but not the `status`:
-
-```mojo
-from std.runtime._asyncrt import create_raising_task  # Mojo's runtime entry point today
-
-async def encode_both(first: Model, second: Model, first_executor: Executor, second_executor: Executor,
-                      texts: TapeView) raises -> Int:
-    var first_arena = Arena(first_executor)  # refers to first_executor until it is freed
-    var second_arena = Arena(second_executor)
-    var first_call = first.deferred(first_executor).text_encode(texts, Outputs.EMBEDDINGS, first_arena)  # running now
-    var second_call = second.deferred(second_executor).text_encode(texts, Outputs.EMBEDDINGS, second_arena)
-    ref first_encoded = await first_call  # raises the call's failure
-    ref second_encoded = await second_call
-    return len(first_encoded.embeddings().value()) + len(second_encoded.embeddings().value())
-
-var both = create_raising_task(encode_both(first, second, first_executor, second_executor, texts))
-print(both^.wait())  # drives the coroutine on the runtime
-```
-
-Mojo still calls async experimental and reaches its runtime through underscored modules, so `await` and this entry point move to a public runtime once Mojo stabilizes one.
-
-### Progress
-
-Every verb with a `progress` slot takes a `Progress`, made from a handler that is a compile-time parameter, since a capturing closure cannot cross into C; its state crosses beside it as a pointer that must outlive the call:
-
-```mojo
-def stop_halfway(completed: Int, total: Int, seen: Pointer[Int, MutAnyOrigin]) -> Continuation:
-    seen[] = completed
-    return Continuation.CANCEL if 2 * completed >= total else Continuation.CONTINUE
-
-var seen = 0
-var config = EncodeConfig(progress=Progress.of[stop_halfway](Pointer(to=seen), steps=10))
-model.text_encode(texts, Outputs.EMBEDDINGS, arena, config)  # raises Status.CANCELLED halfway
-```
-
-Handlers that return a value run in the CI matrix on Linux x86-64, Linux AArch64 and macOS.
-
-## Executors
-
-One executor serves any number of models of its residency.
-`Executor(library)` owns nothing and runs every call handed it on the calling thread.
-There is a constructor per C one, and each fixes a kind that must match the residency of every model it drives:
-
-```mojo
-var threads = Executor.for_ram(library, RamOptions.on(domains), threads=8)  # zero takes 7/8 of the cores
-var capped = Executor.for_ram(library, scratch_limit=64 << 20)              # 64 MB of scratch per thread, past which calls fail
-var streams = Executor.for_vram(library, VramOptions.on(devices))             # one host thread, a stream per device
-threads.drain(Mood.SPINNING)                                                # waits until no call holds it, then keeps spinning
-```
-
-An executor runs one call at a time, so threads that genuinely overlap take one executor apiece.
-A call finding another one holding its executor finishes at once with `Status.CONTENDED`.
-
-## Arenas
-
-Every output whose length only the call knows, embeddings, states, token vectors and probabilities, lands in an `Arena` you pass, and the verb answers a view over it without copying.
-`Arena(executor)` places it where that executor computes, decided once, and `Arena(library)` makes host pages for the calling thread.
-Each call rewinds its arena, so the previous call's views die and a steady loop allocates once.
-A view read after a later call took its arena fails as `Contended`.
-A slice or segment an accessor returned is valid only until the arena's next call.
-To keep a result past the next call, pass that call another arena, and give every deferred call its own.
-An arena from a VRAM executor holds device memory and serves only that executor's calls; where `describe().host_access` is `HostAccess.REFUSED`, host accessors refuse with `Status.DEVICE`, while managed memory and Apple's shared memory read like host pages.
-Every arena refers to the executor that made it, so Mojo frees the arena before that executor.
-
-The engine classifies every input pointer through the driver, so `TapeView.of` takes a host span or a host or device pointer, such as `buffer.unsafe_ptr()` of a MAX `DeviceBuffer`, with its offsets in host memory.
 
 ## Encoding
 
@@ -165,8 +77,8 @@ var sounds = model.audio_encode_samples(samples, 16000, Outputs.EMBEDDINGS, aren
 `text_choose` scores each text's legal choices, one byte each, through one forward of the byte decoder, a softmax over them alone at the calibrated inverse temperature of the text's question type:
 
 ```mojo
-var states = "keep this candidate? expand which neighbour? ".as_bytes()
-var state_offsets: List[UInt] = [0, 21, 45]
+var states = "keep this candidate? expand which neighbor? ".as_bytes()
+var state_offsets: List[UInt] = [0, 21, 44]
 var letter_offsets: List[UInt] = [0, 2, 6]
 var choices = TapeView.of("ynABCD".as_bytes(), letter_offsets)
 var probabilities = model.text_choose(TapeView.of(states, state_offsets), choices, arena)
@@ -215,10 +127,96 @@ trainer.on(executor).save("checkpoint.safetensors")
 `TrainerStepConfig` also holds the `sides` that make items queries or documents for the late-interaction term and the `choices` and `choice_targets` tapes the byte decoder trains on, each read when the trainer's weight for it is positive.
 `save` writes the safetensors checkpoint the model loads read, and every process of the run bootstraps with the same count, directory and job, or `Mesh.bootstrap` raises `Status.CONFIG_MISMATCH`.
 
+## Receivers & Deferred Calls
+
+The receiver chooses where a verb runs and how it completes, and the verb stays the same.
+The model runs it on the calling thread, `model.on(executor)` blocks on an executor, and `model.deferred(executor)` submits it there and answers a `Deferred`:
+
+```mojo
+model.text_encode(texts, Outputs.EMBEDDINGS, arena)                          # the calling thread
+model.on(executor).text_encode(texts, Outputs.EMBEDDINGS, arena)             # blocking; `CONTENDED` while another call holds it
+var call = model.deferred(executor).text_encode(texts, Outputs.EMBEDDINGS, arena)  # running now
+other_work()
+ref encoded = call.wait()                                                    # blocks until final
+print(encoded.embeddings().value().row[DType.float32](0)[0])
+```
+
+`ModelOn` and `ModelDeferredOn` offer the same verbs with the same arguments, and the blocking verbs are written once, in the `ModelVerbs` trait the model and `ModelOn` conform to.
+A trainer has only the executor receivers, `trainer.on(executor)` and `trainer.deferred(executor)`, since its verbs run on the devices it was made over.
+Loads and `Mesh.bootstrap` address no handle yet, so they are constructors taking the executor they run on.
+
+A `Deferred` keeps its outcome and outputs inline and never moves: the receiver builds it in your variable and submits it there, so it allocates nothing.
+The model, the executor, the arena and every input it was handed stay the caller's, and Mojo keeps them alive for as long as the `Deferred` is.
+`wait` blocks in `uform_outcome_wait` until the call is final, then answers the result or raises the failure, as many times as it is asked.
+`status` reads the outcome without blocking, and destroying an unfinished `Deferred` waits for it.
+Inside an `async def`, `await call` answers the same, re-polling the status and yielding to Mojo's runtime while the call is pending; a task re-raises a failure as Mojo's own `Error`, which keeps the message but not the `status`:
+
+```mojo
+from std.runtime._asyncrt import create_raising_task  # Mojo's runtime entry point today
+
+async def encode_both(first: Model, second: Model, first_executor: Executor, second_executor: Executor,
+                      texts: TapeView) raises -> Int:
+    var first_arena = Arena(first_executor)  # refers to first_executor until it is freed
+    var second_arena = Arena(second_executor)
+    var first_call = first.deferred(first_executor).text_encode(texts, Outputs.EMBEDDINGS, first_arena)  # running now
+    var second_call = second.deferred(second_executor).text_encode(texts, Outputs.EMBEDDINGS, second_arena)
+    ref first_encoded = await first_call  # raises the call's failure
+    ref second_encoded = await second_call
+    return len(first_encoded.embeddings().value()) + len(second_encoded.embeddings().value())
+
+var both = create_raising_task(encode_both(first, second, first_executor, second_executor, texts))
+print(both^.wait())  # drives the coroutine on the runtime
+```
+
+Mojo still calls async experimental and reaches its runtime through underscored modules, so `await` and this entry point move to a public runtime once Mojo stabilizes one.
+The rules every binding shares, such as contention and when the library reads inputs, are in the [C guide](../c/README.md#receivers--deferred-calls).
+
+### Progress
+
+Every verb with a `progress` slot takes a `Progress`, made from a handler that is a compile-time parameter, since a capturing closure cannot cross into C; its state crosses beside it as a pointer that must outlive the call:
+
+```mojo
+def stop_halfway(completed: Int, total: Int, seen: Pointer[Int, MutAnyOrigin]) -> Continuation:
+    seen[] = completed
+    return Continuation.CANCEL if 2 * completed >= total else Continuation.CONTINUE
+
+var seen = 0
+var config = EncodeConfig(progress=Progress.of[stop_halfway](Pointer(to=seen), steps=10))
+model.text_encode(texts, Outputs.EMBEDDINGS, arena, config)  # raises Status.CANCELLED halfway
+```
+
+Handlers that return a value run in the CI matrix on Linux x86-64, Linux AArch64 and macOS.
+
+## Executors
+
+`Executor(library)` owns nothing and runs every call handed it on the calling thread.
+There is a constructor per C one, and each fixes a kind that must match the residency of every model it drives:
+
+```mojo
+var threads = Executor.for_ram(library, RamOptions.on(domains), threads=8)  # zero takes 7/8 of the cores
+var capped = Executor.for_ram(library, scratch_limit=64 << 20)              # 64 MB of scratch per thread, past which calls fail
+var streams = Executor.for_vram(library, VramOptions.on(devices))           # one host thread, a stream per device
+threads.drain(Mood.SPINNING)                                                # waits until no call holds it, then keeps spinning
+```
+
+What an executor owns, and why two overlapping threads take one apiece, is in the [C guide](../c/README.md#executors).
+
+## Arenas
+
+Every output whose length only the call knows, embeddings, states, token vectors and probabilities, lands in an `Arena` you pass, and the verb answers a view over it without copying.
+`Arena(executor)` places it where that executor computes, decided once, and `Arena(library)` makes host pages for the calling thread.
+A view read after a later call took its arena fails as `Contended`.
+A slice or segment an accessor returned is valid only until the arena's next call.
+An arena from a VRAM executor holds device memory and serves only that executor's calls; where `describe().host_access` is `HostAccess.REFUSED`, host accessors refuse with `Status.DEVICE`, while managed memory and Apple's shared memory read like host pages.
+Every arena refers to the executor that made it, so Mojo frees the arena before that executor.
+
+The engine classifies every input pointer through the driver, so `TapeView.of` takes a host span or a host or device pointer, such as `buffer.unsafe_ptr()` of a MAX `DeviceBuffer`, with its offsets in host memory.
+The rewind and one-call-at-a-time rules every binding shares are in the [C guide](../c/README.md#arenas).
+
 ## Errors
 
 Every fallible entry point raises `Error` and nothing else, since Mojo allows one error type per function.
-An `Error` holds a `Status` shared with the C interface, so a fault this binding catches before the boundary reports the status the engine would have reported for the same fault:
+An `Error` holds a `Status` shared with the C interface, whose meanings the [C guide](../c/README.md#errors) lists:
 
 ```mojo
 try:

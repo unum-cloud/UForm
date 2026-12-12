@@ -30,6 +30,6 @@ cp mojo/uform/__init__.mojo "$out/mojo/"
 # griffe, rustdoc, Mojo and Doxygen's body locations hold absolute paths, which would leak the build machine's
 # directories.
 sed -i "s|$PWD/||g; s|$PWD|.|g; s|$HOME|~|g" "$out/python/uform.json" "$out/rust/uform.json" "$out/mojo/uform.json" \
-    "$out"/doxygen/*.xml
+    "$out"/swift/*.json "$out"/doxygen/*.xml
 printf '{"project":"uform","version":"%s","commit":"%s"}\n' "$version" "$(git rev-parse HEAD)" > "$out/manifest.json"
 tar -czf "build/$name.tar.gz" -C build "$name"

@@ -14,6 +14,8 @@ When `host_domain < multimem_domain`, __several processes compose one multicast 
 
 ## Rack Emulation
 
+Each mesh shape below has a runner, and the smaller ones stand in for racks not yet at hand.
+
 - __`{8, 8, 16}` — works today.__
   One process per node driving all 8 GPUs; `host_domain == multimem_domain`, so no cross-process multicast.
   This is the straightforward 2-node launch.
@@ -22,6 +24,8 @@ When `host_domain < multimem_domain`, __several processes compose one multicast 
   This is the small-scale stand-in for the racks: it exercises __both tiers__ a GB200-NVL72 / Rubin deployment will use — intra-island cross-process multicast, then inter-island RDMA — so the mesh bootstrap is validated on Hopper before the Blackwell/Rubin hardware exists.
 
 ## Hopper Findings
+
+Bring-up on Hopper boxes settled what multicast can and cannot do there.
 
 - __UForm's `multimem_domain_t`, single-process, 8-GPU: PASS, `tier=switch_reduced`__ — real hardware multicast (not a peer-read fallback), distributed reduce matches the Float64 oracle.
 - __Cross-process 2-GPU multicast via `POSIX_FILE_DESCRIPTOR` + a Unix-socket rendezvous: PASS__ (a reduce across a process boundary).
@@ -34,6 +38,8 @@ __Takeaway:__ on standalone HGX, `FABRIC` handles are unavailable (they need a G
 On a fabric-less box it falls back to `POSIX_FILE_DESCRIPTOR`, whose Unix-socket handoff is not implemented yet, so such a domain refuses to export rather than run.
 
 ## Gang Scheduling
+
+Every runner asks Slurm for the same placement guarantees:
 
 - __Gang scheduling.__
   One allocation, a __single `srun`__ launches all tasks together.
@@ -146,6 +152,8 @@ Bootstrap falls back to the environment only for the multicast extent, the excha
 
 ### Driver Controls
 
+These settings decide how the driver loads kernels, which devices a run sees and what it reports.
+
 - `CUDA_MODULE_LOADING=EAGER`, set by `uform_base` and the base and mixer suites before `cuInit`: front-loads all kernel modules.
   Under the default lazy loading, an InfiniBand doorbell kernel's flag spin blocks its context while the peer's next launch blocks on module loading behind it, and the two ranks deadlock.
   Set in-process so the binary is correct by construction, not by launch discipline.
@@ -155,6 +163,8 @@ Bootstrap falls back to the environment only for the multicast extent, the excha
 - `--telemetry signals`, passed by the operator: arms `uform_base`'s gradient-boundary signal probes.
 
 ### Test Fixtures
+
+These variables point the conformance suites at their media fixtures.
 
 - `UFORM_TEST_IMAGE`, `UFORM_TEST_VIDEO`, `UFORM_TEST_AUDIO`, `UFORM_TEST_DATASET`: media and Parquet fixture paths the `uform_test_loaders` conformance suite reads.
 - `UFORM_TEST_CHECKPOINT`: the tiny checkpoint `uform_test_c` reads when no argument names one.

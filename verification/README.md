@@ -1,6 +1,6 @@
 # Verification
 
-Model checking for the mesh protocols and the arena's lifetime, each a Promela model checked with [Spin](https://spinroot.com).
+Model checking for the mesh protocols and the arena's lifetime, each a Promela model checked with [Spin](https://spinroot.com), for reviewers weighing what the guarantees rest on.
 The mesh protocols are GPU flags, RDMA writes and files rather than C++ atomics, so no GenMC client reads the code itself.
 
 - `mesh_rendezvous.pml`: two processes wiring one phase twice over the shared exchange directory.
@@ -19,6 +19,8 @@ Run one model with `verification/check.sh window_reuse.pml`.
 
 ## What the Models Found
 
+Each finding names the rule a model enforces and the model that fails without it:
+
 - Every wiring phase keys its payloads and barriers with a generation the topology hands out, or the second multimem domain of a run reads the first one's slice handles and passes its stale release: [`mesh_rendezvous.pml`](mesh_rendezvous.pml).
 - The distributed contrastive loss crosses a barrier after its reduce reads its peers' windows, or a loss run twice with no optimizer step between restages a window a peer still reads; the mixer has no such barrier and relies on the optimizer's: [`window_reuse.pml`](window_reuse.pml).
 - Every member crosses every consumer's barrier, in one order, since the barrier counts arrivals and has no label, and the arrival is a release reduction for the spin's acquire: [`multimem_barrier.pml`](multimem_barrier.pml).
@@ -30,3 +32,14 @@ Run one model with `verification/check.sh window_reuse.pml`.
 - The last arena's free releases a closed executor's pool and devices under the executor's claim, as the close does, or a call on another arena that took the claim before the close drives them after their release: [`arena_lifetime.pml`](arena_lifetime.pml).
 - A call takes the arena and an export raises the count each with a sequentially consistent read-modify-write before reading the other's word, or both read the other's from before and the call rewinds outputs the export holds: [`arena_lifetime.pml`](arena_lifetime.pml).
 - A call the pool refuses after its claims has advanced the generation without rewinding, which reads earlier results as stale and never as current: [`arena_lifetime.pml`](arena_lifetime.pml).
+
+## What Is Not Covered
+
+No guarantee here reads stronger than its models, and the models leave these out:
+
+- Each model is a hand-written abstraction of its header, so a drift between a model and the code it describes goes unnoticed until review.
+- Every mesh model runs 2 members, 2 hosts or 2 domains, and wider worlds are not checked.
+- `gdaki_doubling.pml`, `mesh_rendezvous.pml`, `probe_teardown.pml` and `window_reuse.pml` check sequential consistency alone, while the barrier, gateway and arena models also run under RC11.
+- The InfiniBand models assume in-order Reliable-Connection delivery and the NIC behavior the transport relies on, and nothing here runs on a fabric.
+- A `multimem` reduction and its release add enter the models as single atomic steps, as NVIDIA documents them, with no litmus test on hardware behind them.
+- Deadlines and the traps they raise, the loaders, the mixer's routing and the numerics of the reductions are left to the conformance suites in [`test/`](../test/README.md).

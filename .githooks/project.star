@@ -1,7 +1,7 @@
 # UForm's own checks, behind the settings the shared checks read.
 
 settings(
-    shared_sha256 = "ffb989aa6f512a828fae90806e0c7990cfeb3e1eaa05097c273f59420cf9bdbe",
+    shared_sha256 = "b23b303a32223c54ba5581b2176886a5a52fbed37f68bfd8bdeb9631a6e9402b",
     project_name = "UForm",
     project_namespace = "unum::uform",
     project_include_prefix = "uform",
@@ -1129,82 +1129,6 @@ check("numkong_dispatch", _numkong_dispatch, paths = CPP_FAMILY, view = "code", 
 example(rejects = "numkong_dispatch", path = "src/probe.cpp", text = source_file("src/probe.cpp", r"""void probe(float const *a, float const *b, float *result) noexcept { nk_dot_f32_serial(a, b, 4, result); }
 """))
 example(accepts = "numkong_dispatch", path = "src/probe.cpp", text = source_file("src/probe.cpp", r"""void probe(kit_t const &kit, float const *a, float const *b, float *result) noexcept { kit.dot(a, b, 4, result); }
-"""))
-
-POINTER_ELEMENT = r"(std::)?(u?int[0-9]+_t|[uif][0-9]+_t|bf16_t|b8_t|e[0-9]m[0-9]_t|size_t|byte|float|double|int|unsigned|nk_[a-z0-9]+_t)"
-POINTER_MEMBER = (r"\s*((static|inline|constexpr)\s+)*(const\s+)?[A-Za-z_][A-Za-z0-9_:]*(<[^;()]*>)?(\s+const)?\s*\*\s*(const\s+)?" +
-                  r"[A-Za-z_][A-Za-z0-9_]*\s*(=[^;]*|\{[^}]*\})?;\s*$")
-COUNT_MEMBER = r"\s*[A-Za-z_][A-Za-z0-9_:<>, ]*\s+[a-z_]*(count|size|length|bytes|stride)[a-z_]*\s*(=[^;]*|\{[^}]*\})?;"
-POINTER_COUNT_PAIR = r"[(,]\s*[A-Za-z_][A-Za-z0-9_:<>]*(\s+const)?\s*\*\s*[A-Za-z_][A-Za-z0-9_]*\s*,\s*(std::)?(size_t|nk_size_t)\s+[A-Za-z_]"
-
-def _element_pointer(text):
-    text = re.sub(r"^\s*((static|inline|constexpr)\s+)*(const\s+)?", "", text, 1)
-    text = re.sub(r"(\s+const)?\s*\*.*", "", text, 1)
-    return re.fullmatch(POINTER_ELEMENT, text) != None
-
-def _pointer_count_members(c):
-    pointers = []
-    kind = {}
-    pending = {}
-    counted = {}
-    depth = 0
-    statement = ""
-    lines = c.lines()
-    for number, line in enumerate(_comment_free(lines), 1):
-        if line == None:
-            continue
-        raw = lines[number - 1]
-        record = kind.get(depth, "") == "record"
-        if record and not re.match(r"\s*using\s", line) and re.match(COUNT_MEMBER, line):
-            counted[depth] = True
-        if c.is_added(number) and not re.search("(vendor|device)-boundary", raw):
-            if (record and re.match(POINTER_MEMBER, line) and not re.match(r"\s*(const\s+)?(void|char)(\s+const)?\s*\*", line) and
-                not re.match(r"\s*(return|delete|using|typedef|friend|case|goto)\s", line) and _element_pointer(line)):
-                pending[depth] = pending.get(depth, []) + ["line %d: %s" % (number, raw)]
-            elif (re.search(POINTER_COUNT_PAIR, line) and not re.search(r"void(\s+const)?\s*\*\s*(tower|state)\s*,", line) and
-                  not re.search(r"(using\s+[A-Za-z_][A-Za-z0-9_]*\s*=|typedef)[^;]*\(\*", statement + " " + line)):
-                pointers.append("line %d: %s" % (number, raw))
-        statement = statement + " " + line
-        for index in range(len(line)):
-            character = line[index]
-            if character == "{":
-                depth += 1
-                if kind.get(depth - 1, "") == "code":
-                    kind[depth] = "code"
-                elif re.search(r"(^|[^A-Za-z0-9_])(struct|class|union)\s+(alignas\([^)]*\)\s+)?uform_[a-z0-9_]+_handle_t([^A-Za-z0-9_]|$)", statement):
-                    kind[depth] = "handle"
-                elif (re.search("(^|[^A-Za-z0-9_])(struct|class|union)([^A-Za-z0-9_]|$)", statement) and
-                      not re.search("(^|[^A-Za-z0-9_])enum([^A-Za-z0-9_]|$)", statement)):
-                    kind[depth] = "record"
-                elif re.search("(^|[^A-Za-z0-9_])(namespace|extern)([^A-Za-z0-9_]|$)", statement):
-                    kind[depth] = "namespace"
-                else:
-                    kind[depth] = "code"
-                statement = ""
-            elif character == "}":
-                if depth > 0:
-                    if counted.get(depth, False):
-                        pointers += pending.get(depth, [])
-                    kind.pop(depth, None)
-                    pending.pop(depth, None)
-                    counted.pop(depth, None)
-                    depth -= 1
-                statement = ""
-            elif character == ";":
-                statement = ""
-    if not pointers:
-        return []
-    return [c.deny(pointers, "%s passes a range as a raw pointer - hold or take a std::span, a NumKong view or a tape_view:" % c.path())]
-
-check("pointer_count_members", _pointer_count_members, paths = LIBRARY_UNITS, view = "raw", patterns = {"pointer": r"\*"})
-example(rejects = "pointer_count_members", path = "include/uform/probe.hpp", text = source_file("include/uform/probe.hpp", r"""struct probe_t {
-    float *values;
-    std::size_t count;
-};
-"""))
-example(accepts = "pointer_count_members", path = "include/uform/probe.hpp", text = source_file("include/uform/probe.hpp", r"""struct probe_t {
-    span_t<float> values;
-};
 """))
 
 SLEEPING = r"(^|[^A-Za-z0-9_])(nanosleep|usleep|sleep|sched_yield)\s*\(|\bsleep_(for|until)\b|\bstd::this_thread\b"

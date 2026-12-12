@@ -51,19 +51,19 @@ set(NUMKONG_ROCM_ARCH "${UFORM_ROCM_ARCH}")
 set(NUMKONG_METAL_ARCH "${UFORM_METAL_ARCH}")
 uform_sibling(
     numkong FETCHCONTENT_SOURCE_DIR_NUMKONG https://github.com/ashvardanian/NumKong
-    c251b32c12709d6a38ef2034f28a0385ef9a9d83 # 8.0.0-rc.1
+    de20ea8b63476a5e701fd4f266bcf6405bd7edb1 # 8.0.0-rc.1
 )
 uform_sibling(
     stringzilla FETCHCONTENT_SOURCE_DIR_STRINGZILLA https://github.com/ashvardanian/StringZilla
-    e0bf6b066bd7f966e6eb302458c4f2d863e77f2b # 6.0.0-rc.1
+    db06dd459a8b2ed30105b68e286cda7b0303366d # 6.0.0-rc.1
 )
 uform_sibling(
     forkunion FETCHCONTENT_SOURCE_DIR_FORKUNION https://github.com/ashvardanian/ForkUnion
-    fb22dd6921195fcc0b4441be540c26bbcf5bbffd # 4.0.0-rc.1
+    cde00da6d51120dabc366f553c3b9a8dad7d1d17 # 4.0.0-rc.1
 )
 
 # SmashTable's containers, header-only
 uform_sibling(
     smashtable FETCHCONTENT_SOURCE_DIR_SMASHTABLE https://github.com/ashvardanian/SmashTable
-    36ec681da1874d63ef4b57114405df00e426728a # 1.0.0-rc.1
+    6e956bd68ed64a2cbf7f81e691f068d53b5bbb99 # 1.0.0-rc.1
 )

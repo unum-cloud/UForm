@@ -46,59 +46,6 @@ cosines = texts @ image / (np.linalg.norm(texts, axis=1) * np.linalg.norm(image)
 print(f"{captions[cosines.argmax()]!r} describes the photo best")
 ```
 
-## Receivers & Deferred Calls
-
-A receiver holds what every C argument structure puts before its inputs: the executor and the completion.
-The model runs a verb on the calling thread, `model.on(executor)` answers a `uform.On` whose verbs block on that executor, and `model.deferred(executor)` answers a `uform.DeferredOn` whose verbs submit there and answer a `uform.Deferred`.
-The receiver's type alone chooses the completion, so all three offer the same verbs with the same arguments.
-In a coroutine, `await` a deferred call; anywhere else, `wait()` blocks the thread with its state detached:
-
-```python
-call = model.deferred(executor).image_encode(files)
-encoded = await call  # or: call.wait()
-```
-
-`call.status` polls without waiting, reading `Status.DEFERRED` until the call is final.
-`await` re-polls it on the next turn of the running loop through `loop.call_soon`, never sleeping and parking no thread, so calls on two executors run together and `asyncio.gather` awaits both:
-
-```python
-async def fan_out(model, left, right, files, texts):
-    images = model.deferred(left).image_encode(files)
-    captions = model.deferred(right).text_encode(texts)
-    return await asyncio.gather(images, captions)  # both submitted before either is awaited
-```
-
-Dropping a `Deferred` waits for its call first, since the library still reads the inputs it holds.
-A trainer runs `step` and `save` blocking on the executor it was created on, and `trainer.on(...)` and `trainer.deferred(...)` choose another completion.
-
-## Executors
-
-`uform.Executor.for_ram(threads=0, *, scratch_limit=0, memory_domains=None, cpu_class_ceiling=None)` creates an executor of host threads, and `uform.Executor.for_vram(devices=None, *, threads=0, scratch_limit=0, gpu_class_ceiling=None)` opens one stream per device, beside `threads` host decoder threads, the caller included, where zero takes the default for their placement.
-A device is named by its position in `uform.gpu_devices()`, which lists every GPU the process can drive as a `uform.GPUDevice`, NVIDIA devices first, then AMD, then Apple.
-A `uform.CPUClass` or `uform.GPUClass` ceiling dispatches as the best class under it the hardware runs, and `None` sets no ceiling.
-An executor runs one call at a time, and a call finding another one holding it raises `ContendedError` once waited for. A deferred call on the executor's own threads finishes while Python only awaits it, and its progress callbacks run on those threads, holding the GIL while they do.
-`executor.drain(uform.Mood.PARKED)` waits until no call holds the executor and its devices are idle, then applies the mood.
-`executor.close()`, or leaving a `with` block, stops it serving verbs and never raises: later verbs naming it raise `UninitializedError`, and its threads or streams are freed once the last arena, result and receiver holding it is gone.
-
-## Arenas
-
-Every output whose length only the call knows, the embeddings, the states and their offsets, lands in a `uform.Arena`, and the verb answers views over it without copying.
-A call given no arena makes a fresh one on its executor, which its result owns, so results of separate calls never collide.
-Passing one reuses it: `uform.Arena(executor)` places it where that executor computes, decided once, and `uform.Arena()` makes host pages for the calling thread.
-Each call naming an arena rewinds it, so a steady loop allocates once, and a result of an earlier call on it raises `ValueError` once read.
-A live `memoryview`, NumPy view, DLPack capsule, Arrow array or CUDA Array Interface consumer of a result keeps its arena from rewinding: a call naming it raises `ContendedError`, which is also a `BufferError`, as does a call naming an arena another call holds.
-A long-lived view, such as `np.from_dlpack` of a result kept across calls, belongs on the arena-less path, where its arena is its own.
-An arena from a VRAM executor holds device memory: the buffer protocol raises `BufferError` wherever the host may not read the pages, and CUDA device and managed memory also export `__cuda_array_interface__` for CuPy or Numba.
-An Apple GPU arena's outputs cross as host memory, through `kDLCPU`, plain Arrow arrays and the buffer protocol, and Metal tensors or Arrow arrays offered as inputs raise `UnsupportedError`, as no Metal exchange is supported yet.
-Every arena and result holds the executor it was made on, so results stay readable after the executor's `with` block ends, and the executor is freed once the last of them is gone.
-
-```python
-arena = uform.Arena(executor)
-for batch_keys, batch in batches:
-    encoded = model.on(executor).text_encode(batch, arena)  # rewinds: the last batch's results are stale
-    index.insert(batch_keys, np.array(encoded.embeddings))  # a copy, which outlives the next rewind and holds no view
-```
-
 ## Encoding
 
 One verb per input form, each spelled as in C:
@@ -138,7 +85,7 @@ A `stream` handed to `__dlpack__` must sit on the output's device, and once the 
 ```python
 encoded = model.text_encode(texts, outputs=uform.Outputs.EMBEDDINGS | uform.Outputs.STATES)
 embeddings, states, token_vectors = encoded  # an `ArenaBuffer` of (count, dimensions), a `RowsTape`, and None
-offsets = np.asarray(states.offsets)  # item `i` spans rows `offsets[i]` up to `offsets[i + 1]`
+offsets = np.asarray(states.offsets)         # item `i` spans rows `offsets[i]` up to `offsets[i + 1]`
 ```
 
 `Outputs.EMBEDDINGS` is the default, and a surface left out answers `None` and costs nothing past the final norm.
@@ -152,7 +99,7 @@ offsets = np.asarray(states.offsets)  # item `i` spans rows `offsets[i]` up to `
 `text_choose(texts, choices)` scores each text's legal single-byte choices through one forward, a softmax over them alone at the calibrated inverse temperature of the text's question type:
 
 ```python
-probabilities = model.text_choose(["keep this candidate? ", "expand which neighbour? "], ["yn", "ABCD"])
+probabilities = model.text_choose(["keep this candidate? ", "expand which neighbor? "], ["yn", "ABCD"])
 offsets = np.asarray(probabilities.offsets)  # [0, 2, 6]: one float32 per choice, in `choices` order
 ```
 
@@ -214,6 +161,63 @@ Paths, like the mesh's `directory`, cross as `os.fsencode` gives their bytes, wh
 `trainer.step` answers the pooled embeddings the loss scored when given an `arena`, and `None` otherwise.
 `mesh.describe()` answers a `uform.MeshDescription`, its `multimem_tier` a `uform.MultimemTier` and its `gpu_class` the `uform.GPUClass` every GPU of the run dispatches as.
 
+## Receivers & Deferred Calls
+
+A receiver holds what every C argument structure puts before its inputs: the executor and the completion.
+The model runs a verb on the calling thread, `model.on(executor)` answers a `uform.On` whose verbs block on that executor, and `model.deferred(executor)` answers a `uform.DeferredOn` whose verbs submit there and answer a `uform.Deferred`.
+The receiver's type alone chooses the completion, so all three offer the same verbs with the same arguments.
+In a coroutine, `await` a deferred call; anywhere else, `wait()` blocks the thread with its state detached:
+
+```python
+call = model.deferred(executor).image_encode(files)
+encoded = await call  # or: call.wait()
+```
+
+`call.status` polls without waiting, reading `Status.DEFERRED` until the call is final.
+`await` re-polls it on the next turn of the running loop through `loop.call_soon`, never sleeping and parking no thread, so calls on two executors run together and `asyncio.gather` awaits both:
+
+```python
+async def fan_out(model, left, right, files, texts):
+    images = model.deferred(left).image_encode(files)
+    captions = model.deferred(right).text_encode(texts)
+    return await asyncio.gather(images, captions)  # both submitted before either is awaited
+```
+
+Dropping a `Deferred` waits for its call first, as reference counting releases it.
+A trainer runs `step` and `save` blocking on the executor it was created on, and `trainer.on(...)` and `trainer.deferred(...)` choose another completion.
+The rules every binding shares, such as contention and when the library reads inputs, are in the [C guide](../c/README.md#receivers--deferred-calls).
+
+## Executors
+
+`uform.Executor.for_ram(threads=0, *, scratch_limit=0, memory_domains=None, cpu_class_ceiling=None)` creates an executor of host threads, and `uform.Executor.for_vram(devices=None, *, threads=0, scratch_limit=0, gpu_class_ceiling=None)` opens one stream per device, beside `threads` host decoder threads, the caller included, where zero takes the default for their placement.
+A device is named by its position in `uform.gpu_devices()`, which lists every GPU the process can drive as a `uform.GPUDevice`, NVIDIA devices first, then AMD, then Apple.
+A `uform.CPUClass` or `uform.GPUClass` ceiling dispatches as the best class under it the hardware runs, and `None` sets no ceiling.
+A contended call raises `ContendedError` once waited for.
+A deferred call on the executor's own threads finishes while Python only awaits it, and its progress callbacks run on those threads, holding the GIL while they do.
+`executor.drain(uform.Mood.PARKED)` waits until no call holds the executor and its devices are idle, then applies the mood.
+`executor.close()`, or leaving a `with` block, stops it serving verbs and never raises: later verbs naming it raise `UninitializedError`, and its threads or streams are freed once the last arena, result and receiver holding it is gone.
+What an executor owns, and why it runs one call at a time, is in the [C guide](../c/README.md#executors).
+
+## Arenas
+
+Every output whose length only the call knows, the embeddings, the states and their offsets, lands in a `uform.Arena`, and the verb answers views over it without copying.
+A call given no arena makes a fresh one on its executor, which its result owns, so results of separate calls never collide.
+Passing one reuses it: `uform.Arena(executor)` places it where that executor computes, decided once, and `uform.Arena()` makes host pages for the calling thread.
+A result of an earlier call on an arena raises `ValueError` once read, since each call naming the arena rewinds it.
+A live `memoryview`, NumPy view, DLPack capsule, Arrow array or CUDA Array Interface consumer of a result keeps its arena from rewinding: a call naming it raises `ContendedError`, which is also a `BufferError`.
+A long-lived view, such as `np.from_dlpack` of a result kept across calls, belongs on the arena-less path, where its arena is its own.
+An arena from a VRAM executor holds device memory: the buffer protocol raises `BufferError` wherever the host may not read the pages, and CUDA device and managed memory also export `__cuda_array_interface__` for CuPy or Numba.
+An Apple GPU arena's outputs cross as host memory, through `kDLCPU`, plain Arrow arrays and the buffer protocol, and Metal tensors or Arrow arrays offered as inputs raise `UnsupportedError`, as no Metal exchange is supported yet.
+Every arena and result holds the executor it was made on, so results stay readable after the executor's `with` block ends, and the executor is freed once the last of them is gone.
+The rewind and one-call-at-a-time rules every binding shares are in the [C guide](../c/README.md#arenas).
+
+```python
+arena = uform.Arena(executor)
+for batch_keys, batch in batches:
+    encoded = model.on(executor).text_encode(batch, arena)  # rewinds: the last batch's results are stale
+    index.insert(batch_keys, np.array(encoded.embeddings))  # a copy, which outlives the next rewind and holds no view
+```
+
 ## Errors
 
 Every failure raises a subclass of `uform.Error`, itself a `RuntimeError`, built as `(status, message)` and reading both back as `status`, a `uform.Status` member, and `message`, while `str(error)` joins them as "SHAPE_MISMATCH: ...":
@@ -245,11 +249,13 @@ except uform.Error as error:
 - `UNSUPPORTED` → `UnsupportedError`, a `NotImplementedError`
 - `INVALID_ARGUMENT` → `InvalidArgumentError`, a `ValueError`
 
-A failure the binding catches before the boundary raises the class the library would have raised for the same fault.
+The [C guide](../c/README.md#errors) lists what each status means.
 Arguments the binding refuses raise at the call, while the library's refusals of a deferred call raise at `await` or `wait()`.
 An enum argument takes a member or an `int`, and the library refuses an `int` no member holds with `InvalidArgumentError`; a string raises `TypeError` and an integer past a C `int` raises `OverflowError`.
 
 ## Design
+
+The Python binding keeps the rules every UForm binding shares, spelled in its own idioms:
 
 - __A thin layer over the C ABI.__
   One module per header, `types`, `model`, `encode` and `train`, one method per exported verb spelled as in C, and enums mirroring the C enums as `enum.IntEnum` classes built from the C name functions, never strings.

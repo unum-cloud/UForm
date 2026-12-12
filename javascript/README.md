@@ -16,6 +16,8 @@ The package ships prebuilt addons under `prebuilds/`, and the `uform.mjs` and `u
 
 ## Quickstart
 
+The Node addon and the browser build share one API, so the same verbs open both.
+
 ### Node
 
 Encode two captions and a photo into one space, then pick the caption closest to the photo:
@@ -24,7 +26,7 @@ Encode two captions and a photo into one space, then pick the caption closest to
 import { readFileSync } from "node:fs";
 import { Arena, Executor, Model } from "@unum-cloud/uform";
 
-const executor = Executor.forRam(); // the threads every receiver names
+const executor = Executor.forRam();     // the threads every receiver names
 const textsArena = new Arena(executor); // a call rewinds its arena, so two outputs need two
 const imagesArena = new Arena(executor);
 const model = Model.loadRam("model.safetensors", { executor });
@@ -63,40 +65,6 @@ const texts = model.textEncode(["a small red panda"], arena);
 
 A bundler that relocates the module passes its factory or URL to `initialize`.
 Encoded media, VRAM, the mesh and the trainer report `unsupported` in the browser build.
-
-## Receivers & Deferred Calls
-
-The same verbs run on the calling thread with no receiver, and block on an executor through `on`:
-
-```js
-const here = model.textEncode(["a small red panda"], arena);
-const there = model.on(executor).textEncode(["a small red panda"], arena);
-```
-
-## Executors
-
-A model on GPUs takes a VRAM executor and lands its outputs in device memory, which no host view reads:
-
-```js
-const gpus = Executor.forVram({ devices: [0, 1] });
-const resident = Model.loadVram("model.safetensors", { executor: gpus, devices: [0, 1] });
-```
-
-Device ordinals are positions in `gpuDevices()`, NVIDIA devices first, then AMD, then Apple.
-
-## Arenas
-
-Every output whose length scales with the call lands in an arena, and the verb answers views into it rather than copies.
-Each call rewinds the arena it is given, detaching the buffers under the previous call's views, so a stale view refuses its reads with `invalid-argument` instead of reading another call's memory.
-To keep one result past the next call, give that call another arena.
-A deferred call holds its arena until final, and a second call naming it finishes `contended`.
-An arena never outlives the executor that made it, so `arena.free()` comes first, a `using` executor is declared before its arenas, and an arena from `new Arena()` lives until it is freed.
-
-```js
-const first = model.textEncode(["first"], arena);
-const second = model.textEncode(["second"], arena);
-first.embeddings.data; // throws: the arena was rewound
-```
 
 ## Encoding
 
@@ -141,7 +109,7 @@ const samples = model.audioEncodeSamples([new Float32Array(16000)], 16000, arena
 A checkpoint with the byte decoder scores closed sets of single-byte choices in one forward, each item's probabilities summing to one:
 
 ```js
-const { probabilities } = model.textChoose(["keep this candidate?", "expand which neighbour?"], ["yn", "ABCD"], arena);
+const { probabilities } = model.textChoose(["keep this candidate?", "expand which neighbor?"], ["yn", "ABCD"], arena);
 const [keep, drop] = probabilities.item(0);
 ```
 
@@ -203,6 +171,44 @@ reranker.step({
 The choices take the shape `textChoose` takes, and their targets the shape of the `Probabilities` it answers, so one model's probabilities can train another as they land.
 Every batch, `contents` and `choices` alike, also takes a packed `{ data, offsets }` tape, which the Node addon reads in place when its offsets are a `BigUint64Array`, so it must stay unchanged until the call is final; an array of entries is first gathered into one tape, the one copy that path makes.
 
+## Receivers & Deferred Calls
+
+The same verbs run on the calling thread with no receiver, and block on an executor through `on`:
+
+```js
+const here = model.textEncode(["a small red panda"], arena);
+const there = model.on(executor).textEncode(["a small red panda"], arena);
+```
+
+`model.deferred(executor)` answers a `Deferred` instead, which `await` resolves, as the Quickstart shows.
+The rules every binding shares, such as contention and when the library reads inputs, are in the [C guide](../c/README.md#receivers--deferred-calls).
+
+## Executors
+
+A model on GPUs takes a VRAM executor and lands its outputs in device memory, which no host view reads:
+
+```js
+const gpus = Executor.forVram({ devices: [0, 1] });
+const resident = Model.loadVram("model.safetensors", { executor: gpus, devices: [0, 1] });
+```
+
+Device ordinals are positions in `gpuDevices()`, NVIDIA devices first, then AMD, then Apple.
+What an executor owns, and why it runs one call at a time, is in the [C guide](../c/README.md#executors).
+
+## Arenas
+
+Every output whose length scales with the call lands in an arena, and the verb answers views into it rather than copies.
+Each call rewinds the arena it is given, detaching the buffers under the previous call's views, so a stale view refuses its reads with `invalid-argument` instead of reading another call's memory.
+An arena never outlives the executor that made it, so `arena.free()` comes first, a `using` executor is declared before its arenas, and an arena from `new Arena()` lives until it is freed.
+
+```js
+const first = model.textEncode(["first"], arena);
+const second = model.textEncode(["second"], arena);
+first.embeddings.data; // throws: the arena was rewound
+```
+
+The rewind and one-call-at-a-time rules every binding shares are in the [C guide](../c/README.md#arenas).
+
 ## Errors
 
 Every error has a `code` from the `Status` enum, spelled as the C library names it, so a caller branches on the identity of the fault:
@@ -216,6 +222,8 @@ try {
   if (error.code === Status.Io) console.log("no such checkpoint");
 }
 ```
+
+The [C guide](../c/README.md#errors) lists what each status means.
 
 ## Design
 

@@ -1,9 +1,6 @@
 # UForm for Rust
 
 The crate links the precompiled library and calls the stable C ABI in `c/uform/` through `extern "C"` declarations, so no tower is compiled in your build.
-It needs Rust 1.100 or newer and a C++23 compiler: GCC 15, Clang 22 with libstdc++ 15 or libc++ 22, Xcode 26 or VS 2026; CUDA code needs nvcc 13.5.
-Building from source needs CMake 4.3, or 4.4 with CUDA, which `pip install cmake` provides where the system package is older.
-The build script takes `clang++` unless `CXX` names another.
 Every verb is a batch, and every output whose length the call decides lands in an arena you reuse.
 
 - `Model` encodes text, images, video and audio into pooled embeddings, per-token states and token vectors, and scores calibrated choices over text.
@@ -17,6 +14,10 @@ Add the crate to your manifest; it carries the library's sources rather than a p
 ```sh
 cargo add uform
 ```
+
+The crate needs Rust 1.100 or newer and a C++23 compiler: GCC 15, Clang 22 with libstdc++ 15 or libc++ 22, Xcode 26 or VS 2026; CUDA code needs nvcc 13.5.
+Building from source needs CMake 4.3, or 4.4 with CUDA, which `pip install cmake` provides where the system package is older.
+The build script takes `clang++` unless `CXX` names another.
 
 CMake builds the library from the crate's sources into Cargo's output directory and links it as a static archive, along with the system image, video and audio codecs.
 Four features swap what is linked, and `build.rs` refuses the stub beside any GPU feature, and `metal` beside `cuda` or `rocm`:
@@ -48,7 +49,7 @@ use uform::*;
 
 fn main() -> core::result::Result<(), Box<dyn std::error::Error>> {
     let executor = Executor::for_ram(&[], None, 0, 0)?; // the threads every receiver names
-    let mut texts_arena = Arena::new_in(&executor)?; // a call rewinds its arena, so two outputs need two
+    let mut texts_arena = Arena::new_in(&executor)?;    // a call rewinds its arena, so two outputs need two
     let mut images_arena = Arena::new_in(&executor)?;
     let model = Model::load_ram("model.safetensors")?; // BFloat16 blocks, as the checkpoint stores them
 
@@ -69,109 +70,6 @@ fn main() -> core::result::Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 ```
-
-## Receivers & Deferred Calls
-
-The receiver decides where a verb runs and how it completes, while the verb and its arguments stay the same:
-
-- `model.text_encode(..)` runs on the calling thread, through `&Model`.
-- `model.on(&executor).text_encode(..)` blocks on the executor, failing `Contended` while another call holds it.
-- `model.deferred(&executor).text_encode(..)` answers a `Deferred`, which runs once awaited or waited on.
-
-`ModelVerbs` and `EncodeVerbs` write every verb once for all three, and `TrainVerbs` does so for a trainer's two receivers.
-A blocking verb returns its `Result` directly, so nothing about asynchrony reaches a caller who never asks for it.
-An `On` refers to the model and the executor, so neither it nor a `Deferred` it makes can outlive them.
-
-```rust
-use uform::*;
-
-async fn encode_both(model: &Model, east: &Executor, west: &Executor, texts: Vec<String>) -> Result<(usize, usize)> {
-    let mut east_arena = Arena::new_in(east)?;
-    let mut west_arena = Arena::new_in(west)?;
-    let east_call = model.deferred(east).text_encode(texts.clone(), Outputs::EMBEDDINGS, Scalar::F32, &mut east_arena)?;
-    let west_call = model.deferred(west).text_encode(texts, Outputs::EMBEDDINGS, Scalar::F32, &mut west_arena)?;
-    let (east_encoded, west_encoded) = futures::join!(east_call, west_call); // both pin in place
-    let rows = |encoded: Encoded<'_>| encoded.embeddings.map_or(0, |rows| rows.count());
-    Ok((rows(east_encoded?), rows(west_encoded?)))
-}
-
-fn main() -> Result<()> {
-    let model = Model::load_ram("model.safetensors")?;
-    let executor = Executor::for_ram(&[], None, 0, 0)?;
-    let mut arena = Arena::new_in(&executor)?;                                       // Arena<'_> refers to the executor
-    let texts = vec![String::from("a cat on a mat"), String::from("a dog in the fog")];
-    let local = model.text_encode(&texts, Outputs::EMBEDDINGS, Scalar::F32, &mut Arena::new()?)?; // the calling thread
-    let pooled = model.on(&executor).text_encode(&texts, Outputs::EMBEDDINGS, Scalar::F32, &mut arena)?; // blocks on the executor
-    let call = model.deferred(&executor).text_encode(texts.clone(), Outputs::EMBEDDINGS, Scalar::F32, &mut arena)?;
-    let encoded = call.wait()?;                                                       // or, inside async: call.await?
-    let (east, west) = (Executor::for_ram(&[], None, 0, 0)?, Executor::for_ram(&[], None, 0, 0)?);
-    let both = futures::executor::block_on(encode_both(&model, &east, &west, texts))?;
-    Ok(())
-}
-```
-
-A deferred call starts when it is first polled or waited on, the way Rust futures do.
-Refusals the binding catches, like a tape whose offsets run past its data, arrive through the `?` on creation, and the library's own arrive at `.await` or `wait`.
-A `Deferred` is the `Future` itself: `.await` submits it, then re-polls `uform_outcome_status` until the call is final, so other tasks run meanwhile, while `wait` submits it and blocks in `uform_outcome_wait` without spinning.
-Overlapping work in sync code goes through `block_on(join(..))`, or a scoped thread, as `std::thread::scope(|scope| scope.spawn(move || call.wait()).join())` does, since the crate starts no thread.
-Dropping a submitted `Deferred` waits for the call, and `wait_with_inputs` hands back the inputs it owned beside what it produced.
-
-A `Deferred` owns the inputs the library reads until the call is final, and refers to the model, the executor and the arena, as a blocking call does.
-The library may read a deferred call's inputs after it is pinned and polled, so a deferred receiver takes owned inputs: items in a `Vec` or an array of owned or `'static` values, a tape as `(Vec<_>, Vec<usize>)`, a `PathBuf`, `String` or `'static` path, and a config whose `Progress` refers to a `'static` handler and which owns its stats, with `'static` lists.
-Passing `&Vec<String>` fails to compile with "a deferred receiver needs owned inputs", a local handler or an arena dropped before its call fails as "does not live long enough", and a second call on an arena a pending one holds fails as a second mutable borrow.
-An executor without threads of its own may hold a deferred call until its `wait`, its next `drain` or blocking call, or the drop of what it names, so `drain` it before an `.await` there.
-
-| Path                      | Allocations     |
-| ------------------------- | --------------- |
-| Executor or arena made    | 0               |
-| Blocking call             | 0               |
-| Deferred submit and wait  | 0               |
-| Each progress handler     | 0               |
-
-Gathering separate items into one tape fills a `Vec` the call owns; a `(data, offsets)` tape reaches the library as it is.
-A call finding another one holding its executor finishes at once with `Status::Contended`.
-
-## Executors
-
-An executor owns host threads or device streams, the activation scratch, and the pinned buffers staging passes through, grown to a high-water mark.
-One executor serves any number of models of its residency.
-
-```rust
-let threads = Executor::for_ram(&[], None, 8, 0)?;                   // eight threads, where zero takes 7/8 of the cores
-let domains = Executor::for_ram(&[0, 1], None, 0, 0)?;               // threads interleaved across two NUMA nodes
-let serial = Executor::for_ram(&[], Some(CPUClass::Serial), 0, 0)?;     // dispatches as the portable floor
-let capped = Executor::for_ram(&[], None, 0, 64 << 20)?;              // 64 MB of scratch per thread, past which calls fail
-let streams = unsafe { Executor::for_vram(&[0, 1], None, &[], None, &[], 1 << 30, 4)? }; // a stream per device, 1 GB of scratch each, 4 decoders
-let local = Executor::default();                                        // owns nothing, runs on the calling thread
-
-threads.drain(Mood::Spinning)?;                                         // waits until no call holds it, then keeps spinning
-```
-
-The second argument is a `CPUClass` or `GPUClass` ceiling: calls dispatch as the best class under it the hardware runs, and `None` sets no ceiling.
-`gpu_devices(&mut devices)` fills a slice of `GPUDevice` and answers how many GPUs the process can drive, and a device's position there is the ordinal `for_vram` and `load_vram` name it by.
-`for_vram` is `unsafe`, since it takes raw stream handles: `streams` is empty or holds one per device in `devices` order, and a CUDA or HIP stream becomes the executor's, which synchronizes and destroys it, while a Metal queue is retained and stays the caller's to release too.
-An executor runs one call at a time, so two threads that genuinely overlap take one apiece; an executor is `Send` but not `Sync`, while models stay freely shared.
-Dropping an executor drains it, and an arena refers to the executor that made it, so every arena drops first.
-
-## Arenas
-
-Every output whose length only the call knows, the embeddings, the states and their offsets, lands in an `Arena` you pass, and the verb answers views over it without copying.
-`Arena::new_in(&executor)` places it where that executor computes, decided once, and `Arena::new()` makes host pages for the calling thread.
-Each call rewinds its arena, so the previous call's views die and a steady loop allocates once.
-Every call, blocking or deferred, takes the arena as `&mut Arena` and its result refers to it in turn, so the borrow checker refuses a stale view at compile time.
-To keep a result past the next call, pass that call another arena; an arena serves one call at a time, so each deferred call needs its own.
-An arena from a VRAM executor holds device memory, which host accessors refuse with `Status::Device`, while `as_ptr` still hands the rows to another library, such as a USearch VRAM index.
-
-```rust
-let mut arena = Arena::new_in(&executor)?;
-for batch in &batches {
-    let encoded = model.on(&executor).text_encode(batch, Outputs::EMBEDDINGS, Scalar::F32, &mut arena)?;
-    consume(encoded.embeddings.map(|rows| rows.values::<f32>()).transpose()?); // rewinds next iteration
-}
-```
-
-An `Arena<'executor>` refers to the executor that made it, so it never outlives that executor, and `Arena::new()` answers an `Arena<'static>`.
-The library never frees an arena under a call: dropping one waits for the calls writing into it, and a call naming an arena that serves another call finishes with `Status::Contended`, so even a leaked `Deferred` leaves it safe.
 
 ## Encoding
 
@@ -216,7 +114,7 @@ A handler answering `ControlFlow::Break` stops the call, which fails with `Statu
 
 ```rust
 let config = TextChooseConfig { temperature_groups: &[0, 1], ..TextChooseConfig::default() };
-let probabilities = model.text_choose(&["keep this candidate?", "expand which neighbour?"], &["yn", "ABCD"], config, &mut arena)?;
+let probabilities = model.text_choose(&["keep this candidate?", "expand which neighbor?"], &["yn", "ABCD"], config, &mut arena)?;
 let expand: &[f32] = probabilities.item(1)?;                  // the probabilities of 'A' through 'D'
 ```
 
@@ -282,10 +180,112 @@ Paths cross as the OS's bytes on Unix, not necessarily UTF-8, while the mesh's `
 `step` answers the pooled embeddings the loss scored when its config names an arena, and `None` otherwise.
 A trainer refers to its mesh and its executor, and a mesh to its executor, so the borrow checker keeps the executor alive past every mesh and trainer made with it and the mesh past every trainer made over it, and `mesh.describe()` answers a `MeshDescription` whose `multimem_tier` is a `MultimemTier` and whose `gpu_class` is the `GPUClass` every GPU of the run dispatches as.
 
+## Receivers & Deferred Calls
+
+The receiver decides where a verb runs and how it completes, while the verb and its arguments stay the same:
+
+- `model.text_encode(..)` runs on the calling thread, through `&Model`.
+- `model.on(&executor).text_encode(..)` blocks on the executor, failing `Contended` while another call holds it.
+- `model.deferred(&executor).text_encode(..)` answers a `Deferred`, which runs once awaited or waited on.
+
+`ModelVerbs` and `EncodeVerbs` write every verb once for all three, and `TrainVerbs` does so for a trainer's two receivers.
+A blocking verb returns its `Result` directly, so nothing about asynchrony reaches a caller who never asks for it.
+An `On` refers to the model and the executor, so neither it nor a `Deferred` it makes can outlive them.
+
+```rust
+use uform::*;
+
+async fn encode_both(model: &Model, east: &Executor, west: &Executor, texts: Vec<String>) -> Result<(usize, usize)> {
+    let mut east_arena = Arena::new_in(east)?;
+    let mut west_arena = Arena::new_in(west)?;
+    let east_call = model.deferred(east).text_encode(texts.clone(), Outputs::EMBEDDINGS, Scalar::F32, &mut east_arena)?;
+    let west_call = model.deferred(west).text_encode(texts, Outputs::EMBEDDINGS, Scalar::F32, &mut west_arena)?;
+    let (east_encoded, west_encoded) = futures::join!(east_call, west_call); // both pin in place
+    let rows = |encoded: Encoded<'_>| encoded.embeddings.map_or(0, |rows| rows.count());
+    Ok((rows(east_encoded?), rows(west_encoded?)))
+}
+
+fn main() -> Result<()> {
+    let model = Model::load_ram("model.safetensors")?;
+    let executor = Executor::for_ram(&[], None, 0, 0)?;
+    let mut arena = Arena::new_in(&executor)?;                                       // Arena<'_> refers to the executor
+    let texts = vec![String::from("a cat on a mat"), String::from("a dog in the fog")];
+    let local = model.text_encode(&texts, Outputs::EMBEDDINGS, Scalar::F32, &mut Arena::new()?)?;        // the calling thread
+    let pooled = model.on(&executor).text_encode(&texts, Outputs::EMBEDDINGS, Scalar::F32, &mut arena)?; // blocks on the executor
+    let call = model.deferred(&executor).text_encode(texts.clone(), Outputs::EMBEDDINGS, Scalar::F32, &mut arena)?;
+    let encoded = call.wait()?;                                                       // or, inside async: call.await?
+    let (east, west) = (Executor::for_ram(&[], None, 0, 0)?, Executor::for_ram(&[], None, 0, 0)?);
+    let both = futures::executor::block_on(encode_both(&model, &east, &west, texts))?;
+    Ok(())
+}
+```
+
+A deferred call starts when it is first polled or waited on, the way Rust futures do.
+Refusals the binding catches, like a tape whose offsets run past its data, arrive through the `?` on creation, and the library's own arrive at `.await` or `wait`.
+A `Deferred` is the `Future` itself: `.await` submits it, then re-polls `uform_outcome_status` until the call is final, so other tasks run meanwhile, while `wait` submits it and blocks in `uform_outcome_wait` without spinning.
+Overlapping work in sync code goes through `block_on(join(..))`, or a scoped thread, as `std::thread::scope(|scope| scope.spawn(move || call.wait()).join())` does, since the crate starts no thread.
+Dropping a submitted `Deferred` waits for the call, and `wait_with_inputs` hands back the inputs it owned beside what it produced.
+
+A `Deferred` owns the inputs the library reads until the call is final, and refers to the model, the executor and the arena, as a blocking call does.
+The library may read a deferred call's inputs after it is pinned and polled, so a deferred receiver takes owned inputs: items in a `Vec` or an array of owned or `'static` values, a tape as `(Vec<_>, Vec<usize>)`, a `PathBuf`, `String` or `'static` path, and a config whose `Progress` refers to a `'static` handler and which owns its stats, with `'static` lists.
+Passing `&Vec<String>` fails to compile with "a deferred receiver needs owned inputs", a local handler or an arena dropped before its call fails as "does not live long enough", and a second call on an arena a pending one holds fails as a second mutable borrow.
+An executor without threads of its own may hold a deferred call until its `wait`, its next `drain` or blocking call, or the drop of what it names, so `drain` it before an `.await` there.
+
+| Path                      | Allocations     |
+| ------------------------- | --------------- |
+| Executor or arena made    | 0               |
+| Blocking call             | 0               |
+| Deferred submit and wait  | 0               |
+| Each progress handler     | 0               |
+
+Gathering separate items into one tape fills a `Vec` the call owns; a `(data, offsets)` tape reaches the library as it is.
+The rules every binding shares, such as contention and when the library reads inputs, are in the [C guide](../c/README.md#receivers--deferred-calls).
+
+## Executors
+
+`Executor::for_ram` spawns host threads, `Executor::for_vram` opens device streams, and `Executor::default()` runs every call on the calling thread:
+
+```rust
+let threads = Executor::for_ram(&[], None, 8, 0)?;                                       // eight threads, where zero takes 7/8 of the cores
+let domains = Executor::for_ram(&[0, 1], None, 0, 0)?;                                   // threads interleaved across two NUMA nodes
+let serial = Executor::for_ram(&[], Some(CPUClass::Serial), 0, 0)?;                      // dispatches as the portable floor
+let capped = Executor::for_ram(&[], None, 0, 64 << 20)?;                                 // 64 MB of scratch per thread, past which calls fail
+let streams = unsafe { Executor::for_vram(&[0, 1], None, &[], None, &[], 1 << 30, 4)? }; // a stream per device, 1 GB of scratch each, 4 decoders
+let local = Executor::default();                                                         // owns nothing, runs on the calling thread
+
+threads.drain(Mood::Spinning)?;                                         // waits until no call holds it, then keeps spinning
+```
+
+The second argument is a `CPUClass` or `GPUClass` ceiling: calls dispatch as the best class under it the hardware runs, and `None` sets no ceiling.
+`gpu_devices(&mut devices)` fills a slice of `GPUDevice` and answers how many GPUs the process can drive, and a device's position there is the ordinal `for_vram` and `load_vram` name it by.
+`for_vram` is `unsafe`, since it takes raw stream handles: `streams` is empty or holds one per device in `devices` order, and a CUDA or HIP stream becomes the executor's, which synchronizes and destroys it, while a Metal queue is retained and stays the caller's to release too.
+An executor is `Send` but not `Sync`, so two threads that overlap take one apiece, while models stay freely shared.
+An arena borrows the executor that made it, so every arena drops before it, and dropping an executor drains it.
+What an executor owns and how it serves models of its residency is in the [C guide](../c/README.md#executors).
+
+## Arenas
+
+Every output whose length only the call knows, the embeddings, the states and their offsets, lands in an `Arena` you pass, and the verb answers views over it without copying.
+`Arena::new_in(&executor)` places it where that executor computes, decided once, and `Arena::new()` makes host pages for the calling thread.
+Every call, blocking or deferred, takes the arena as `&mut Arena` and its result refers to it in turn, so the borrow checker refuses a stale view at compile time.
+An arena from a VRAM executor holds device memory, which host accessors refuse with `Status::Device`, while `as_ptr` still hands the rows to another library, such as a USearch VRAM index.
+
+```rust
+let mut arena = Arena::new_in(&executor)?;
+for batch in &batches {
+    let encoded = model.on(&executor).text_encode(batch, Outputs::EMBEDDINGS, Scalar::F32, &mut arena)?;
+    consume(encoded.embeddings.map(|rows| rows.values::<f32>()).transpose()?); // rewinds next iteration
+}
+```
+
+An `Arena<'executor>` refers to the executor that made it, so it never outlives that executor, and `Arena::new()` answers an `Arena<'static>`.
+Dropping an arena waits for the calls writing into it, so even a leaked `Deferred` leaves it safe.
+The rewind and one-call-at-a-time rules every binding shares are in the [C guide](../c/README.md#arenas).
+
 ## Errors
 
 Every fallible call returns `uform::Result`, whose `Error` holds a `Status` and a static `message`, so nothing allocates on the failure path.
-A failure the binding catches before the call crosses the boundary reports the status the library would have used.
+The [C guide](../c/README.md#errors) lists what each status means.
 
 ```rust
 match model.on(&executor).text_encode(&texts, Outputs::EMBEDDINGS, Scalar::F32, &mut arena) {
@@ -300,6 +300,8 @@ match model.on(&executor).text_encode(&texts, Outputs::EMBEDDINGS, Scalar::F32, 
 A panic inside a progress handler aborts the process, since it cannot unwind through the library.
 
 ## Design
+
+The Rust crate keeps the rules every UForm binding shares, spelled in its own idioms:
 
 - __A thin layer over the C ABI.__
   One private module per header, `types`, `model`, `encode` and `train`, re-exported flat; every public name is its C name without `uform_` and `_t` in CamelCase, a verb's argument struct becomes its `*Config`, and every wrapper's documentation names the C symbol it calls.

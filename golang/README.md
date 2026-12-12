@@ -2,7 +2,6 @@
 
 The Go package binds the stable C ABI in `c/uform/` through cgo and links the precompiled static library, so no tower is compiled in your build.
 It needs Go 1.24 or newer with cgo enabled and a C toolchain, and answers every call as `(T, error)`.
-Building `libuform_static` from a checkout needs a C++23 compiler: GCC 15, Clang 22 with libstdc++ 15 or libc++ 22, Xcode 26 or VS 2026; CUDA code needs nvcc 13.5.
 Every verb is a batch, and every output whose length the call decides lands in an arena you reuse.
 
 - `Model` encodes text, images, video and audio into pooled embeddings, per-token states and token vectors, and scores calibrated choices over text.
@@ -16,6 +15,8 @@ The Go package is a cgo layer over the C library, fetched as a module:
 ```sh
 go get github.com/unum-cloud/uform/golang@main
 ```
+
+Building `libuform_static` from a checkout needs a C++23 compiler: GCC 15, Clang 22 with libstdc++ 15 or libc++ 22, Xcode 26 or VS 2026; CUDA code needs nvcc 13.5.
 
 The package includes the headers of its own module's `c/` folder and links `libuform_static`, which you build from a checkout and name to cgo:
 
@@ -117,84 +118,6 @@ func main() {
 
 `golang/example_test.go` holds the same program, so `go test` compiles it.
 
-## Receivers & Deferred Calls
-
-The receiver decides where a verb runs and how it completes, while the verb and its arguments stay the same:
-
-- `model.TextEncode(..)` runs on the calling goroutine, through the `ModelOn` a `Model` embeds.
-- `model.On(executor).TextEncode(..)` blocks on the executor, failing `StatusContended` while another call holds it.
-- `model.Deferred(executor).TextEncode(..)` submits the call and answers a `*Deferred[Encoded]`.
-
-`ModelOn` and `ModelDeferredOn` offer every model verb with the same arguments, as `TrainerOn` and `TrainerDeferredOn` do for a trainer.
-A blocking verb answers `(T, error)` directly, so nothing about asynchrony reaches a caller who never asks for it.
-
-```go
-call, err := model.Deferred(executor).TextEncode(texts, uform.EncodeOutputsEmbeddings, uform.ScalarF32, arena, nil)
-if err != nil {
-	return err // refused before anything was submitted
-}
-if call.Status() == uform.StatusDeferred {
-	// other work
-}
-encoded, err := call.Wait()
-```
-
-A deferred verb answers `(*Deferred[T], error)`, so a refusal the binding catches arrives at once, as a blocking one would, and nothing is submitted.
-`Status` answers `StatusDeferred` until the call is final, then its final status, and `Wait` blocks the goroutine in cgo until then, answering the same result every time.
-A goroutine calling `Wait` overlaps the wait, and a `select` reaches it through a channel that goroutine closes; the package starts no goroutine of its own.
-`Close` waits the same way and drops the result, and a `Deferred` dropped without either is released by the collector once final, never blocking it.
-
-The library reads a deferred call's inputs after the verb returns, so the tapes, slices, handlers and reports a deferred verb names must not change until the call is final; the binding pins every one of them.
-An executor without threads of its own may run a deferred call at submission, final when the verb returns.
-
-## Executors
-
-An executor owns host threads or device streams, the activation scratch, and the pinned buffers staging passes through, grown to a high-water mark.
-One executor serves any number of models of its residency.
-
-```go
-threads, err := uform.ExecutorForRam(nil, uform.CPUClassUnknown, 8, 0)               // eight threads, where zero takes 7/8 of the cores
-nearby, err := uform.ExecutorForRam([]int32{1}, uform.CPUClassUnknown, 0, 0)         // threads spawned near NUMA node 1
-serial, err := uform.ExecutorForRam(nil, uform.CPUClassSerial, 0, 0)                 // dispatches as the portable floor
-capped, err := uform.ExecutorForRam(nil, uform.CPUClassUnknown, 0, 64<<20)           // 64 MB of scratch per thread, past which calls fail
-streams, err := uform.ExecutorForVram([]int32{0, 1}, uform.GPUClassUnknown, nil, uform.CPUClassUnknown, nil, 0, 0)
-var local *uform.Executor                                                            // owns nothing, runs on the calling goroutine
-
-err = threads.Drain(uform.MoodSpinning) // waits until no call holds it, then keeps spinning
-```
-
-The class arguments are ceilings: calls dispatch as the best class under them the hardware runs, and the zero class sets none.
-Naming one memory domain spawns the threads near it, while none or several interleave them across the machine.
-`ExecutorForVram` opens one stream per device, or adopts the caller's streams, one per named device, and `Close` destroys them; naming no devices drives every listed device of the first vendor with a known class.
-`uform.GPUDevices(devices)` fills a slice of `GPUDevice` and answers how many GPUs the process can drive, and a device's position there is the ordinal `ExecutorForVram` and `ModelLoadVram` name it by.
-An executor runs one call at a time, so two goroutines that genuinely overlap take one apiece.
-`Close` waits until no call holds the executor, and a closed one refuses every later verb with `StatusUninitialized`.
-
-## Arenas
-
-Every output whose length only the call knows, the embeddings, the states and their offsets, lands in an `Arena` you pass, and the verb answers views over it without copying.
-`uform.NewArena(executor)` places it where that executor computes, decided once, and `uform.NewArena(nil)` makes host pages for the calling goroutine.
-Each call rewinds its arena, so the previous call's views and every slice they handed out end there, and a steady loop allocates once.
-A view read after a later call took its arena fails as `Contended`.
-A slice or segment an accessor returned is valid only until the arena's next call.
-To keep a result past the next call, pass that call another arena; an arena serves one call at a time, so each deferred call needs its own.
-An arena from a VRAM executor holds device memory, which `Describe` reports as `ResidencyVram`; where its `HostAccess` is `HostAccessRefused` no Go code may read it, so a verb given that arena fails with `StatusDevice` before it runs, while managed memory and Apple's shared memory read like host pages.
-The Go binding has no pointer accessor or device export that could hand device outputs on unread, so CUDA and HIP device arenas are not usable from Go.
-An arena holds the executor that made it, which is freed only after the arena, so they close in any order, and an arena from `uform.NewArena(nil)` lives until it is closed.
-
-```go
-arena, err := uform.NewArena(executor)
-for _, batch := range batches {
-	encoded, err := model.On(executor).TextEncode(batch, uform.EncodeOutputsEmbeddings, uform.ScalarF32, arena, nil)
-	if err != nil {
-		return err
-	}
-	consume(encoded.Embeddings) // rewinds next iteration
-}
-```
-
-`Close` waits for every deferred call naming the arena, and a call naming an arena that serves another call finishes with `StatusContended`.
-
 ## Encoding
 
 One verb per input form, each spelled as in C, and each taking its inputs, the `EncodeOutputs` to keep, the scalar every output lands as, the arena, and last a config, nil for none:
@@ -212,7 +135,7 @@ A `Tape` passes the elements and `count + 1` offsets to the library without a co
 ```go
 tape := uform.BytesTape([]byte("first documentthe second"), []uint{0, 14, 24})
 encoded, err := model.TextEncode(tape, uform.EncodeOutputsStates, uform.ScalarBF16, arena, nil)
-offsets := encoded.States.Offsets() // item `i` spans rows `offsets[i]` up to `offsets[i + 1]`
+offsets := encoded.States.Offsets()   // item `i` spans rows `offsets[i]` up to `offsets[i + 1]`
 second, err := encoded.States.Item(1) // the rows of one item, as `Rows`
 ```
 
@@ -239,7 +162,7 @@ A handler answering false stops the call, which fails with `StatusCancelled` and
 
 ```go
 config := &uform.TextChooseConfig{TemperatureGroups: []uint32{0, 1}}
-probabilities, err := model.TextChoose(uform.TapeOf([]string{"keep this candidate?", "expand which neighbour?"}),
+probabilities, err := model.TextChoose(uform.TapeOf([]string{"keep this candidate?", "expand which neighbor?"}),
 	uform.TapeOf([]string{"yn", "ABCD"}), arena, config)
 expand, err := uform.TapeEntry[float32](probabilities, 1) // the probabilities of 'A' through 'D'
 ```
@@ -300,10 +223,85 @@ A step's `Sides` give each item a `LateInteractionSide`, and its `Choices` and `
 `Step` answers the pooled embeddings the loss scored when its config names an `Arena`, and `Rows` of zero `Count` otherwise.
 A trainer refers to its mesh, so the mesh outlives every trainer made over it, and `mesh.Describe()` answers a `MeshDescription` whose `MultimemTier` and `GPUClass` describe the run.
 
+## Receivers & Deferred Calls
+
+The receiver decides where a verb runs and how it completes, while the verb and its arguments stay the same:
+
+- `model.TextEncode(..)` runs on the calling goroutine, through the `ModelOn` a `Model` embeds.
+- `model.On(executor).TextEncode(..)` blocks on the executor, failing `StatusContended` while another call holds it.
+- `model.Deferred(executor).TextEncode(..)` submits the call and answers a `*Deferred[Encoded]`.
+
+`ModelOn` and `ModelDeferredOn` offer every model verb with the same arguments, as `TrainerOn` and `TrainerDeferredOn` do for a trainer.
+A blocking verb answers `(T, error)` directly, so nothing about asynchrony reaches a caller who never asks for it.
+
+```go
+call, err := model.Deferred(executor).TextEncode(texts, uform.EncodeOutputsEmbeddings, uform.ScalarF32, arena, nil)
+if err != nil {
+	return err // refused before anything was submitted
+}
+if call.Status() == uform.StatusDeferred {
+	// other work
+}
+encoded, err := call.Wait()
+```
+
+A deferred verb answers `(*Deferred[T], error)`, so a refusal the binding catches arrives at once, as a blocking one would, and nothing is submitted.
+`Status` answers `StatusDeferred` until the call is final, then its final status, and `Wait` blocks the goroutine in cgo until then, answering the same result every time.
+A goroutine calling `Wait` overlaps the wait, and a `select` reaches it through a channel that goroutine closes; the package starts no goroutine of its own.
+`Close` waits the same way and drops the result, and a `Deferred` dropped without either is released by the collector once final, never blocking it.
+
+The binding pins the tapes, slices, handlers and reports a deferred verb names, which must not change until the call is final.
+The rules every binding shares, such as contention and when the library reads inputs, are in the [C guide](../c/README.md#receivers--deferred-calls).
+
+## Executors
+
+`ExecutorForRam` spawns host threads, `ExecutorForVram` opens device streams, and a nil `*Executor` runs every call on the calling goroutine:
+
+```go
+threads, err := uform.ExecutorForRam(nil, uform.CPUClassUnknown, 8, 0)               // eight threads, where zero takes 7/8 of the cores
+nearby, err := uform.ExecutorForRam([]int32{1}, uform.CPUClassUnknown, 0, 0)         // threads spawned near NUMA node 1
+serial, err := uform.ExecutorForRam(nil, uform.CPUClassSerial, 0, 0)                 // dispatches as the portable floor
+capped, err := uform.ExecutorForRam(nil, uform.CPUClassUnknown, 0, 64<<20)           // 64 MB of scratch per thread, past which calls fail
+streams, err := uform.ExecutorForVram([]int32{0, 1}, uform.GPUClassUnknown, nil, uform.CPUClassUnknown, nil, 0, 0)
+var local *uform.Executor                                                            // owns nothing, runs on the calling goroutine
+
+err = threads.Drain(uform.MoodSpinning) // waits until no call holds it, then keeps spinning
+```
+
+The class arguments are ceilings: calls dispatch as the best class under them the hardware runs, and the zero class sets none.
+Naming one memory domain spawns the threads near it, while none or several interleave them across the machine.
+`ExecutorForVram` opens one stream per device, or adopts the caller's streams, one per named device, and `Close` destroys them; naming no devices drives every listed device of the first vendor with a known class.
+`uform.GPUDevices(devices)` fills a slice of `GPUDevice` and answers how many GPUs the process can drive, and a device's position there is the ordinal `ExecutorForVram` and `ModelLoadVram` name it by.
+`Close` waits until no call holds the executor, and a closed one refuses every later verb with `StatusUninitialized`.
+What an executor owns, and why two overlapping goroutines take one apiece, is in the [C guide](../c/README.md#executors).
+
+## Arenas
+
+Every output whose length only the call knows, the embeddings, the states and their offsets, lands in an `Arena` you pass, and the verb answers views over it without copying.
+`uform.NewArena(executor)` places it where that executor computes, decided once, and `uform.NewArena(nil)` makes host pages for the calling goroutine.
+A view read after a later call took its arena fails as `Contended`.
+A slice or segment an accessor returned is valid only until the arena's next call.
+An arena from a VRAM executor holds device memory, which `Describe` reports as `ResidencyVram`; where its `HostAccess` is `HostAccessRefused` no Go code may read it, so a verb given that arena fails with `StatusDevice` before it runs, while managed memory and Apple's shared memory read like host pages.
+The Go binding has no pointer accessor or device export that could hand device outputs on unread, so CUDA and HIP device arenas are not usable from Go.
+An arena holds the executor that made it, which is freed only after the arena, so they close in any order, and an arena from `uform.NewArena(nil)` lives until it is closed.
+
+```go
+arena, err := uform.NewArena(executor)
+for _, batch := range batches {
+	encoded, err := model.On(executor).TextEncode(batch, uform.EncodeOutputsEmbeddings, uform.ScalarF32, arena, nil)
+	if err != nil {
+		return err
+	}
+	consume(encoded.Embeddings) // rewinds next iteration
+}
+```
+
+The rewind and one-call-at-a-time rules every binding shares are in the [C guide](../c/README.md#arenas).
+
 ## Errors
 
 Every fallible call answers an `error` whose `*Error` carries a `Status` and the library's static `Message`, and a bare `Status` is an error too, so `errors.Is` matches either.
-A failure the binding catches before the call crosses the boundary reports the status the library would have used.
+The [C guide](../c/README.md#errors) lists what each status means.
 
 ```go
 encoded, err := model.On(executor).TextEncode(texts, uform.EncodeOutputsEmbeddings, uform.ScalarF32, arena, nil)
@@ -323,6 +321,8 @@ A panic inside a progress handler crashes the process, since it cannot unwind th
 
 ## Design
 
+The Go package keeps the rules every UForm binding shares, spelled in its own idioms:
+
 - __A thin layer over the C ABI.__
   One file per header, `types.go`, `model.go`, `encode.go` and `train.go`; every name is its C name without `uform_` and `_t` in PascalCase, a verb's argument struct becomes its `*Config`, and every wrapper's documentation names the C symbol it calls or says it is binding-only.
 - __The receiver chooses, the verb stays.__
@@ -337,9 +337,9 @@ A panic inside a progress handler crashes the process, since it cannot unwind th
   A call's outcome, argument struct, callback handles and result share one allocation holding no unpinned Go pointer, since cgo pins only heap objects.
 - __Suites run against the stub library__, and `TestCallsAllocateOnlyTheirFrames` pins the budgets below.
 
-| Path | Go | Rust |
-|---|---|---|
-| Blocking call | 1 frame | 0 |
-| Refusal before the call | 1 `Error` | 1 error |
-| Deferred submit and wait | 4: frame, `Deferred`, 2 in `AddCleanup` | 0 |
-| Each callback | 1 handle | 0 |
+| Path                     | Go                                      | Rust    |
+| ------------------------ | --------------------------------------- | ------- |
+| Blocking call            | 1 frame                                 | 0       |
+| Refusal before the call  | 1 `Error`                               | 1 error |
+| Deferred submit and wait | 4: frame, `Deferred`, 2 in `AddCleanup` | 0       |
+| Each callback            | 1 handle                                | 0       |

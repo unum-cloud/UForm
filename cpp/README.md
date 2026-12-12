@@ -1,8 +1,6 @@
 # UForm for C++
 
 The C++ SDK is a header-only layer over the stable C ABI in `c/uform/`, so it compiles no tower and links the same library C does.
-It needs a C++23 compiler: GCC 15, Clang 22 with libstdc++ 15 or libc++ 22, Xcode 26 or VS 2026; CUDA code needs nvcc 13.5.
-Building from source needs CMake 4.3, or 4.4 with CUDA, which `pip install cmake` provides where the system package is older.
 It throws nothing: every call answers `auto [value, status]`, and every handle is an RAII owner.
 Every verb is a batch, and every output whose length the call decides lands in an arena you reuse.
 
@@ -11,6 +9,9 @@ Every verb is a batch, and every output whose length the call decides lands in a
 - `executor_t` owns the threads or streams every call runs on, apart from any model.
 
 ## Installation
+
+The SDK needs a C++23 compiler: GCC 15, Clang 22 with libstdc++ 15 or libc++ 22, Xcode 26 or VS 2026; CUDA code needs nvcc 13.5.
+Building from source needs CMake 4.3, or 4.4 with CUDA, which `pip install cmake` provides where the system package is older.
 
 The SDK's headers call into the compiled library, so build and install it first from a checkout:
 
@@ -88,101 +89,6 @@ int main() {
 }
 ```
 
-## Receivers & Deferred Calls
-
-The receiver decides where a verb runs and how it completes, while the verb and its arguments stay the same:
-
-- `model.text_encode(..)` runs on the calling thread.
-- `model.on(executor).text_encode(..)` blocks on the executor, failing `status_code_t::contended_k` while another call holds it.
-- `model.deferred(executor).text_encode(..)` submits the call and answers a `deferred`.
-
-`model<receiver>` writes every verb once for all three: `model_t` owns the model and loads it, while `on` and `deferred` answer a `model_on<completion>` that refers to it and the executor, and `trainer<receiver>` does the same for a trainer.
-A blocking verb answers a `status_t` when it outputs nothing else and an `expected<T>` otherwise, so nothing about asynchrony reaches a caller who never asks for it.
-Each class spells that choice once, as its `deferrable<T>`, which names a `deferred<T>` under a deferred receiver.
-
-```cpp
-uf::deferred<uf::encoded_t> call =
-    model.deferred(executor).text_encode(texts, uf::encode_outputs_t::embeddings_k, uform_scalar_f32_k, arena); // running now
-other_work();
-auto [encoded, status] = call.wait(); // blocks until final; destruction waits too
-```
-
-Any coroutine type awaits a deferred call, with any loop offering `post(void (*)(void*) noexcept, void*)`, so one model encodes on two executors at once:
-
-```cpp
-app::task encode_both(uf::model_t const& model, uf::executor_t const& east_executor, uf::executor_t const& west_executor,
-                      uf::tape_view<char> texts, app::loop& loop) {
-    auto [east_arena, east_arena_status] = uf::arena_t::make({.executor = east_executor.handle()});
-    auto [west_arena, west_arena_status] = uf::arena_t::make({.executor = west_executor.handle()});
-    uf::deferred<uf::encoded_t> east_call = model.deferred(east_executor)
-                                                .text_encode(texts, uf::encode_outputs_t::embeddings_k,
-                                                             uform_scalar_f32_k, east_arena);
-    uf::deferred<uf::encoded_t> west_call = model.deferred(west_executor)
-                                                .text_encode(texts, uf::encode_outputs_t::embeddings_k,
-                                                             uform_scalar_f32_k, west_arena);
-    auto [east_encoded, east_status] = co_await east_call.wait(loop); // both calls were already running
-    auto [west_encoded, west_status] = co_await west_call.wait(loop);
-    if (east_status.failed() || west_status.failed()) co_return;
-    merge(east_encoded, west_encoded);
-}
-```
-
-A `deferred` never moves, since the library writes into it, so it lives on the caller's stack or in the awaiting coroutine's frame.
-`status` answers `status_code_t::deferred_k` until the call is final, then its final status, and `wait()` blocks until then and answers what a blocking call would have.
-`co_await call.wait(loop)` suspends the coroutine and re-polls the status through `loop`, any type with `post(void (*)(void*) noexcept, void*)`, so the awaiter posts two words and allocates nothing, as Rust's waker re-wakes itself.
-The library has no wake-up, so a scheduler runs other posted work between polls, and its own coroutine type owns the frame.
-Destroying an unfinished `deferred` waits for the call.
-
-The library reads a deferred call's inputs after the verb returns, so the tapes, spans, handlers and reports a deferred verb names must outlive the call, which C++ leaves to the caller.
-A deferred call allocates nothing: its outcome and outputs live inside the `deferred` itself.
-A refusal the SDK catches before the call crosses answers a `deferred` that is final from the start.
-An executor without threads of its own may run a deferred call at submission, final when the verb returns.
-
-## Executors
-
-An executor owns host threads or device streams, the activation scratch, and the pinned buffers staging passes through, grown to a high-water mark.
-One executor serves any number of models of its residency.
-
-```cpp
-auto [threads, threads_status] = uf::executor_t::for_ram({.threads = 8});         // eight threads, where zero takes 7/8 of the cores less one
-std::int32_t const domains[] = {1};
-auto [numa, numa_status] = uf::executor_t::for_ram({.ram = {.memory_domains = domains, .memory_domains_count = 1}});
-auto [serial, serial_status] = uf::executor_t::for_ram({.cpu_class_ceiling = uform_cpu_class_serial_k});
-auto [capped, capped_status] = uf::executor_t::for_ram({.scratch_limit = 64 << 20}); // 64 MB of scratch per thread, past which calls fail
-std::int32_t const devices[] = {0, 1};
-auto [streams, streams_status] = uf::executor_t::for_vram({.vram = {.devices = devices, .devices_count = 2}});
-uf::executor_t local;                                                   // owns nothing, runs on the calling thread
-
-uf::status_t const drained = threads.drain(uform_mood_spinning_k);     // waits until no call holds it, then keeps spinning
-```
-
-Every factory takes the C argument struct by designator, so a field left out is zero, which the library derives.
-Naming one memory domain spawns the threads near it, while none or several interleave them across the machine.
-`for_vram` opens one stream per device, or adopts the caller's `streams`, one per named device, and the executor destroys them; naming no devices drives every listed device of the first vendor with a known class.
-`uf::gpu_devices(devices)` fills a span of `uform_gpu_device_t` and answers how many GPUs the process can drive, and a device's position there is the ordinal `for_vram` and `load_vram` name it by, while `uf::version_name()` spells the linked library's version.
-An executor runs one call at a time, so two threads that genuinely overlap take one apiece.
-Destroying an executor waits until no call holds it, and asserts in Debug builds that no arena made with it lives.
-
-## Arenas
-
-Every output whose length only the call knows, the embeddings, the states and their offsets, lands in an `arena_t` you pass, and the verb answers views over it without copying.
-`arena_t::make({.executor = executor.handle()})` places it where that executor computes, decided once, and `arena_t::make()` makes host pages for the calling thread.
-Each call rewinds its arena, so the previous call's views die and a steady loop allocates once.
-To keep a result past the next call, pass that call another arena; an arena serves one call at a time, so each deferred call needs its own.
-An arena from a VRAM executor holds device memory, which `describe()` reports as `uform_residency_vram_k` and host code must not read, while `view.data` still hands the rows to another library, such as a USearch VRAM index.
-Views are plain spans that nothing invalidates, so check `describe().host_access` before host code reads one, and copy what you keep instead of holding a span across calls.
-
-```cpp
-auto [arena, arena_status] = uf::arena_t::make({.executor = executor.handle()});
-for (uf::tape_view<char> const batch : batches) {
-    auto [encoded, status] = model.on(executor).text_encode(batch, uf::encode_outputs_t::embeddings_k, uform_scalar_f32_k, arena);
-    consume(encoded.embeddings); // rewinds next iteration
-}
-```
-
-Destroying an arena waits for the calls writing into it, and a call naming an arena that serves another call finishes with `status_code_t::contended_k`.
-An arena never outlives the executor that made it, so declare the executor before the arena and scope exit destroys the arena first, and an arena from `arena_t::make()` lives until it is destroyed.
-
 ## Encoding
 
 One verb per input form, each spelled as in C, and each taking its inputs, the `encode_outputs_t` to keep, a config, and last the arena:
@@ -202,7 +108,7 @@ std::string_view const joined = "first documentthe second";
 std::size_t const offsets[] = {0, 14, 24};
 auto [encoded, status] = model.text_encode({joined, offsets}, uf::encode_outputs_t::states_k, uform_scalar_bf16_k, arena);
 std::span<std::size_t const> const items = encoded.states.offsets(); // item `i` spans rows `items[i]` up to `items[i + 1]`
-uf::written_rows_t const second = encoded.states.item(1);              // the rows of one item
+uf::written_rows_t const second = encoded.states.item(1);            // the rows of one item
 ```
 
 `encode_outputs_t::embeddings_k`, `states_k` and `token_vectors_k` join with `|`, and a surface left out answers an empty view and costs nothing past the final norm.
@@ -291,19 +197,110 @@ The SDK checks every per-item span and tape against the step's items before the 
 `step` answers the pooled embeddings when its config names an arena, and an empty `written_rows_t` otherwise.
 A trainer refers to its mesh, so the mesh outlives every trainer made over it, and `mesh.describe()` answers a `uform_mesh_description_t`.
 
+## Receivers & Deferred Calls
+
+The receiver decides where a verb runs and how it completes, while the verb and its arguments stay the same:
+
+- `model.text_encode(..)` runs on the calling thread.
+- `model.on(executor).text_encode(..)` blocks on the executor, failing `status_code_t::contended_k` while another call holds it.
+- `model.deferred(executor).text_encode(..)` submits the call and answers a `deferred`.
+
+`model<receiver>` writes every verb once for all three: `model_t` owns the model and loads it, while `on` and `deferred` answer a `model_on<completion>` that refers to it and the executor, and `trainer<receiver>` does the same for a trainer.
+A blocking verb answers a `status_t` when it outputs nothing else and an `expected<T>` otherwise, so nothing about asynchrony reaches a caller who never asks for it.
+Each class spells that choice once, as its `deferrable<T>`, which names a `deferred<T>` under a deferred receiver.
+
+```cpp
+uf::deferred<uf::encoded_t> call =
+    model.deferred(executor).text_encode(texts, uf::encode_outputs_t::embeddings_k, uform_scalar_f32_k, arena); // running now
+other_work();
+auto [encoded, status] = call.wait(); // blocks until final; destruction waits too
+```
+
+Any coroutine type awaits a deferred call, with any loop offering `post(void (*)(void*) noexcept, void*)`, so one model encodes on two executors at once:
+
+```cpp
+app::task encode_both(uf::model_t const& model, uf::executor_t const& east_executor, uf::executor_t const& west_executor,
+                      uf::tape_view<char> texts, app::loop& loop) {
+    auto [east_arena, east_arena_status] = uf::arena_t::make({.executor = east_executor.handle()});
+    auto [west_arena, west_arena_status] = uf::arena_t::make({.executor = west_executor.handle()});
+    uf::deferred<uf::encoded_t> east_call = model.deferred(east_executor)
+                                                .text_encode(texts, uf::encode_outputs_t::embeddings_k,
+                                                             uform_scalar_f32_k, east_arena);
+    uf::deferred<uf::encoded_t> west_call = model.deferred(west_executor)
+                                                .text_encode(texts, uf::encode_outputs_t::embeddings_k,
+                                                             uform_scalar_f32_k, west_arena);
+    auto [east_encoded, east_status] = co_await east_call.wait(loop); // both calls were already running
+    auto [west_encoded, west_status] = co_await west_call.wait(loop);
+    if (east_status.failed() || west_status.failed()) co_return;
+    merge(east_encoded, west_encoded);
+}
+```
+
+A `deferred` never moves, since the library writes into it, so it lives on the caller's stack or in the awaiting coroutine's frame.
+`status` answers `status_code_t::deferred_k` until the call is final, then its final status, and `wait()` blocks until then and answers what a blocking call would have.
+`co_await call.wait(loop)` suspends the coroutine and re-polls the status through `loop`, any type with `post(void (*)(void*) noexcept, void*)`, so the awaiter posts two words and allocates nothing, as Rust's waker re-wakes itself.
+The library has no wake-up, so a scheduler runs other posted work between polls, and its own coroutine type owns the frame.
+Destroying an unfinished `deferred` waits for the call.
+
+The tapes, spans, handlers and reports a deferred verb names must outlive the call, which C++ leaves to the caller.
+A deferred call allocates nothing: its outcome and outputs live inside the `deferred` itself.
+A refusal the SDK catches before the call crosses answers a `deferred` that is final from the start.
+The rules every binding shares, such as contention and when the library reads inputs, are in the [C guide](../c/README.md#receivers--deferred-calls).
+
+## Executors
+
+`executor_t::for_ram` spawns host threads, `executor_t::for_vram` opens device streams, and a default-constructed `executor_t` runs every call on the calling thread:
+
+```cpp
+auto [threads, threads_status] = uf::executor_t::for_ram({.threads = 8});         // eight threads, where zero takes 7/8 of the cores less one
+std::int32_t const domains[] = {1};
+auto [numa, numa_status] = uf::executor_t::for_ram({.ram = {.memory_domains = domains, .memory_domains_count = 1}});
+auto [serial, serial_status] = uf::executor_t::for_ram({.cpu_class_ceiling = uform_cpu_class_serial_k});
+auto [capped, capped_status] = uf::executor_t::for_ram({.scratch_limit = 64 << 20}); // 64 MB of scratch per thread, past which calls fail
+std::int32_t const devices[] = {0, 1};
+auto [streams, streams_status] = uf::executor_t::for_vram({.vram = {.devices = devices, .devices_count = 2}});
+uf::executor_t local;                                                   // owns nothing, runs on the calling thread
+
+uf::status_t const drained = threads.drain(uform_mood_spinning_k);     // waits until no call holds it, then keeps spinning
+```
+
+Every factory takes the C argument struct by designator, so a field left out is zero, which the library derives.
+Naming one memory domain spawns the threads near it, while none or several interleave them across the machine.
+`for_vram` opens one stream per device, or adopts the caller's `streams`, one per named device, and the executor destroys them; naming no devices drives every listed device of the first vendor with a known class.
+`uf::gpu_devices(devices)` fills a span of `uform_gpu_device_t` and answers how many GPUs the process can drive, and a device's position there is the ordinal `for_vram` and `load_vram` name it by, while `uf::version_name()` spells the linked library's version.
+Destroying an executor waits until no call holds it, and asserts in Debug builds that no arena made with it lives.
+What an executor owns, and why two overlapping threads take one apiece, is in the [C guide](../c/README.md#executors).
+
+## Arenas
+
+Every output whose length only the call knows, the embeddings, the states and their offsets, lands in an `arena_t` you pass, and the verb answers views over it without copying.
+`arena_t::make({.executor = executor.handle()})` places it where that executor computes, decided once, and `arena_t::make()` makes host pages for the calling thread.
+An arena from a VRAM executor holds device memory, which `describe()` reports as `uform_residency_vram_k` and host code must not read, while `view.data` still hands the rows to another library, such as a USearch VRAM index.
+Views are plain spans that nothing invalidates, so check `describe().host_access` before host code reads one, and copy what you keep instead of holding a span across calls.
+
+```cpp
+auto [arena, arena_status] = uf::arena_t::make({.executor = executor.handle()});
+for (uf::tape_view<char> const batch : batches) {
+    auto [encoded, status] = model.on(executor).text_encode(batch, uf::encode_outputs_t::embeddings_k, uform_scalar_f32_k, arena);
+    consume(encoded.embeddings); // rewinds next iteration
+}
+```
+
+An arena never outlives the executor that made it, so declare the executor before the arena and scope exit destroys the arena first, and an arena from `arena_t::make()` lives until it is destroyed.
+The rewind and one-call-at-a-time rules every binding shares are in the [C guide](../c/README.md#arenas).
+
 ## Errors
 
 Every fallible call answers a `status_t` alone, or an `expected<T>`, a plain pair unpacked as `auto [value, status]`, whose value is default-constructed on failure.
 A `status_t` carries a `status_code_t` and an optional static `note`, so nothing allocates on the failure path.
 Recovery branches on the code, while the note names the broken invariant, step or resource for logs, falling back to the status name.
-A failure the SDK catches before the call crosses the boundary reports the status the library would have used.
+The [C guide](../c/README.md#errors) lists what each status means.
 
 ```cpp
 auto [encoded, status] = model.on(executor).text_encode(texts, uf::encode_outputs_t::embeddings_k, uform_scalar_f32_k, arena);
 if (status == uf::status_code_t::contended_k) retry();
 else if (status.failed()) fmt::println(stderr, "{}", status.note);
 else fmt::println("{} items", encoded.embeddings.written);
-
 ```
 
 `status_code_t` carries the C enumerators' values, and `status_code_t::deferred_k` reaches only `deferred::status`.
@@ -311,6 +308,8 @@ The C name tables, such as `uform_status_name` and `uform_scalar_from_name`, are
 A handler is a `noexcept` callable, so no fault unwinds through the library.
 
 ## Design
+
+The C++ SDK keeps the rules every UForm binding shares, spelled in its own idioms:
 
 - __A thin layer over the C ABI.__
   One header per C header, `types.hpp`, `model.hpp`, `encode.hpp` and `train.hpp`, behind `uform.hpp`; every name is its C name without `uform_`, and every factory takes its C argument struct by designator.
@@ -326,9 +325,9 @@ A handler is a `noexcept` callable, so no fault unwinds through the library.
   A blocking call keeps its outcome and outputs on the stack, a deferred one inside the `deferred` it answers, and awaiting posts two words to the caller's loop, so the SDK allocates nothing on any path.
 - __Suites run against the stub library__, and against the real one with the tiny checkpoint.
 
-| Path | C++ | Rust |
-|---|---|---|
-| Blocking call | 0 | 0 |
-| Refusal before the call | 0 | 1 error |
+| Path                     | C++                                     | Rust                                           |
+| ------------------------ | --------------------------------------- | ---------------------------------------------- |
+| Blocking call            | 0                                       | 0                                              |
+| Refusal before the call  | 0                                       | 1 error                                        |
 | Deferred submit and wait | 0: the `deferred` lives with the caller | 0: the `Deferred` is pinned where it is polled |
-| Each callback | 0 | 0 |
+| Each callback            | 0                                       | 0                                              |
