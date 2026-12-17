@@ -656,7 +656,8 @@ util::expected<encoder_tower_bf16_t> encoder_tower_bf16_t::make(util::gpu_arena_
     auto [scratch, make_scratch_status] = transformer_scratch_t::make(arena, config.block, entry_scalars,
                                                                       config.token_width, numerics, stream);
     if (!make_scratch_status) return result_t::fail(std::move(make_scratch_status));
-    tower.scratch_ = std::make_unique<transformer_scratch_t>(std::move(scratch));
+    tower.scratch_ = util::allocate_unique<transformer_scratch_t>(st::default_allocator_t {}, std::move(scratch));
+    if (!tower.scratch_) return result_t::fail(util::status_code_t::out_of_memory_k, "block scratch allocation failed");
     for (util::u32_t layer_index = 0; layer_index != config.depth; ++layer_index) {
         auto [block, make_block_status] = transformer_block_bf16_t::make(arena, *tower.scratch_, config.block,
                                                                          numerics);

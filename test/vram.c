@@ -512,7 +512,12 @@ static char const* test_mesh_dispatches_as_a_known_class(void) {
         expect_(layout.gpu_class != uform_gpu_class_unknown_k);
         printf("- Mesh: %zu GPUs dispatching as %s\n", layout.gpus_per_host_domain,
                uform_gpu_class_name(layout.gpu_class));
-        // A closed trainer refuses every later step, and a second close does nothing
+        // One step trains on two texts, then a closed trainer refuses every later step and a second
+        // close does nothing
+        char const texts[] = "The quick brown fox jumps over the lazy dogPack my box with five dozen liquor jugs";
+        size_t const offsets[] = {0, 43, sizeof(texts) - 1};
+        uform_modality_t const modalities[] = {uform_modality_text_k, uform_modality_text_k};
+        uform_trainer_step_stats_t stats = {0};
         uform_trainer_t trainer = NULL;
         uform_trainer_init_vram_t init = {
             .trainer = &trainer,
@@ -529,6 +534,16 @@ static char const* test_mesh_dispatches_as_a_known_class(void) {
         init.objective = uform_objective_masked_k;
         uform_trainer_init_vram(&init);
         if (expect_success_at(&outcome, __FILE__, __LINE__)) {
+            uform_trainer_step(&(uform_trainer_step_t) {.trainer = trainer,
+                                                        .executor = box,
+                                                        .outcome = &outcome,
+                                                        .count = 2,
+                                                        .modalities = modalities,
+                                                        .contents = {texts, offsets, uform_scalar_u8_k},
+                                                        .stats = &stats});
+            expect_success_at(&outcome, __FILE__, __LINE__);
+            expect_(stats.step == 1 && isfinite(stats.loss) && stats.loss > 0.0f);
+            printf("- Trained: step %zu, loss %.3f\n", stats.step, stats.loss);
             uform_trainer_close(trainer);
             uform_trainer_step(&(uform_trainer_step_t) {.trainer = trainer, .executor = box, .outcome = &outcome});
             expect_(outcome.status == uform_status_uninitialized_k);

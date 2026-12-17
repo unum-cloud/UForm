@@ -10,8 +10,6 @@
  *  used by every trainer made over the same executor; a trainer without one makes a one-process
  *  mesh of its own. Every option is explicit: the library never reads the environment.
  */
-#include <memory> // `std::unique_ptr` - a handle under construction
-#include <new>    // `std::nothrow`
 
 #include <cuda.h>      // `cuMemcpyHtoD`
 #include <cuda_fp16.h> // `__float2half` - embeddings landing as Float16
@@ -66,7 +64,7 @@ struct trainer_contents_t {
 
     /** A one-process mesh of the trainer's own when the caller named none, declared first so it
      *  dies after the run and the items over it. */
-    std::unique_ptr<uform_mesh_handle_t> owned_mesh;
+    util::allocated_pointer<uform_mesh_handle_t, st::default_allocator_t> owned_mesh;
 
     uform_mesh_t mesh = nullptr;
     ut::trainer_t run;
@@ -82,7 +80,7 @@ struct trainer_contents_t {
 /** What @c uform_trainer_t owns: its contents until it is closed, then the shell that refuses every
  *  later call. */
 struct uform_trainer_handle_t {
-    std::unique_ptr<trainer_contents_t> contents;
+    util::allocated_pointer<trainer_contents_t, st::default_allocator_t> contents;
 
     /** Counts the executor calls naming the trainer, which its close and free wait out; closed by
      *  @c uform_trainer_close , after which they refuse. */
@@ -421,7 +419,8 @@ static void mesh_bootstrap_(uform_mesh_bootstrap_t* arguments, uform_outcome_t* 
         return propagate_error(uform_status_invalid_argument_k, outcome, "The completion names no value"), void();
     if (!drives_vram(arguments->executor))
         return propagate_error(uform_status_device_k, outcome, "The verb needs a VRAM executor"), void();
-    std::unique_ptr<uform_mesh_handle_t> mesh {new (std::nothrow) uform_mesh_handle_t {}};
+    util::allocated_pointer<uform_mesh_handle_t, st::default_allocator_t> mesh =
+        util::allocate_unique<uform_mesh_handle_t>(st::default_allocator_t {});
     if (!mesh) return propagate_error(uform_status_out_of_memory_k, outcome, "Failed to allocate the mesh"), void();
     if (!bootstrap(*mesh, arguments->executor, arguments->options, outcome)) return;
     *arguments->mesh = mesh.release();
@@ -451,10 +450,11 @@ static void trainer_init_vram_(uform_trainer_init_vram_t* arguments, uform_outco
     if (holds_nul(arguments->resume))
         return propagate_error(uform_status_invalid_argument_k, outcome, "The resume path holds a NUL byte"), void();
 
-    std::unique_ptr<trainer_contents_t> held {new (std::nothrow) trainer_contents_t {}};
+    util::allocated_pointer<trainer_contents_t, st::default_allocator_t> held =
+        util::allocate_unique<trainer_contents_t>(st::default_allocator_t {});
     if (!held) return propagate_error(uform_status_out_of_memory_k, outcome, "Failed to allocate the trainer"), void();
     if (!arguments->mesh) {
-        held->owned_mesh.reset(new (std::nothrow) uform_mesh_handle_t {});
+        held->owned_mesh = util::allocate_unique<uform_mesh_handle_t>(st::default_allocator_t {});
         if (!held->owned_mesh)
             return propagate_error(uform_status_out_of_memory_k, outcome, "Failed to allocate the mesh"), void();
         if (!bootstrap(*held->owned_mesh, executor, uform_mesh_options_t {}, outcome)) return;
@@ -482,10 +482,12 @@ static void trainer_init_vram_(uform_trainer_init_vram_t* arguments, uform_outco
     if (st::failed(held->modalities.resize(segments)) || st::failed(held->sides.resize(segments)) ||
         st::failed(held->embeddings.resize(segments * config.hidden * sizeof(f32_t))))
         return propagate_error(uform_status_out_of_memory_k, outcome, "Failed to allocate the step columns"), void();
-    uform_trainer_t const trainer = new (std::nothrow) uform_trainer_handle_t {std::move(held)};
+    util::allocated_pointer<uform_trainer_handle_t, st::default_allocator_t> trainer =
+        util::allocate_unique<uform_trainer_handle_t>(st::default_allocator_t {});
     if (!trainer)
         return propagate_error(uform_status_out_of_memory_k, outcome, "Failed to allocate the trainer"), void();
-    *arguments->trainer = trainer;
+    trainer->contents = std::move(held);
+    *arguments->trainer = trainer.release();
     propagate_error(uform_status_success_k, outcome, nullptr);
 }
 
@@ -679,7 +681,7 @@ UFORM_EXPORT void uform_mesh_free(uform_mesh_t mesh) {
     if (!mesh) return;
     // The mesh holds nothing a close releases, so its close only waits out the calls naming it
     [[maybe_unused]] bool const released = mesh->lifetime.close<floor_waiter_t, floor_atomic_ref>();
-    delete mesh;
+    util::allocated_pointer<uform_mesh_handle_t, st::default_allocator_t> {mesh}.reset();
 }
 
 UFORM_EXPORT void uform_trainer_init_vram(uform_trainer_init_vram_t* arguments) {
@@ -703,7 +705,7 @@ UFORM_EXPORT void uform_trainer_close(uform_trainer_t trainer) {
 UFORM_EXPORT void uform_trainer_free(uform_trainer_t trainer) {
     if (!trainer) return;
     if (trainer->lifetime.close<floor_waiter_t, floor_atomic_ref>()) trainer->contents.reset();
-    delete trainer;
+    util::allocated_pointer<uform_trainer_handle_t, st::default_allocator_t> {trainer}.reset();
 }
 
 } // extern "C"

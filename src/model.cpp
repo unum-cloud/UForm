@@ -12,9 +12,6 @@
  */
 #include <cstring> // `std::memchr` - a NUL inside a checkpoint path
 
-#include <memory> // `std::unique_ptr` - a model under construction
-#include <new>    // `std::nothrow`
-
 #include "encoder_punned.hpp" // `encoder_verbs`, `pick_cpu_variant`, `pick_gpu_variant`
 
 using namespace unum::uform;
@@ -106,12 +103,14 @@ static std::size_t tower_bytes(ue::geometry_t const& geometry, ue::precision_t p
 
 /** Parses the checkpoint @p loaded holds into a model handle in @p precision , its towers still to
  *  be packed; null once @p outcome records why not. */
-static std::unique_ptr<uform_model_handle_t> start_model(util::expected<util::checkpoint_to_load_t> const& loaded,
-                                                         ue::precision_t precision, uform_outcome_t* outcome) noexcept {
+static util::allocated_pointer<uform_model_handle_t, st::default_allocator_t> start_model(
+    util::expected<util::checkpoint_to_load_t> const& loaded, ue::precision_t precision,
+    uform_outcome_t* outcome) noexcept {
     if (!loaded) return propagate_load_failure(loaded.status_, load_stage_t::reading_k, outcome), nullptr;
     auto [geometry, status] = ue::geometry_t::from(*loaded);
     if (!status) return propagate_load_failure(status.status_, load_stage_t::measuring_k, outcome), nullptr;
-    std::unique_ptr<uform_model_handle_t> model {new (std::nothrow) uform_model_handle_t {}};
+    util::allocated_pointer<uform_model_handle_t, st::default_allocator_t> model =
+        util::allocate_unique<uform_model_handle_t>(st::default_allocator_t {});
     if (!model) return propagate_error(uform_status_out_of_memory_k, outcome, "Failed to allocate the model"), nullptr;
     model->geometry = geometry;
     model->precision = precision;
@@ -166,7 +165,8 @@ static void load_ram(uform_model_t* output, uform_executor_t executor, uform_cpu
     encoder_verbs<vendored_residency_t::ram_k> const* const verbs = pick_cpu_variant(cpu_ladder_t {}, ceiling);
     if (!verbs)
         return propagate_error(uform_status_unsupported_k, outcome, "No compiled class fits both ceilings"), void();
-    std::unique_ptr<uform_model_handle_t> model = start_model(loaded, precision, outcome);
+    util::allocated_pointer<uform_model_handle_t, st::default_allocator_t> model = start_model(loaded, precision,
+                                                                                               outcome);
     if (!model) return;
     model->tables = verbs;
     fu::pool_t caller; // a host tower packs on the calling thread
@@ -254,7 +254,8 @@ static void load_vram(uform_model_t* output, uform_executor_t executor, uform_vr
         executor->device);
     if (!named)
         return propagate_error(uform_status_device_k, outcome, "A device the load names is not the executor's"), void();
-    std::unique_ptr<uform_model_handle_t> model = start_model(loaded, precision, outcome);
+    util::allocated_pointer<uform_model_handle_t, st::default_allocator_t> model = start_model(loaded, precision,
+                                                                                               outcome);
     if (!model) return;
     progress_ticks_t ticks {progress, streams};
     bool const packed = visit_vram_residency(
@@ -393,7 +394,7 @@ UFORM_EXPORT void uform_model_close(uform_model_t model) {
 UFORM_EXPORT void uform_model_free(uform_model_t model) {
     if (!model) return;
     if (model->lifetime.close<floor_waiter_t, floor_atomic_ref>()) model->release();
-    delete model;
+    util::allocated_pointer<uform_model_handle_t, st::default_allocator_t> {model}.reset();
 }
 
 } // extern "C"

@@ -70,6 +70,13 @@ void uf::run_holding(call_t call, uform_outcome_t* outcome) {
     run_listed(call);
 }
 
+std::size_t uf::scratch_limit_of(uform_outcome_t const* call) {
+    std::lock_guard<std::mutex> lock(calls.guard);
+    for (call_t const* const running : calls.running)
+        if (running->handles.front() == call) return running->held_executor->scratch_limit;
+    return 0;
+}
+
 void uf::wait_for_calls_using(void const* handle) {
     if (!handle) return;
     auto const names_handle = [=](call_t const& call) {
@@ -127,6 +134,7 @@ void uform_executor_for_ram(uform_executor_for_ram_t* arguments) {
     *arguments->executor = nullptr;
     uform_executor_handle_t* const executor = new (std::nothrow) uform_executor_handle_t {};
     if (reject_if(!executor, uform_status_out_of_memory_k, "The executor could not be allocated", outcome)) return;
+    executor->scratch_limit = arguments->scratch_limit;
     *arguments->executor = executor;
 }
 

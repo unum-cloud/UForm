@@ -57,8 +57,6 @@
 #include <cstddef> // `std::size_t`
 #include <cmath>   // `sqrtf`, `expf`
 
-#include <memory> // `std::unique_ptr` — the blocks' shared scratch
-
 #include <cuda.h> // `cuMemsetD8Async`, `cuMemcpyDtoDAsync`
 
 #include <numkong/tensor.hpp> // `nk::tensor_view`, `nk::tensor_span`, `nk::tensor`
@@ -389,7 +387,7 @@ struct encoder_tower_bf16_t {
 
     /** The transients every block shares; heap-held so the blocks' pointers survive the tower's
      *  moves. */
-    std::unique_ptr<transformer_scratch_t> scratch_ {};
+    util::allocated_pointer<transformer_scratch_t, st::default_allocator_t> scratch_ {};
 
     /** The @c depth transformer blocks, owned in order. */
     st::basic_vector<transformer_block_bf16_t> blocks_ {};

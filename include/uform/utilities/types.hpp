@@ -19,6 +19,7 @@
 #include <bit>             // `std::bit_cast`
 #include <concepts>        // `std::unsigned_integral`
 #include <limits>          // `std::numeric_limits`
+#include <memory>          // `std::unique_ptr`, `std::allocator_traits`, `std::construct_at` - `allocate_unique`
 #include <utility>         // `std::move`, `std::tuple_size`, `std::to_underlying`, `std::cmp_less`
 #include <span>            // `std::span` — byte runs and tape offsets
 #include <new>             // placement `new` — the value an `expected` holds
@@ -71,6 +72,34 @@ using i64_t = std::int64_t;
 
 using f32_t = float;
 using f64_t = double;
+
+template <typename value_type_, typename allocator_type_>
+struct allocator_delete {
+    using allocator_t = typename std::allocator_traits<allocator_type_>::template rebind_alloc<value_type_>;
+    [[no_unique_address]] allocator_t allocator {};
+
+    void operator()(value_type_* pointer) const noexcept {
+        if (!pointer) return;
+        auto owner = allocator;
+        std::destroy_at(pointer);
+        owner.deallocate(pointer, 1);
+    }
+};
+
+template <typename value_type_, typename allocator_type_>
+using allocated_pointer = std::unique_ptr<value_type_, allocator_delete<value_type_, allocator_type_>>;
+
+template <typename value_type_, typename allocator_type_, typename... arguments_types_>
+allocated_pointer<value_type_, allocator_type_> allocate_unique(allocator_type_ const& allocator,
+                                                                arguments_types_&&... arguments) noexcept {
+    static_assert(std::is_nothrow_constructible_v<value_type_, arguments_types_...>,
+                  "construction follows the allocation in noexcept code, so a throw would leak the block");
+    using deleter_t = allocator_delete<value_type_, allocator_type_>;
+    typename deleter_t::allocator_t owner {allocator};
+    auto* pointer = owner.allocate(1);
+    if (pointer) std::construct_at(pointer, std::forward<arguments_types_>(arguments)...);
+    return {pointer, deleter_t {owner}};
+}
 
 /** The rank-tagged view vocabulary over the scalar dtypes — the view type of a dtype and rank
  *  reads, the span type writes, each pointing into memory owned elsewhere and valid while it lives.

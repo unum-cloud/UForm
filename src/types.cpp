@@ -14,8 +14,6 @@
 
 #include <concepts> // `std::same_as` - the Metal stream an arming takes
 #include <iterator> // `std::size` - the GPU vendors
-#include <memory>   // `std::unique_ptr` - a handle under construction
-#include <new>      // `std::nothrow`
 #include <span>     // `std::span` - the devices a VRAM executor names
 #include <utility>  // `std::exchange` - the holds a call's end lets go of
 
@@ -422,7 +420,8 @@ UFORM_EXPORT void uform_executor_for_ram(uform_executor_for_ram_t* arguments) {
     fu::topology_t topology;
     if (fu::status_t const harvested = topology.harvest(); fu::failed(harvested))
         return propagate_error(util::status_from_(harvested), outcome, "Topology discovery failed"), void();
-    std::unique_ptr<uform_executor_handle_t> executor {new (std::nothrow) uform_executor_handle_t {}};
+    util::allocated_pointer<uform_executor_handle_t, st::default_allocator_t> executor =
+        util::allocate_unique<uform_executor_handle_t>(st::default_allocator_t {});
     if (!executor)
         return propagate_error(uform_status_out_of_memory_k, outcome, "Failed to allocate the executor"), void();
     executor->cpu_ceiling = ceiling;
@@ -479,7 +478,8 @@ UFORM_EXPORT void uform_executor_for_vram(uform_executor_for_vram_t* arguments) 
     fu::topology_t topology;
     if (fu::status_t const harvested = topology.harvest(); fu::failed(harvested))
         return propagate_error(util::status_from_(harvested), outcome, "Topology discovery failed"), void();
-    std::unique_ptr<uform_executor_handle_t> executor {new (std::nothrow) uform_executor_handle_t {}};
+    util::allocated_pointer<uform_executor_handle_t, st::default_allocator_t> executor =
+        util::allocate_unique<uform_executor_handle_t>(st::default_allocator_t {});
     if (!executor)
         return propagate_error(uform_status_out_of_memory_k, outcome, "Failed to allocate the executor"), void();
     executor->cpu_ceiling = ceiling;
@@ -550,7 +550,7 @@ UFORM_EXPORT void uform_executor_close(uform_executor_t executor) {
 UFORM_EXPORT void uform_executor_free(uform_executor_t executor) {
     if (!executor) return;
     uform_executor_close(executor);
-    delete executor;
+    util::allocated_pointer<uform_executor_handle_t, st::default_allocator_t> {executor}.reset();
 }
 
 /* Overloads need C++ linkage, which GCC enforces even on static functions inside `extern "C"`. */
@@ -710,12 +710,14 @@ UFORM_EXPORT void uform_arena_init(uform_arena_init_t* arguments) {
                                was_closed ? "The executor was closed" : "The executor holds the most arenas"),
                void();
     }
-    uform_arena_t const arena = new (std::nothrow) uform_arena_handle_t {{}, executor};
+    util::allocated_pointer<uform_arena_handle_t, st::default_allocator_t> arena =
+        util::allocate_unique<uform_arena_handle_t>(st::default_allocator_t {});
     if (!arena) {
         if (executor) leave_executor(*executor);
         return propagate_error(uform_status_out_of_memory_k, outcome, "Failed to allocate the arena"), void();
     }
-    *arguments->arena = arena;
+    arena->executor = executor;
+    *arguments->arena = arena.release();
     propagate_error(uform_status_success_k, outcome, nullptr);
 }
 
@@ -729,7 +731,7 @@ UFORM_EXPORT void uform_arena_free(uform_arena_t arena) {
     if (!arena) return;
     if (arena->lifetime.close<floor_waiter_t, floor_atomic_ref>()) release_arena_memory(*arena);
     if (arena->executor) leave_executor(*arena->executor);
-    delete arena;
+    util::allocated_pointer<uform_arena_handle_t, st::default_allocator_t> {arena}.reset();
 }
 
 UFORM_EXPORT uform_status_t uform_arena_export_open(uform_arena_t arena) {

@@ -35,11 +35,14 @@
 
 #include "uform/uform.h" // every argument structure a call copies
 
-/** What @c uform_executor_t owns: nothing, as each call runs on its caller. */
+/** What @c uform_executor_t owns: no threads, as each call runs on its caller. */
 struct uform_executor_handle_t {
 
     /** Closed by @c uform_executor_close , after which its calls and new arenas refuse. */
     ashvardanian::forkunion::lifetime_t lifetime;
+
+    /** The ceiling on the scratch of one call, zero for none. */
+    std::size_t scratch_limit = 0;
 };
 
 /** What @c uform_arena_t owns: one host buffer, rewound by every call and grown to
@@ -215,6 +218,9 @@ struct call_t {
 /** Runs @p call on the calling thread, listed while it runs so a free of a handle it names waits,
  *  or finishes @p outcome contended while another call holds its executor. */
 void run_holding(call_t call, uform_outcome_t* outcome);
+
+/** The scratch ceiling of the executor the call whose outcome is @p call holds, zero for none. */
+std::size_t scratch_limit_of(uform_outcome_t const* call);
 
 /** Returns once no running call names @p handle. */
 void wait_for_calls_using(void const* handle);
