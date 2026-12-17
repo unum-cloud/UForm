@@ -1656,7 +1656,7 @@ static void test_refusals(void) {
 
     // An enum field outside its enumeration is refused before any work, its outputs left null; a
     // declared scalar no output lands as is unsupported; and a drain checks its mood first
-    encode.arena = arena, encode.completion = (uform_completion_t)7;
+    encode.arena = arena, encode.completion = (uform_completion_t)-1;
     embeddings.data = &outcome;
     uform_text_encode(&encode);
     expect_(outcome.status == uform_status_invalid_argument_k && embeddings.data == NULL);
@@ -1667,7 +1667,25 @@ static void test_refusals(void) {
     uform_text_encode(&encode);
     expect_(outcome.status == uform_status_unsupported_k);
     encode.outputs_scalar = uform_scalar_f32_k;
-    uform_executor_drain(&(uform_executor_drain_t) {.executor = NULL, .outcome = &outcome, .mood = (uform_mood_t)7});
+    uform_executor_drain(&(uform_executor_drain_t) {.executor = NULL, .outcome = &outcome, .mood = (uform_mood_t)-1});
+    expect_(outcome.status == uform_status_invalid_argument_k);
+    uform_model_t unloaded = NULL;
+    uform_model_load_ram_t load = {.model = &unloaded,
+                                   .executor = executor,
+                                   .outcome = &outcome,
+                                   .completion = (uform_completion_t)-1,
+                                   .path = view_of(checkpoint_path),
+                                   .quantization = uform_scalar_bf16_k};
+    uform_model_load_ram(&load);
+    expect_(outcome.status == uform_status_invalid_argument_k && unloaded == NULL);
+    load.completion = uform_completion_blocking_k, load.cpu_class_ceiling = (uform_cpu_class_t)-1;
+    uform_model_load_ram(&load);
+    expect_(outcome.status == uform_status_invalid_argument_k && unloaded == NULL);
+    uform_model_describe(&(uform_model_describe_t) {.model = model,
+                                                    .executor = executor,
+                                                    .outcome = &outcome,
+                                                    .completion = (uform_completion_t)-1,
+                                                    .description = &description});
     expect_(outcome.status == uform_status_invalid_argument_k);
 
     encode.arena = arena, encode.embeddings = NULL, encode.states = NULL;

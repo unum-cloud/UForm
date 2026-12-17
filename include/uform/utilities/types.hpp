@@ -16,9 +16,10 @@
 #include <cstddef> // `std::ptrdiff_t`
 #include <cstdint> // `std::int32_t`, `std::uint32_t`
 
+#include <bit>             // `std::bit_cast`
 #include <concepts>        // `std::unsigned_integral`
 #include <limits>          // `std::numeric_limits`
-#include <utility>         // `std::move`, `std::tuple_size`, `std::tuple_element`, `std::initializer_list`
+#include <utility>         // `std::move`, `std::tuple_size`, `std::to_underlying`, `std::cmp_less`
 #include <span>            // `std::span` — byte runs and tape offsets
 #include <new>             // placement `new` — the value an `expected` holds
 #include <type_traits>     // `std::type_identity_t`, `std::is_trivially_copyable_v`, `std::conditional_t`
@@ -120,6 +121,21 @@ using bytes_view_t = std::span<b8_t const>;
 
 /** A writable run of raw bytes. */
 using bytes_span_t = std::span<b8_t>;
+
+/** @p value as its C caller stored it, which may lie past its enumerators and outside the C++
+ *  enum's range, so reading it this way loads no out-of-range enum. */
+template <typename enum_type_>
+constexpr std::underlying_type_t<enum_type_> stored_enum_value(enum_type_ const& value) noexcept {
+    return std::bit_cast<std::underlying_type_t<enum_type_>>(value);
+}
+
+/** Whether @p value, read as stored, lies outside @b [0,last], which a negative value does even
+ *  where comparing the enums themselves would promote it to a small signed integer. */
+template <typename enum_type_>
+constexpr bool past_last_enumerator(enum_type_ const& value, enum_type_ last) noexcept {
+    std::underlying_type_t<enum_type_> const stored = stored_enum_value(value);
+    return std::cmp_less(stored, 0) || std::cmp_greater(stored, std::to_underlying(last));
+}
 
 /** One raw byte, as the Shared VRAM region spells it in every engine. */
 using byte_t = std::byte;

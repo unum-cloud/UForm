@@ -24,7 +24,7 @@
 #include <memory>           // `std::unique_ptr`
 #include <new>              // `std::nothrow`
 #include <string_view>      // `std::string_view`
-#include <type_traits>      // `std::is_pointer_v`, `std::remove_pointer_t`
+#include <type_traits>      // `std::is_pointer_v`, `std::remove_pointer_t`, `std::underlying_type_t`
 #include <utility>          // `std::move`
 #include <variant>          // `std::variant`
 #include <vector>           // `std::vector`
@@ -179,6 +179,13 @@ inline bool reject_if(bool is_wrong, uform_status_t status, char const* message,
     if (!is_wrong) return false;
     propagate_error(status, outcome, message);
     return true;
+}
+
+/** Refuses a @p completion the enum never names, read as its C caller stored it. */
+inline bool reject_completion(uform_completion_t const& completion, uform_outcome_t* outcome) {
+    auto const stored = std::bit_cast<std::underlying_type_t<uform_completion_t>>(completion);
+    return reject_if(stored != uform_completion_blocking_k && stored != uform_completion_deferred_k,
+                     uform_status_invalid_argument_k, "The completion names no value", outcome);
 }
 
 /** The copied arguments of every verb that names an executor and a completion. */

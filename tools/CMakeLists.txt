@@ -39,4 +39,5 @@ if (UFORM_BUILD_TEST)
         uform_test_tools_eval PROPERTIES FIXTURES_REQUIRED uform_tiny_checkpoint ENVIRONMENT
                                          "UFORM_TEST_CHECKPOINT=${PROJECT_BINARY_DIR}/tiny.safetensors"
     )
+    add_dependencies(uform_test_tools uform_tiny_checkpoint)
 endif ()

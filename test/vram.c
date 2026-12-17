@@ -514,15 +514,20 @@ static char const* test_mesh_dispatches_as_a_known_class(void) {
                uform_gpu_class_name(layout.gpu_class));
         // A closed trainer refuses every later step, and a second close does nothing
         uform_trainer_t trainer = NULL;
-        uform_trainer_init_vram(&(uform_trainer_init_vram_t) {
+        uform_trainer_init_vram_t init = {
             .trainer = &trainer,
             .executor = box,
             .outcome = &outcome,
             .depth = 2,
             .hidden = 128,
             .batch = {.max_rows_per_device = 2, .max_segments_per_device = 4, .max_columns_per_row = 64},
+            .objective = (uform_objective_t)-1,
             .schedule = {.steps = 1},
-            .mesh = mesh});
+            .mesh = mesh};
+        uform_trainer_init_vram(&init);
+        expect_(outcome.status == uform_status_invalid_argument_k && trainer == NULL);
+        init.objective = uform_objective_masked_k;
+        uform_trainer_init_vram(&init);
         if (expect_success_at(&outcome, __FILE__, __LINE__)) {
             uform_trainer_close(trainer);
             uform_trainer_step(&(uform_trainer_step_t) {.trainer = trainer, .executor = box, .outcome = &outcome});
@@ -553,12 +558,17 @@ static void test_model_loads_on_every_listed_ordinal(uform_bytes_view_t path) {
         uform_executor_for_vram(
             &(uform_executor_for_vram_t) {.executor = &single, .outcome = &outcome, .vram = {&ordinal, 1}});
         expect_success_at(&outcome, __FILE__, __LINE__);
-        uform_model_load_vram(&(uform_model_load_vram_t) {.model = &replica,
-                                                          .executor = single,
-                                                          .outcome = &outcome,
-                                                          .path = path,
-                                                          .vram = {&ordinal, 1},
-                                                          .quantization = uform_scalar_bf16_k});
+        uform_model_load_vram_t load = {.model = &replica,
+                                        .executor = single,
+                                        .outcome = &outcome,
+                                        .path = path,
+                                        .vram = {&ordinal, 1},
+                                        .gpu_class_ceiling = (uform_gpu_class_t)-1,
+                                        .quantization = uform_scalar_bf16_k};
+        uform_model_load_vram(&load);
+        expect_(outcome.status == uform_status_invalid_argument_k && replica == NULL);
+        load.gpu_class_ceiling = uform_gpu_class_unknown_k;
+        uform_model_load_vram(&load);
         expect_success_at(&outcome, __FILE__, __LINE__);
         uform_model_free(replica);
         uform_executor_free(single);

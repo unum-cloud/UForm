@@ -360,12 +360,12 @@ static void release_device_chunks(executor_type_& gpus, chunked_arena_t& memory)
 /** Lets go of an arena of @p executor , releasing the executor under its claim, as a close does, if
  *  it was the last arena of a closed one. */
 static void leave_executor(uform_executor_handle_t& executor) noexcept {
-    if (!executor.lifetime.leave_child()) return;
+    if (!executor.lifetime.leave_child<floor_waiter_t, floor_atomic_ref>()) return;
     take_idle_claim(executor);
     executor.release();
     fu::standard_atomic_ref<call_claim_t> {executor.holding_call.claim}.store(call_claim_t::free_k,
                                                                               std::memory_order_release);
-    executor.lifetime.settle();
+    executor.lifetime.settle<floor_waiter_t, floor_atomic_ref>();
 }
 
 /** Frees the memory of @p arena , host pages or its executor's device memory, leaving the shell. */
@@ -461,8 +461,9 @@ UFORM_EXPORT void uform_executor_for_vram(uform_executor_for_vram_t* arguments) 
         return propagate_error(pick_status.status_, outcome, "No compiled class fits the ceiling"), void();
     if (!gpu_runtime().devices_count)
         return propagate_error(uform_status_device_k, outcome, "No GPU this build drives answers"), void();
-    uform_gpu_class_t const gpu_class_ceiling = arguments->gpu_class_ceiling;
-    if (gpu_class_ceiling != uform_gpu_class_unknown_k && !listed_in(gpu_classes_k, gpu_class_ceiling))
+    uform_gpu_class_t const& gpu_class_ceiling = arguments->gpu_class_ceiling;
+    if (util::stored_enum_value(gpu_class_ceiling) != uform_gpu_class_unknown_k &&
+        !listed_in(gpu_classes_k, gpu_class_ceiling))
         return propagate_error(uform_status_invalid_argument_k, outcome, "No GPU class has that value"), void();
     util::per_gpu_array<util::i32_t> every;
     if (!requested.devices_count) every_known_gpu(every, gpu_class_ceiling);
@@ -507,7 +508,7 @@ UFORM_EXPORT void uform_executor_for_vram(uform_executor_for_vram_t* arguments) 
 
 UFORM_EXPORT void uform_executor_drain(uform_executor_drain_t* arguments) {
     uform_outcome_t* const outcome = arguments->outcome;
-    if (arguments->mood != uform_mood_parked_k && arguments->mood != uform_mood_spinning_k)
+    if (util::past_last_enumerator(arguments->mood, uform_mood_spinning_k))
         return propagate_error(uform_status_invalid_argument_k, outcome, "The mood names no value"), void();
     // A null executor runs every call inline, so nothing waits behind it
     if (!arguments->executor) return propagate_error(uform_status_success_k, outcome, nullptr), void();
@@ -535,12 +536,12 @@ UFORM_EXPORT void uform_executor_drain(uform_executor_drain_t* arguments) {
 
 UFORM_EXPORT void uform_executor_close(uform_executor_t executor) {
     if (!executor) return;
-    bool const releases = executor->lifetime.close();
+    bool const releases = executor->lifetime.close<floor_waiter_t, floor_atomic_ref>();
     // Later calls take the claim, read the executor closed and give it back
     take_idle_claim(*executor);
     if (releases) {
         executor->release();
-        executor->lifetime.settle();
+        executor->lifetime.settle<floor_waiter_t, floor_atomic_ref>();
     }
     fu::standard_atomic_ref<call_claim_t> {executor->holding_call.claim}.store(call_claim_t::free_k,
                                                                                std::memory_order_release);
@@ -703,10 +704,10 @@ UFORM_EXPORT void uform_arena_init(uform_arena_init_t* arguments) {
     // A VRAM executor lands outputs on its first stream's device, any other on the host
     uform_executor_t const executor = arguments->executor;
     // The executor counts the arena, so its release waits for the arena's free
-    if (executor && !executor->lifetime.enter_child()) {
-        bool const closed = executor->lifetime.closed();
-        return propagate_error(closed ? uform_status_uninitialized_k : uform_status_overflow_k, outcome,
-                               closed ? "The executor was closed" : "The executor holds the most arenas"),
+    if (executor && !executor->lifetime.enter_child<floor_waiter_t, floor_atomic_ref>()) {
+        bool const was_closed = closed(executor->lifetime);
+        return propagate_error(was_closed ? uform_status_uninitialized_k : uform_status_overflow_k, outcome,
+                               was_closed ? "The executor was closed" : "The executor holds the most arenas"),
                void();
     }
     uform_arena_t const arena = new (std::nothrow) uform_arena_handle_t {{}, executor};
@@ -719,20 +720,20 @@ UFORM_EXPORT void uform_arena_init(uform_arena_init_t* arguments) {
 }
 
 UFORM_EXPORT void uform_arena_close(uform_arena_t arena) {
-    if (!arena || !arena->lifetime.close()) return;
+    if (!arena || !arena->lifetime.close<floor_waiter_t, floor_atomic_ref>()) return;
     release_arena_memory(*arena);
-    arena->lifetime.settle();
+    arena->lifetime.settle<floor_waiter_t, floor_atomic_ref>();
 }
 
 UFORM_EXPORT void uform_arena_free(uform_arena_t arena) {
     if (!arena) return;
-    if (arena->lifetime.close()) release_arena_memory(*arena);
+    if (arena->lifetime.close<floor_waiter_t, floor_atomic_ref>()) release_arena_memory(*arena);
     if (arena->executor) leave_executor(*arena->executor);
     delete arena;
 }
 
 UFORM_EXPORT uform_status_t uform_arena_export_open(uform_arena_t arena) {
-    if (!arena || arena->lifetime.closed()) return uform_status_uninitialized_k;
+    if (!arena || closed(arena->lifetime)) return uform_status_uninitialized_k;
     fu::standard_atomic_ref<util::u32_t> exports {arena->exports};
     util::u32_t open = exports.load();
     do
@@ -787,7 +788,7 @@ UFORM_EXPORT void uform_arena_describe(uform_arena_describe_t* arguments) {
 #pragma region Names
 
 UFORM_EXPORT char const* uform_status_name(uform_status_t status) {
-    switch (status) {
+    switch (util::stored_enum_value(status)) {
     case uform_status_success_k: return "success";
     case uform_status_deferred_k: return "deferred";
     case uform_status_out_of_memory_k: return "out-of-memory";
@@ -821,7 +822,7 @@ UFORM_EXPORT uform_status_t uform_status_from_name(uform_bytes_view_t name, ufor
 }
 
 UFORM_EXPORT char const* uform_scalar_name(uform_scalar_t scalar) {
-    switch (scalar) {
+    switch (util::stored_enum_value(scalar)) {
     case uform_scalar_unknown_k: return "unknown";
     case uform_scalar_f64_k: return "f64";
     case uform_scalar_f32_k: return "f32";
@@ -851,7 +852,7 @@ UFORM_EXPORT uform_status_t uform_scalar_from_name(uform_bytes_view_t name, ufor
 }
 
 UFORM_EXPORT char const* uform_mood_name(uform_mood_t mood) {
-    switch (mood) {
+    switch (util::stored_enum_value(mood)) {
     case uform_mood_parked_k: return "parked";
     case uform_mood_spinning_k: return "spinning";
     }
@@ -863,7 +864,7 @@ UFORM_EXPORT uform_status_t uform_mood_from_name(uform_bytes_view_t name, uform_
 }
 
 UFORM_EXPORT char const* uform_cpu_class_name(uform_cpu_class_t cpu_class) {
-    switch (cpu_class) {
+    switch (util::stored_enum_value(cpu_class)) {
     case uform_cpu_class_unknown_k: return "unknown";
     case uform_cpu_class_serial_k: return "serial";
     case uform_cpu_class_intel_haswell_k: return "intel-haswell";
@@ -895,7 +896,7 @@ UFORM_EXPORT uform_status_t uform_cpu_class_from_name(uform_bytes_view_t name, u
 }
 
 UFORM_EXPORT char const* uform_gpu_class_name(uform_gpu_class_t gpu_class) {
-    switch (gpu_class) {
+    switch (util::stored_enum_value(gpu_class)) {
     case uform_gpu_class_unknown_k: return "unknown";
     case uform_gpu_class_nvidia_ampere_k: return "nvidia-ampere";
     case uform_gpu_class_nvidia_ada_k: return "nvidia-ada";
@@ -920,7 +921,7 @@ UFORM_EXPORT uform_status_t uform_gpu_class_from_name(uform_bytes_view_t name, u
 }
 
 UFORM_EXPORT char const* uform_gpu_vendor_name(uform_gpu_vendor_t vendor) {
-    switch (vendor) {
+    switch (util::stored_enum_value(vendor)) {
     case uform_gpu_vendor_unknown_k: return "unknown";
     case uform_gpu_vendor_nvidia_k: return "nvidia";
     case uform_gpu_vendor_amd_k: return "amd";
@@ -930,7 +931,7 @@ UFORM_EXPORT char const* uform_gpu_vendor_name(uform_gpu_vendor_t vendor) {
 }
 
 UFORM_EXPORT char const* uform_host_access_name(uform_host_access_t host_access) {
-    switch (host_access) {
+    switch (util::stored_enum_value(host_access)) {
     case uform_host_access_refused_k: return "refused";
     case uform_host_access_readable_k: return "readable";
     }
@@ -938,7 +939,7 @@ UFORM_EXPORT char const* uform_host_access_name(uform_host_access_t host_access)
 }
 
 UFORM_EXPORT char const* uform_residency_name(uform_residency_t residency) {
-    switch (residency) {
+    switch (util::stored_enum_value(residency)) {
     case uform_residency_unknown_k: return "unknown";
     case uform_residency_ram_k: return "ram";
     case uform_residency_vram_k: return "vram";
@@ -947,7 +948,7 @@ UFORM_EXPORT char const* uform_residency_name(uform_residency_t residency) {
 }
 
 UFORM_EXPORT char const* uform_modality_name(uform_modality_t modality) {
-    switch (modality) {
+    switch (util::stored_enum_value(modality)) {
     case uform_modality_text_k: return "text";
     case uform_modality_image_k: return "image";
     case uform_modality_video_k: return "video";
@@ -963,7 +964,7 @@ UFORM_EXPORT uform_status_t uform_modality_from_name(uform_bytes_view_t name, uf
 }
 
 UFORM_EXPORT char const* uform_objective_name(uform_objective_t objective) {
-    switch (objective) {
+    switch (util::stored_enum_value(objective)) {
     case uform_objective_masked_k: return "masked";
     case uform_objective_contrastive_k: return "contrastive";
     case uform_objective_joint_k: return "joint";
@@ -978,7 +979,7 @@ UFORM_EXPORT uform_status_t uform_objective_from_name(uform_bytes_view_t name, u
 }
 
 UFORM_EXPORT char const* uform_negatives_name(uform_negatives_t negatives) {
-    switch (negatives) {
+    switch (util::stored_enum_value(negatives)) {
     case uform_negatives_ambient_k: return "ambient";
     case uform_negatives_named_k: return "named";
     }
@@ -991,7 +992,7 @@ UFORM_EXPORT uform_status_t uform_negatives_from_name(uform_bytes_view_t name, u
 }
 
 UFORM_EXPORT char const* uform_multimem_tier_name(uform_multimem_tier_t tier) {
-    switch (tier) {
+    switch (util::stored_enum_value(tier)) {
     case uform_multimem_tier_switch_reduced_k: return "switch-reduced";
     case uform_multimem_tier_peer_read_k: return "peer-read";
     }
@@ -1004,7 +1005,7 @@ UFORM_EXPORT uform_status_t uform_multimem_tier_from_name(uform_bytes_view_t nam
 }
 
 UFORM_EXPORT char const* uform_pair_loss_form_name(uform_pair_loss_form_t form) {
-    switch (form) {
+    switch (util::stored_enum_value(form)) {
     case uform_pair_loss_form_derived_k: return "derived";
     case uform_pair_loss_form_balanced_k: return "balanced";
     case uform_pair_loss_form_ranked_k: return "ranked";
@@ -1021,7 +1022,7 @@ UFORM_EXPORT uform_status_t uform_pair_loss_form_from_name(uform_bytes_view_t na
 }
 
 UFORM_EXPORT char const* uform_late_interaction_side_name(uform_late_interaction_side_t side) {
-    switch (side) {
+    switch (util::stored_enum_value(side)) {
     case uform_late_interaction_side_none_k: return "none";
     case uform_late_interaction_side_query_k: return "query";
     case uform_late_interaction_side_document_k: return "document";

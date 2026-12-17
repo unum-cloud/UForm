@@ -56,10 +56,7 @@ static bool reject_call(arguments_ const& arguments, uform_tape_view_t tape, ufo
                         uform_outcome_t* outcome) {
     if (reject_if(missing(arguments.model), uform_status_uninitialized_k, "The model is null or closed", outcome))
         return true;
-    if (reject_if(
-            arguments.completion != uform_completion_blocking_k && arguments.completion != uform_completion_deferred_k,
-            uform_status_invalid_argument_k, "The completion names no value", outcome))
-        return true;
+    if (reject_completion(arguments.completion, outcome)) return true;
     if (reject_if(!names_scalar(arguments.outputs_scalar), uform_status_invalid_argument_k,
                   "The outputs scalar names no value", outcome))
         return true;

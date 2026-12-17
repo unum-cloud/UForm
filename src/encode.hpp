@@ -465,12 +465,14 @@ requested_t requested_of(arguments_type_ const& arguments) noexcept {
  *  leaves them null. */
 template <typename arguments_type_>
 void clear_outputs(arguments_type_& arguments) noexcept {
-    requested_t const requested = requested_of(arguments);
-    if (requested.embeddings) *requested.embeddings = {};
-    if (requested.states) *requested.states = {};
-    if (requested.token_vectors) *requested.token_vectors = {};
-    if constexpr (a_choice_call<arguments_type_>)
+    if constexpr (a_choice_call<arguments_type_>) {
         if (arguments.probabilities) *arguments.probabilities = {};
+    }
+    else {
+        if (arguments.embeddings) *arguments.embeddings = {};
+        if (arguments.states) *arguments.states = {};
+        if (arguments.token_vectors) *arguments.token_vectors = {};
+    }
     if (arguments.stats) *arguments.stats = {};
 }
 
@@ -480,7 +482,8 @@ inline failure_t validate_tape(uform_tape_view_t const& tape, std::size_t count,
     if (!tape.offsets || (!tape.data && count && tape.offsets[count] != tape.offsets[0]))
         return {uform_status_invalid_argument_k, "The tape must name its storage and offsets"};
     if (!offsets_ascend(tape, count)) return {uform_status_invalid_argument_k, "A tape's offsets descend"};
-    if (tape.scalar != element) return {uform_status_unsupported_layout_k, "The tape holds another scalar"};
+    if (util::stored_enum_value(tape.scalar) != element)
+        return {uform_status_unsupported_layout_k, "The tape holds another scalar"};
     return {};
 }
 
@@ -504,8 +507,12 @@ failure_t validate_call(arguments_type_ const& arguments, uform_tape_view_t cons
                         uform_scalar_t element) noexcept {
     if (!arguments.model) return {uform_status_uninitialized_k, "The model is null or closed"};
     // The router runs a completion it cannot name as a blocking one, so the body refuses it
-    if (arguments.completion != uform_completion_blocking_k && arguments.completion != uform_completion_deferred_k)
+    if (util::past_last_enumerator(arguments.completion, uform_completion_deferred_k))
         return {uform_status_invalid_argument_k, "The completion names no value"};
+    // A value the enum never names is malformed; a named one no output lands as is unsupported
+    if constexpr (!a_choice_call<arguments_type_>)
+        if (!listed_in(scalars_k, arguments.outputs_scalar))
+            return {uform_status_invalid_argument_k, "The outputs scalar names no value"};
     requested_t const requested = requested_of(arguments);
     if constexpr (a_choice_call<arguments_type_>) {
         if (failure_t const refused = validate_choices(arguments); refused.message) return refused;
@@ -514,9 +521,6 @@ failure_t validate_call(arguments_type_ const& arguments, uform_tape_view_t cons
         return {uform_status_invalid_argument_k, "Name the embeddings, the states or the token vectors"};
     if (requested.token_vectors && !arguments.model->geometry.token_width)
         return {uform_status_unsupported_k, "The model has no token head"};
-    // A value the enum never names is malformed; a named one no output lands as is unsupported
-    if (!listed_in(scalars_k, requested.scalar))
-        return {uform_status_invalid_argument_k, "The outputs scalar names no value"};
     if (!output_bytes(requested.scalar)) return {uform_status_unsupported_k, "Outputs land as f32, f16 or bf16 only"};
     return validate_tape(tape, arguments.count, element);
 }

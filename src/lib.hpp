@@ -29,7 +29,8 @@
 #include <array>            // `std::array` - the handles a call names
 #include <initializer_list> // `std::initializer_list` - the inputs a call checks against its arena
 #include <limits>           // `std::numeric_limits` - the overflow guard of a typed allocation
-#include <type_traits>      // `std::is_trivially_copyable_v`
+#include <type_traits>      // `std::is_trivially_copyable_v`, `std::underlying_type_t`
+#include <utility>          // `std::to_underlying`
 #include <variant>          // `std::variant` - the executor's kind, the arena's residency, a deferred call
 
 #include <forkunion/atomics.hpp>      // `fu::standard_atomic_ref` & kin - the classes' atomic references
@@ -157,11 +158,11 @@ inline constexpr uform_scalar_t scalars_k[] {
     uform_scalar_i4x2_k,    uform_scalar_i32_k,  uform_scalar_u8_k,   uform_scalar_u4x2_k, uform_scalar_u1x8_k,
 };
 
-/** Whether @p table lists @p value. */
+/** Whether @p table lists @p value, read as its C caller stored it. */
 template <typename value_type_, std::size_t count_>
-constexpr bool listed_in(value_type_ const (&table)[count_], value_type_ value) noexcept {
+constexpr bool listed_in(value_type_ const (&table)[count_], value_type_ const& value) noexcept {
     for (value_type_ const listed : table)
-        if (listed == value) return true;
+        if (std::to_underlying(listed) == util::stored_enum_value(value)) return true;
     return false;
 }
 
@@ -488,7 +489,7 @@ constexpr fu::capabilities_t forkunion_capabilities_of(cpu_class_t cpu_class) no
 
 /** The C enum's class as the engine names it; @c uform_cpu_class_unknown_k derives nothing, so
  *  it names the serial floor. */
-constexpr cpu_class_t cpu_class_of(uform_cpu_class_t cpu_class) noexcept {
+constexpr cpu_class_t cpu_class_of(uform_cpu_class_t const& cpu_class) noexcept {
     if (!listed_in(cpu_classes_k, cpu_class)) return cpu_class_t::serial_k;
     return static_cast<cpu_class_t>(cpu_class);
 }
@@ -535,6 +536,16 @@ using cpu_ladder_t =
                cpu_class_t::wasm32_v128_k, cpu_class_t::serial_k>;
 inline constexpr cpu_class_t cpu_ladder_floor_k = cpu_class_t::serial_k;
 #endif
+
+/** The waiter and the reference every handle's lifetime goes through, the floor class's: the C
+ *  layer is compiled once for every machine, while ForkUnion's defaults pick the newest class the
+ *  toolchain can build, whether or not this CPU runs it. */
+using floor_waiter_t = waiter_of<cpu_ladder_floor_k>;
+template <typename value_type_>
+using floor_atomic_ref = typename atomic_ref_for_cpu_class<cpu_ladder_floor_k>::template type<value_type_>;
+
+/** Whether the handle owning @p lifetime is closed. */
+inline bool closed(fu::lifetime_t& lifetime) noexcept { return lifetime.closed<floor_atomic_ref>(); }
 
 /** The NVIDIA classes newest first, Ampere the floor; Rubin compiles no unit, so its devices
  *  pick Blackwell. */
@@ -635,8 +646,8 @@ constexpr bool cpu_class_compiled(cpu_class_t cpu_class) noexcept {
  *  and drops them where the kernel refuses. A value no class takes is an invalid argument, and a
  *  ceiling no compiled class fits, like one below a monoversioned build's masks, is unsupported,
  *  while one above the machine answers the machine's own masks. */
-inline util::expected<cpu_ceiling_t> pick_cpu_ceiling(uform_cpu_class_t ceiling) noexcept {
-    if (ceiling != uform_cpu_class_unknown_k && !listed_in(cpu_classes_k, ceiling))
+inline util::expected<cpu_ceiling_t> pick_cpu_ceiling(uform_cpu_class_t const& ceiling) noexcept {
+    if (util::stored_enum_value(ceiling) != uform_cpu_class_unknown_k && !listed_in(cpu_classes_k, ceiling))
         return util::expected<cpu_ceiling_t>::fail(util::status_code_t::invalid_argument_k,
                                                    "No CPU class has that value");
     cpu_ceiling_t picked;
@@ -1208,11 +1219,12 @@ class lifetime_call_t {
     fu::lifetime_t* lifetime_;
 
   public:
-    explicit lifetime_call_t(fu::lifetime_t& lifetime) noexcept : lifetime_(lifetime.enter() ? &lifetime : nullptr) {}
+    explicit lifetime_call_t(fu::lifetime_t& lifetime) noexcept
+        : lifetime_(lifetime.enter<floor_waiter_t, floor_atomic_ref>() ? &lifetime : nullptr) {}
     lifetime_call_t(lifetime_call_t const&) = delete;
     lifetime_call_t& operator=(lifetime_call_t const&) = delete;
     ~lifetime_call_t() noexcept {
-        if (lifetime_) lifetime_->leave();
+        if (lifetime_) lifetime_->leave<floor_waiter_t, floor_atomic_ref>();
     }
 
     /** Whether the handle was open, so the call may go on. */
@@ -1298,12 +1310,12 @@ uform_arena_t arena_of(call_type_ const& call) noexcept {
 /** Leaves every lifetime @ref raise_named_calls entered, on any thread, a stream callback's too. */
 inline void lower_named_calls(std::array<fu::lifetime_t*, 4> const& named) noexcept {
     for (fu::lifetime_t* const lifetime : named)
-        if (lifetime) lifetime->leave();
+        if (lifetime) lifetime->leave<floor_waiter_t, floor_atomic_ref>();
 }
 
 /** Enters @p lifetime into the first empty entry of @p named , answering false once closed. */
 inline bool enter_named(fu::lifetime_t& lifetime, std::array<fu::lifetime_t*, 4>& named) noexcept {
-    if (!lifetime.enter()) return false;
+    if (!lifetime.enter<floor_waiter_t, floor_atomic_ref>()) return false;
     std::size_t position = 0;
     while (named[position]) ++position;
     named[position] = &lifetime;
@@ -1331,11 +1343,11 @@ bool raise_named_calls(call_type_ const& call, std::array<fu::lifetime_t*, 4>& n
 template <typename call_type_>
 call_type_ without_closed_handles(call_type_ call) noexcept {
     if constexpr (a_model_naming_call<call_type_>)
-        if (call.model && call.model->lifetime.closed()) call.model = nullptr;
+        if (call.model && closed(call.model->lifetime)) call.model = nullptr;
     if constexpr (a_trainer_naming_call<call_type_>)
-        if (call.trainer && call.trainer->lifetime.closed()) call.trainer = nullptr;
+        if (call.trainer && closed(call.trainer->lifetime)) call.trainer = nullptr;
     if constexpr (an_arena_naming_call<call_type_>)
-        if (call.arena && call.arena->lifetime.closed()) call.arena = nullptr;
+        if (call.arena && closed(call.arena->lifetime)) call.arena = nullptr;
     return call;
 }
 
@@ -1398,7 +1410,7 @@ void route(call_type_* call) noexcept {
     holding_call_t& holding = executor->holding_call;
     if (!take_call_claim(*executor))
         return propagate_error(uform_status_contended_k, outcome, "Another call holds the executor"), void();
-    if (executor->lifetime.closed()) {
+    if (closed(executor->lifetime)) {
         fu::standard_atomic_ref<call_claim_t> {holding.claim}.store(call_claim_t::free_k, std::memory_order_release);
         return propagate_error(uform_status_uninitialized_k, outcome, "The executor was closed"), void();
     }
@@ -1420,7 +1432,7 @@ void route(call_type_* call) noexcept {
     holding.arena = arena;
     publish_deferred(outcome); // before the body or the dispatch, never after
     // A call its stream finishes may be final, and its structure freed, once it is handed over
-    uform_completion_t const completion = call->completion;
+    std::underlying_type_t<uform_completion_t> const completion = util::stored_enum_value(call->completion);
     if (completion != uform_completion_deferred_k || !delegates(*executor)) {
         fu::standard_atomic_ref<util::u64_t>(holding.body_thread)
             .store(fu::current_thread_id(), std::memory_order_relaxed);

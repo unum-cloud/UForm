@@ -72,6 +72,7 @@ void uform_model_load_ram(uform_model_load_ram_t* arguments) {
     if (reject_if(!arguments->model, uform_status_invalid_argument_k, "The model output must not be null", outcome))
         return;
     *arguments->model = nullptr;
+    if (reject_completion(arguments->completion, outcome)) return;
     if (reject_quantization(arguments->quantization, outcome) || reject_ceiling(arguments->cpu_class_ceiling, outcome))
         return;
     if (reject_if(!arguments->path.data || !arguments->path.length, uform_status_invalid_argument_k,
@@ -91,6 +92,7 @@ void uform_model_load_ram_buffer(uform_model_load_ram_buffer_t* arguments) {
     if (reject_if(!arguments->model, uform_status_invalid_argument_k, "The model output must not be null", outcome))
         return;
     *arguments->model = nullptr;
+    if (reject_completion(arguments->completion, outcome)) return;
     if (reject_quantization(arguments->quantization, outcome) || reject_ceiling(arguments->cpu_class_ceiling, outcome))
         return;
     if (reject_if(!arguments->buffer.data || !arguments->buffer.length, uform_status_invalid_argument_k,
@@ -118,6 +120,7 @@ void uform_model_describe(uform_model_describe_t* arguments) {
     deferred_outcome_t outcome(arguments->outcome);
     if (reject_if(missing(arguments->model), uform_status_uninitialized_k, "The model is null or closed", outcome))
         return;
+    if (reject_completion(arguments->completion, outcome)) return;
     if (reject_if(!arguments->description, uform_status_invalid_argument_k, "The description must not be null",
                   outcome))
         return;
