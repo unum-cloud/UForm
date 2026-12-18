@@ -831,7 +831,7 @@ util::expected_t transformer_block_bf16_t::backward(util::f32r2_view_t output_gr
         staged = util::launch_kernel(&transformer_zero_gaps_kernel_,
                                      dim3 {static_cast<util::u32_t>(segment_lengths.extent(0)), 1u, 1u}, block_shape,
                                      stream, hidden_products, segment_offsets, segment_lengths);
-    if (staged) staged = pack_keys_values_(segment_offsets, segment_lengths, stream);
+    // The keys and values stay packed from the paired forward, as only a forward writes them.
     if (staged)
         staged = util::numkong_result(
             numerics_.attend_gradients_bf16(
