@@ -43,8 +43,8 @@ static bool parse_fabric_handle_(sz::string_view_t token, CUmemFabricHandle& han
 
 /**
  *  @brief Peer-read sibling of @c multimem_barrier_switch_kernel_ for the no-multicast tier: lane 0
- *      adds into every member's counter through the symmetric range, then spins on its own, and
- *      self-advances its round.
+ *      stores its next round into its own arrival flag of every member's replica, spins until every
+ *      arrival flag of its own replica reached that round, and self-advances its round.
  *
  *  Traps once the spin outlasts @c member.wait_nanoseconds .
  *
@@ -52,15 +52,18 @@ static bool parse_fabric_handle_(sz::string_view_t token, CUmemFabricHandle& han
  */
 static __global__ void multimem_barrier_peer_kernel_(util::multimem_member_t member) {
     if (threadIdx.x != 0u) return;
-    util::u32_t const target = *member.round + member.member_count;
+    // PCIe peers may lack native atomics, so a member stores its round into its own flag instead.
+    util::u32_t const target = *member.round + 1u;
     for (util::u32_t peer = 0; peer != member.member_count; ++peer) {
-        util::u32_t* flag = member.peer_flag(peer);
-        asm volatile("red.release.sys.global.add.u32 [%0], %1;" : : "l"(flag), "r"(1u) : "memory");
+        util::u32_t* arrival = member.peer_flag(peer) + 2u + member.member_index;
+        asm volatile("st.release.sys.global.u32 [%0], %1;" : : "l"(arrival), "r"(target) : "memory");
     }
     util::u64_t const deadline = util::global_nanoseconds() + member.wait_nanoseconds;
-    while (util::multimem_load_acquire_(member.own_flag()) < target)
-        if (util::global_nanoseconds() > deadline)
-            util::trap_with(member.fault, util::gpu_fault_code_t::barrier_deadline_k, member.member_index, target, 0u);
+    for (util::u32_t peer = 0; peer != member.member_count; ++peer)
+        while (util::multimem_load_acquire_(member.own_flag() + 2u + peer) < target)
+            if (util::global_nanoseconds() > deadline)
+                util::trap_with(member.fault, util::gpu_fault_code_t::barrier_deadline_k, member.member_index, target,
+                                0u);
     __threadfence_system();
     *member.round = target; // Self-advance: only this member's own kernels ever read its round.
 }
@@ -381,9 +384,10 @@ util::expected<util::multimem_domain_t> util::multimem_domain_t::make(util::mesh
     domain.member_offset_ = member_offset;
     domain.wait_nanoseconds_ = static_cast<util::u64_t>(timeout_seconds * 1e9);
     domain.faults_ = topology.faults();
-    // Replica layout: [payload f32×N | flag u32 | round u32], regions cache-line aligned. Each member's
-    // round scalar lives in its own replica, self-advanced by its barrier kernels.
-    std::size_t const replica_bytes = domain.flag_offset_() + 2 * sizeof(util::u32_t);
+    // Replica layout: [payload f32 × N | flag u32 | round u32 | arrival u32 × members], regions
+    // cache-line aligned, each member's round in its own replica, advanced only by its barriers.
+    std::size_t const counters_bytes = (2 + member_count) * sizeof(util::u32_t);
+    std::size_t const replica_bytes = domain.flag_offset_() + counters_bytes;
 
     if (util::expected_t reached = util::peers_reach_each_other(local_devices); !reached)
         return result_t::fail(std::move(reached));
@@ -517,7 +521,7 @@ util::expected<util::multimem_domain_t> util::multimem_domain_t::make(util::mesh
         util::u32_t const member = member_offset + static_cast<util::u32_t>(local);
         CUdeviceptr const counters = domain.replicas_.base() + member * domain.replicas_.member_stride() +
                                      domain.flag_offset_();
-        if (CUresult result = cuMemsetD8(counters, 0, 2 * sizeof(util::u32_t)); result != CUDA_SUCCESS)
+        if (CUresult result = cuMemsetD8(counters, 0, counters_bytes); result != CUDA_SUCCESS)
             return util::cuda_failure<util::multimem_domain_t>(result, "arrival counter reset failed (member={})",
                                                                member);
         // The reset ran on the legacy stream, which a peer's barrier kernel never waits on.

@@ -295,11 +295,11 @@ static case_result_t test_world_reconciles(util::u32_t local_devices) {
 }
 
 /** A barrier whose other arrivals never come traps once it outwaits the domain's timeout instead of
- *  hanging, and member 0's fault record names the barrier target it gave up on. Member 0's round
- *  scalar is set one round ahead, so even a one-GPU domain waits for an arrival no member will
- *  make. The trap poisons the context, so this case runs last. */
+ *  hanging, and member 0's fault record names the barrier target it gave up on. The trap poisons
+ *  the context, so this case runs last. */
 static case_result_t test_barrier_traps_past_deadline(util::u32_t local_devices) {
     if (local_devices == 0) return case_result_t::skipped(no_gpu_device_k);
+    if (local_devices < 2) return case_result_t::skipped("one member always meets its own barrier");
     scratch_directory_t const scratch;
     fs::path const& base = scratch.path;
     auto [topology, bootstrap_status] = util::mesh_topology_t::bootstrap(
@@ -318,9 +318,6 @@ static case_result_t test_barrier_traps_past_deadline(util::u32_t local_devices)
 
     [[maybe_unused]] util::status_t const gpu_scope = (streams.stream(0)).bind();
     if (!expect_true(gpu_scope.succeeded(), "context entry failed")) return {};
-    if (!expect_true(cuMemsetD32(util::device_address(domain.member(0).round), 1u, 1) == CUDA_SUCCESS,
-                     "round scalar advance failed"))
-        return {};
     auto const started = std::chrono::steady_clock::now();
     util::expected_t const launched = domain.barrier(0, streams.stream(0));
     CUresult const drained = cuStreamSynchronize(util::native_stream(streams.stream(0)));
@@ -332,7 +329,7 @@ static case_result_t test_barrier_traps_past_deadline(util::u32_t local_devices)
 
     sz::string_t expected_sentence, sentence;
     expect_true(util::format_into(expected_sentence, "member 0 waited past its deadline at barrier target {}",
-                                  local_devices + 1u),
+                                  domain.tier() == util::multimem_tier_t::peer_read_k ? 1u : local_devices),
                 "the text should format");
     std::span<util::gpu_fault_t> const faults = topology.faults();
     expect_true(util::format_fault_into(sentence, faults[0]), "the fault sentence should format");
