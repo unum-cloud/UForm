@@ -90,9 +90,12 @@
     "zstandard"
   ],
   "files.associations": {
+    "*.cmake.in": "cmake",
     "*.cu": "cuda-cpp",
     "*.cuh": "cuda-cpp",
-    "*.hip": "cuda-cpp"
+    "*.hip": "cuda-cpp",
+    "*.metal": "cpp",
+    "*.star": "python"
   },
   "files.watcherExclude": {
     "**/.venv/**": true,
