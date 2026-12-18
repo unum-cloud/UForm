@@ -31,7 +31,6 @@ using util::b8_t;
 using util::bf16_t;
 using util::bf16r2_view_t;
 using util::bytes_span_t;
-using util::device_address;
 using util::expected_t;
 using util::f32_t;
 using util::gpu_fault_code_t;
@@ -403,8 +402,13 @@ static bool propagate_train_error(expected_t const& failure, uform_mesh_handle_t
         return propagate_error(reserved, outcome, "Failed to allocate the embeddings");
     void* const landed = memory.chunks.allocate(wanted);
     if (!landed) return propagate_error(uform_status_out_of_memory_k, outcome, "Failed to allocate the embeddings");
-    [[maybe_unused]] status_t const gpu_scope = (held.run.streams->stream(0)).bind();
-    if (gpu_scope.failed() || util::upload_to_device(device_address(landed), staging, bytes) != CUDA_SUCCESS)
+    util::executor_stream_t& stream = held.run.streams->stream(0);
+    [[maybe_unused]] status_t const gpu_scope = stream.bind();
+    // The caller reads the rows as soon as this returns, so the copy must land first.
+    if (gpu_scope.failed() ||
+        !util::copy_host_to_device(util::b8r1_view_t {staging, bytes},
+                                   util::b8r1_span_t {static_cast<b8_t*>(landed), bytes}, stream) ||
+        cuStreamSynchronize(util::native_stream(stream)) != CUDA_SUCCESS)
         return propagate_error(uform_status_device_k, outcome, "The embeddings could not land in the arena");
     rows = {landed, hidden * bytes_per_value, hidden, scalar};
     return true;

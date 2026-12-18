@@ -291,7 +291,7 @@ static case_result_t test_oracle(std::size_t num_vertices, std::size_t hidden, s
     // the squared index keeps rows wider than the filler's period from repeating each other.
     std::size_t const scalars = num_vertices * hidden;
     st::basic_vector<util::f64_t> host_tower, host_grad, targets, weights, scaled;
-    std::vector<nk_bf16_t> staging(scalars);
+    std::vector<util::bf16_t> staging(scalars);
     if (!expect_true(!st::failed(host_tower.resize(scalars)) && !st::failed(host_grad.resize(scalars)) &&
                          !st::failed(targets.resize(num_vertices)) && !st::failed(weights.resize(num_vertices)) &&
                          !st::failed(scaled.resize(num_vertices)),
@@ -305,7 +305,10 @@ static case_result_t test_oracle(std::size_t num_vertices, std::size_t hidden, s
     util::f32_t* grad_f32 = arena.allocate_object<util::f32_t>(scalars);
     util::f32_t* loss_out = arena.allocate_object<util::f32_t>(1);
     util::u32_t* effective = arena.allocate_object<util::u32_t>(num_vertices);
-    upload_to_device(util::device_address(tower), staging.data(), scalars * sizeof(nk_bf16_t));
+    if (util::expected_t uploaded = util::copy_host_to_device(std::span<util::bf16_t const> {staging},
+                                                              util::bf16r1_span_t {tower, scalars}, stream);
+        !expect_true(uploaded, "tower upload: {}", uploaded.description_))
+        return {};
 
     // Relations: self-edge default, or explicit attract/repel with an ignore override; PAD via the
     // effective-length columns.
@@ -320,7 +323,10 @@ static case_result_t test_oracle(std::size_t num_vertices, std::size_t hidden, s
     std::vector<util::u32_t> host_effective(num_vertices, 1u);
     if (has_pad) host_effective[num_vertices - 1] = 0u;
     if (graph == oracle_graph_t::roles_k) host_effective = bags.lengths;
-    upload_to_device(util::device_address(effective), host_effective.data(), num_vertices * sizeof(util::u32_t));
+    if (util::expected_t uploaded = util::copy_host_to_device(std::span<util::u32_t const> {host_effective},
+                                                              util::u32r1_span_t {effective, num_vertices}, stream);
+        !expect_true(uploaded, "effective lengths upload: {}", uploaded.description_))
+        return {};
     bool const padded = has_pad || graph == oracle_graph_t::roles_k;
     util::u32r1_view_t const effective_view {effective, padded ? num_vertices : 0};
     if (padded) {
@@ -361,9 +367,10 @@ static case_result_t test_oracle(std::size_t num_vertices, std::size_t hidden, s
         host_relations.vertex_keys = bags.keys;
         host_relations.neighbor_keys = bags.keys;
         util::u64r1_span_t const keys {arena.allocate_object<util::u64_t>(num_vertices), num_vertices};
-        upload_to_device(util::device_address(keys.data()), bags.keys.data(), num_vertices * sizeof(util::u64_t));
-        staged = relations.upload(edges.attract(), edges.repel(), edges.ignore(), effective_view, effective_view, keys,
-                                  keys, num_vertices, 0, ambient_weight, stream);
+        staged = util::copy_host_to_device(std::span<util::u64_t const> {bags.keys}, keys, stream);
+        if (staged)
+            staged = relations.upload(edges.attract(), edges.repel(), edges.ignore(), effective_view, effective_view,
+                                      keys, keys, num_vertices, 0, ambient_weight, stream);
     }
     else
         staged = relations.upload_self_edges(util::u32_t(num_vertices), effective_view, effective_view, 0,
@@ -405,7 +412,7 @@ static case_result_t test_oracle(std::size_t num_vertices, std::size_t hidden, s
 
     // Finite-difference force check on a few sampled channels, as one vector against its own norm,
     // so a small true force cannot hide under an absolute floor: (L(x+h) - L(x-h)) / 2h within 1%.
-    cuMemcpyDtoH(staging.data(), util::device_address(grad), scalars * sizeof(nk_bf16_t));
+    cuMemcpyDtoH(staging.data(), util::device_address(grad), scalars * sizeof(util::bf16_t));
     if (!expect_true(widen_from_bf16(staging, host_grad), "gradient widening failed")) return {};
     std::vector<util::f32_t> host_column(scalars);
     cuMemcpyDtoH(host_column.data(), util::device_address(grad_f32), scalars * sizeof(util::f32_t));
@@ -528,10 +535,14 @@ static case_result_t test_oracle(std::size_t num_vertices, std::size_t hidden, s
         if (!expect_true(narrow_to_bf16(parallel, staging) && widen_from_bf16(staging, parallel),
                          "parallel tower rounding failed"))
             return {};
-        upload_to_device(util::device_address(tower), staging.data(), scalars * sizeof(nk_bf16_t));
+        util::bf16r1_span_t const tower_span {tower, scalars};
+        util::expected_t uploaded = util::copy_host_to_device(std::span<util::bf16_t const> {staging}, tower_span,
+                                                              stream);
+        if (!expect_true(uploaded, "parallel tower upload: {}", uploaded.description_)) return {};
         check_retrieval(parallel, "nearly parallel");
         if (!expect_true(narrow_to_bf16(host_tower, staging), "tower rounding failed")) return {};
-        upload_to_device(util::device_address(tower), staging.data(), scalars * sizeof(nk_bf16_t));
+        uploaded = util::copy_host_to_device(std::span<util::bf16_t const> {staging}, tower_span, stream);
+        if (!expect_true(uploaded, "tower upload: {}", uploaded.description_)) return {};
     }
 
     // Capture once, replay twice: the replays land where the eager run did, up to reduction order.
@@ -545,7 +556,7 @@ static case_result_t test_oracle(std::size_t num_vertices, std::size_t hidden, s
             !expect_true(launched, "replay launch: {}", launched.description_))
             return {};
     cuStreamSynchronize(util::native_stream(stream));
-    cuMemcpyDtoH(staging.data(), util::device_address(grad), scalars * sizeof(nk_bf16_t));
+    cuMemcpyDtoH(staging.data(), util::device_address(grad), scalars * sizeof(util::bf16_t));
     if (!expect_true(widen_from_bf16(staging, host_grad), "gradient widening failed")) return {};
     util::f64_t largest = 0.0, worst = 0.0;
     for (std::size_t index = 0; index != scalars; ++index) {
@@ -613,7 +624,7 @@ static case_result_t test_sharded_oracle(oracle_graph_t graph, contrastive_pair_
 
     // Every third rank ends in a PAD row, which neither scores nor counts toward the mean.
     st::basic_vector<util::f64_t> host_tower, targets, weights, scaled;
-    std::vector<nk_bf16_t> staging(world_k * hidden_k);
+    std::vector<util::bf16_t> staging(world_k * hidden_k);
     if (!expect_true(!st::failed(host_tower.resize(world_k * hidden_k)) && !st::failed(targets.resize(world_k)) &&
                          !st::failed(weights.resize(world_k)) && !st::failed(scaled.resize(world_k)),
                      "host staging failed"))
@@ -643,10 +654,13 @@ static case_result_t test_sharded_oracle(oracle_graph_t graph, contrastive_pair_
     util::f32r1_span_t const temperatures {arena.allocate_object<util::f32_t>(2), 2};
     util::f32r2_span_t const outputs {arena.allocate_object<util::f32_t>(3 * (ranks_k + 1)), ranks_k + 1, 3};
     util::f32_t const host_temperatures[2] = {beta_k, bias_k};
-    upload_to_device(util::device_address(tower.data()), staging.data(), staging.size() * sizeof(nk_bf16_t));
-    upload_to_device(util::device_address(world_lengths.data()), host_lengths, sizeof(host_lengths));
-    upload_to_device(util::device_address(world_keys.data()), world_bags.keys.data(), world_k * sizeof(util::u64_t));
-    upload_to_device(util::device_address(temperatures.data()), host_temperatures, sizeof(host_temperatures));
+    util::expected_t uploaded = util::copy_host_to_device(std::span<util::bf16_t const> {staging}, tower.flatten<1>(),
+                                                          stream);
+    if (uploaded) uploaded = util::copy_host_to_device(std::span {host_lengths}, world_lengths, stream);
+    if (uploaded)
+        uploaded = util::copy_host_to_device(std::span<util::u64_t const> {world_bags.keys}, world_keys, stream);
+    if (uploaded) uploaded = util::copy_host_to_device(std::span {host_temperatures}, temperatures, stream);
+    if (!expect_true(uploaded, "world upload: {}", uploaded.description_)) return {};
     contrastive_recipe_t recipe;
     recipe.inverse_temperature_device = temperatures[nk::range(0, 1), nk::slice];
     recipe.bias_device = temperatures[nk::range(1, 2), nk::slice];
@@ -803,10 +817,10 @@ static case_result_t test_distributed() {
                          !st::failed(distributed_grad.resize(gpus * scalars_k)),
                      "host staging failed"))
         return {};
-    std::vector<nk_bf16_t> staging(global_tower.size());
+    std::vector<util::bf16_t> staging(global_tower.size());
     for (std::size_t index = 0; index != global_tower.size(); ++index) global_tower[index] = hash_fill(index, 7);
     if (!expect_true(narrow_to_bf16(global_tower, staging), "tower rounding failed")) return {};
-    nk::tensor_span<nk_bf16_t, 2> const staging_rows {staging.data(), gpus, scalars_k};
+    util::bf16r2_span_t const staging_rows {staging.data(), gpus, scalars_k};
 
     auto [streams, spawn_status] = spawn_test_executor({devices, gpus});
     if (!expect_true(spawn_status, "streams: {}", spawn_status.description_)) return {};
@@ -830,8 +844,11 @@ static case_result_t test_distributed() {
             return {};
         util::bf16_t* tower = arenas[rank].allocate_object<util::bf16_t>(scalars_k);
         util::bf16_t* grad = arenas[rank].allocate_object<util::bf16_t>(scalars_k);
-        upload_to_device(util::device_address(tower), staging_rows[rank, nk::slice].data(),
-                         scalars_k * sizeof(nk_bf16_t));
+        if (util::expected_t uploaded = util::copy_host_to_device(
+                std::span<util::bf16_t const> {staging_rows[rank, nk::slice].data(), scalars_k},
+                util::bf16r1_span_t {tower, scalars_k}, streams.stream(rank));
+            !expect_true(uploaded, "distributed tower upload: {}", uploaded.description_))
+            return {};
         towers[rank] = util::bf16r2_view_t {tower, vertices_k, hidden_k};
         grads[rank] = util::bf16r2_span_t {grad, vertices_k, hidden_k};
         auto [owner, status] = contrastive_relations_t::make(arenas[rank], vertices_k, 0);
@@ -874,7 +891,7 @@ static case_result_t test_distributed() {
     for (std::size_t rank = 0; rank != gpus; ++rank) {
         distributed_loss += summands[rank];
         cuMemcpyDtoH(staging_rows[rank, nk::slice].data(), util::device_address(grads[rank].data()),
-                     scalars_k * sizeof(nk_bf16_t));
+                     scalars_k * sizeof(util::bf16_t));
     }
     if (!expect_true(widen_from_bf16(staging, distributed_grad), "gradient widening failed")) return {};
 
@@ -934,10 +951,10 @@ static case_result_t test_cross_domain() {
             !st::failed(global_tower.resize(world_gpus * scalars_k)) && !st::failed(local_grad.resize(scalars_k)),
             "host staging failed"))
         return {};
-    std::vector<nk_bf16_t> staging(global_tower.size());
+    std::vector<util::bf16_t> staging(global_tower.size());
     for (std::size_t index = 0; index != global_tower.size(); ++index) global_tower[index] = hash_fill(index, 7);
     if (!expect_true(narrow_to_bf16(global_tower, staging), "tower rounding failed")) return {};
-    nk::tensor_span<nk_bf16_t, 2> const staging_rows {staging.data(), world_gpus, scalars_k};
+    util::bf16r2_span_t const staging_rows {staging.data(), world_gpus, scalars_k};
 
     util::per_gpu_array<util::gpu_arena_t> arenas;
     std::vector<contrastive_relations_t> owners(gpus);
@@ -963,8 +980,11 @@ static case_result_t test_cross_domain() {
         util::bf16_t* tower = arenas[rank].allocate_object<util::bf16_t>(scalars_k);
         util::bf16_t* grad = arenas[rank].allocate_object<util::bf16_t>(scalars_k);
         std::size_t const global_rank = std::size_t(domain) * gpus + rank;
-        upload_to_device(util::device_address(tower), staging_rows[global_rank, nk::slice].data(),
-                         scalars_k * sizeof(nk_bf16_t));
+        if (util::expected_t uploaded = util::copy_host_to_device(
+                std::span<util::bf16_t const> {staging_rows[global_rank, nk::slice].data(), scalars_k},
+                util::bf16r1_span_t {tower, scalars_k}, streams.stream(rank));
+            !expect_true(uploaded, "cross-domain tower upload: {}", uploaded.description_))
+            return {};
         towers[rank] = util::bf16r2_view_t {tower, vertices_k, hidden_k};
         grads[rank] = util::bf16r2_span_t {grad, vertices_k, hidden_k};
         auto [owner, status] = contrastive_relations_t::make(arenas[rank], vertices_k, 0);
@@ -1038,9 +1058,9 @@ static case_result_t test_cross_domain() {
 
     // Finite-difference one locally-owned channel against the fully-reduced force.
     std::size_t const probe_index = (std::size_t(domain) * gpus + 1) * scalars_k + 321;
-    std::vector<nk_bf16_t> local_staging(scalars_k);
+    std::vector<util::bf16_t> local_staging(scalars_k);
     if ((streams.stream(1 % gpus)).bind().failed()) return {};
-    cuMemcpyDtoH(local_staging.data(), util::device_address(grads[1 % gpus].data()), scalars_k * sizeof(nk_bf16_t));
+    cuMemcpyDtoH(local_staging.data(), util::device_address(grads[1 % gpus].data()), scalars_k * sizeof(util::bf16_t));
     if (!expect_true(widen_from_bf16(local_staging, local_grad), "gradient widening failed")) return {};
     util::f64_t const step_size = 1.0e-2, original = global_tower[probe_index];
     global_tower[probe_index] = original + step_size;
@@ -1109,7 +1129,7 @@ static case_result_t test_pool_parity() {
         return {};
     }
     st::basic_vector<st::basic_vector<util::f64_t>> host_weights;
-    std::vector<nk_bf16_t> staging;
+    std::vector<util::bf16_t> staging;
     if (st::failed(host_weights.resize(weights.size()))) {
         expect_true(false, "pool-parity weight staging");
         return {};
@@ -1127,8 +1147,12 @@ static case_result_t test_pool_parity() {
             expect_true(false, "pool-parity weight rounding");
             return {};
         }
-        upload_to_device(util::device_address(weights[matrix].weights.data()), staging.data(),
-                         scalars * sizeof(nk_bf16_t));
+        if (util::expected_t uploaded = util::copy_host_to_device(std::span<util::bf16_t const> {staging},
+                                                                  weights[matrix].weights.flatten<1>(), stream);
+            !uploaded) {
+            expect_true(false, "pool-parity weight upload: {}", uploaded.description_);
+            return {};
+        }
     }
 
     // A fabricated ragged batch: three live text segments of lengths {8, 5, 2}, a gap token closing
@@ -1146,11 +1170,18 @@ static case_result_t test_pool_parity() {
     std::vector<util::token_id_t> host_tokens(tokens_k);
     for (util::u32_t token = 0; token != tokens_k; ++token)
         host_tokens[token] = static_cast<util::token_id_t>(token % 251u);
-    upload_to_device(util::device_address(batch.segment_offsets.data()), host_offsets, sizeof(host_offsets));
-    upload_to_device(util::device_address(batch.segment_lengths.data()), host_lengths, sizeof(host_lengths));
-    upload_to_device(util::device_address(batch.segment_modality.data()), host_modality, sizeof(host_modality));
-    upload_to_device(util::device_address(batch.tokens.data()), host_tokens.data(),
-                     tokens_k * sizeof(util::token_id_t));
+    util::expected_t uploaded = util::copy_host_to_device(std::span {host_offsets}, batch.segment_offsets.span(),
+                                                          stream);
+    if (uploaded) uploaded = util::copy_host_to_device(std::span {host_lengths}, batch.segment_lengths.span(), stream);
+    if (uploaded)
+        uploaded = util::copy_host_to_device(std::span {host_modality}, batch.segment_modality.span(), stream);
+    if (uploaded)
+        uploaded = util::copy_host_to_device(std::span<util::token_id_t const> {host_tokens},
+                                             batch.tokens.span().flatten<1>(), stream);
+    if (!uploaded) {
+        expect_true(false, "pool-parity batch upload: {}", uploaded.description_);
+        return {};
+    }
 
     // Forward with vertices, then read back the tower's own final-norm states — the oracle's input,
     // so the parity isolates exactly the new pool + head math.
@@ -1184,10 +1215,11 @@ static case_result_t test_pool_parity() {
         return {};
     }
     staging.resize(host_states.size());
-    cuMemcpyDtoH(staging.data(), util::device_address(tower.normalized().data()), staging.size() * sizeof(nk_bf16_t));
+    cuMemcpyDtoH(staging.data(), util::device_address(tower.normalized().data()),
+                 staging.size() * sizeof(util::bf16_t));
     bool widened = widen_from_bf16(staging, host_states);
     staging.resize(device_vertices.size());
-    cuMemcpyDtoH(staging.data(), util::device_address(vertices_tensor.data()), staging.size() * sizeof(nk_bf16_t));
+    cuMemcpyDtoH(staging.data(), util::device_address(vertices_tensor.data()), staging.size() * sizeof(util::bf16_t));
     widened = widened && widen_from_bf16(staging, device_vertices);
 
     // Host replica in double precision: per-(segment,head) softmax pool, then RMSNorm → fc1 → SiLU → fc2.
@@ -1203,7 +1235,7 @@ static case_result_t test_pool_parity() {
     f64r3_span_t const host_pooled_planes {host_pooled.data(), {segments_k, heads_k, transformer_head_dim_k}};
     // The pool's backward rides the same softmax with the keyed force as d(pooled) and K = V = the states:
     // dS = P∘(dO·Vᵀ − dO·O), d(states) = P·dO + scale·dS·q, d(query) = scale·Σ dS·K.
-    std::vector<nk_bf16_t> host_force_staging(host_force.size());
+    std::vector<util::bf16_t> host_force_staging(host_force.size());
     for (std::size_t index = 0; index != host_force.size(); ++index) host_force[index] = hash_fill(index, 777) * 0.1;
     widened = widened && narrow_to_bf16(host_force, host_force_staging);
     if (!widened) {
@@ -1277,9 +1309,9 @@ static case_result_t test_pool_parity() {
 
     // Backward smoke over the same chain: the keyed vertices force, then every pool / head gradient
     // finite and the query gradient nonzero (the pool actually differentiated).
-    upload_to_device(util::device_address(vertices_grad_tensor.data()), host_force_staging.data(),
-                     host_force_staging.size() * sizeof(nk_bf16_t));
-    util::expected_t propagated = tower.backward(vertices_grad_tensor.view(), util::bf16r2_view_t {}, batch, stream);
+    util::expected_t propagated = util::copy_host_to_device(std::span<util::bf16_t const> {host_force_staging},
+                                                            vertices_grad_tensor.span().flatten<1>(), stream);
+    if (propagated) propagated = tower.backward(vertices_grad_tensor.view(), util::bf16r2_view_t {}, batch, stream);
     expect_true(static_cast<bool>(propagated), "pool-parity backward: {}", propagated.description_);
     if (propagated) {
         cuStreamSynchronize(util::native_stream(stream));
@@ -1291,7 +1323,7 @@ static case_result_t test_pool_parity() {
             staging.resize(scalars);
             if (!expect_true(!st::failed(gradient.resize(scalars)), "pool-parity gradient staging")) break;
             cuMemcpyDtoH(staging.data(), util::device_address(weights[matrix].weights_grad.data()),
-                         scalars * sizeof(nk_bf16_t));
+                         scalars * sizeof(util::bf16_t));
             all_finite = all_finite && widen_from_bf16(staging, gradient);
             for (util::f64_t const value : gradient) all_finite = all_finite && std::isfinite(value);
             if (matrix == query_index) query_grad_energy = dot(gradient, gradient);
@@ -1303,7 +1335,7 @@ static case_result_t test_pool_parity() {
     // The tower's d(normalized) is overwritten by the block stack's backward before it returns,
     // so a second pool replays forward + backward over the tower's states and query, into the
     // spent vertices buffer.
-    auto [pool, make_pool_status] = tower_pool_t::make(arena, config.block, numerics);
+    auto [pool, make_pool_status] = tower_pool_t::make(arena, config.block, numerics, stream);
     util::f32r2_tensor_arena_t states_grad = make_uninitialized<util::f32r2_tensor_arena_t>(
         {tokens_k, hidden_k}, util::gpu_arena_alloc<util::f32_t> {arena});
     util::f32r2_tensor_arena_t value_grad = make_uninitialized<util::f32r2_tensor_arena_t>(
@@ -1331,7 +1363,7 @@ static case_result_t test_pool_parity() {
             return {};
         }
         staging.resize(hidden_k);
-        cuMemcpyDtoH(staging.data(), util::device_address(query_grad.data()), hidden_k * sizeof(nk_bf16_t));
+        cuMemcpyDtoH(staging.data(), util::device_address(query_grad.data()), hidden_k * sizeof(util::bf16_t));
         bool const query_widened = widen_from_bf16(staging, device_query_grad);
         std::vector<bool> live_rows(tokens_k, false);
         for (util::u32_t segment = 0; segment != segments_k; ++segment)
@@ -1392,7 +1424,7 @@ static case_result_t test_pool_parity() {
             }
             staging.resize(device_twin_vertices.size());
             cuMemcpyDtoH(staging.data(), util::device_address(twin_vertices.data()),
-                         staging.size() * sizeof(nk_bf16_t));
+                         staging.size() * sizeof(util::bf16_t));
             expect_true(widen_from_bf16(staging, device_twin_vertices), "the twin vertices widen");
             f64r2_view_t const device_twin_vertices_rows {device_twin_vertices.data(), segments_k, hidden_k};
             double worst_cosine = 1.0;
@@ -1544,7 +1576,7 @@ struct device_tokens_inputs_t {
  *  @p staging , with their live head rows compacted the way the token head lays them out, and the
  *  matching relation rows of @p host into @p arena . */
 [[nodiscard]] static util::expected<device_tokens_inputs_t> stage_tokens_inputs(
-    util::gpu_arena_t& arena, std::vector<nk_bf16_t> const& staging, std::size_t first, std::size_t copies,
+    util::gpu_arena_t& arena, std::vector<util::bf16_t> const& staging, std::size_t first, std::size_t copies,
     host_relations_t const& host, std::size_t world_segments, util::executor_stream_t& stream) {
     using layout_t = host_tokens_layout_t;
     using result_t = util::expected<device_tokens_inputs_t>;
@@ -1556,20 +1588,27 @@ struct device_tokens_inputs_t {
         sides[segment] = layout_t::sides_k[segment % layout_t::segments_k];
         offsets[segment + 1u] = offsets[segment] + layout_t::spans_k[segment % layout_t::segments_k];
     }
-    std::vector<nk_bf16_t> compacted(rows * width, nk_bf16_t {});
+    std::vector<util::bf16_t> compacted(rows * width, util::bf16_t {});
     for (std::size_t copy = 0; copy != copies; ++copy)
         std::memcpy(compacted.data() + copy * live_rows * width,
                     staging.data() + (first + copy) * layout_t::head_rows_k * width,
-                    live_rows * width * sizeof(nk_bf16_t));
+                    live_rows * width * sizeof(util::bf16_t));
     device_tokens_inputs_t inputs;
     util::bf16_t* vectors = arena.allocate_object<util::bf16_t>(rows * width);
     util::bf16_t* grad = arena.allocate_object<util::bf16_t>(rows * width);
     util::u32_t* offsets_device = arena.allocate_object<util::u32_t>(segments + 1u);
     late_interaction_side_t* sides_device = arena.allocate_object<late_interaction_side_t>(segments);
     util::f32_t* loss = arena.allocate_object<util::f32_t>(1);
-    upload_to_device(util::device_address(vectors), compacted.data(), compacted.size() * sizeof(nk_bf16_t));
-    upload_to_device(util::device_address(offsets_device), offsets.data(), offsets.size() * sizeof(util::u32_t));
-    upload_to_device(util::device_address(sides_device), sides.data(), sides.size() * sizeof(late_interaction_side_t));
+    util::expected_t uploaded = util::copy_host_to_device(std::span<util::bf16_t const> {compacted},
+                                                          util::bf16r1_span_t {vectors, compacted.size()}, stream);
+    if (uploaded)
+        uploaded = util::copy_host_to_device(std::span<util::u32_t const> {offsets},
+                                             util::u32r1_span_t {offsets_device, offsets.size()}, stream);
+    if (uploaded)
+        uploaded = util::copy_host_to_device(std::span<late_interaction_side_t const> {sides},
+                                             nk::tensor_span<late_interaction_side_t, 1> {sides_device, sides.size()},
+                                             stream);
+    if (!uploaded) return result_t::fail(std::move(uploaded));
     inputs.token_vectors = util::bf16r2_view_t {vectors, rows, width};
     inputs.token_vectors_grad = util::bf16r2_span_t {grad, rows, width};
     inputs.token_offsets = util::u32r1_view_t {offsets_device, segments + 1u};
@@ -1599,7 +1638,7 @@ struct device_tokens_inputs_t {
     auto [relations, status] = contrastive_relations_t::make(arena, util::u32_t(segments), 64);
     if (!status) return result_t::fail(std::move(status));
     inputs.relations = std::move(relations);
-    util::expected_t uploaded = inputs.relations.upload(
+    uploaded = inputs.relations.upload(
         {std::span {attract_offsets}, std::span {attract_ids}, std::span {attract_scores}},
         {std::span {repel_offsets}, std::span {repel_ids}, std::span {repel_scores}},
         {std::span {ignore_offsets}, std::span {ignore_ids}, {}}, {}, {}, {}, {}, world_segments, row_begin,
@@ -1643,7 +1682,7 @@ static case_result_t test_tokens_oracle() {
     if (!expect_true(!st::failed(vectors.resize(scalars)) && !st::failed(gradient.resize(scalars)),
                      "host staging failed"))
         return {};
-    std::vector<nk_bf16_t> staging(scalars);
+    std::vector<util::bf16_t> staging(scalars);
     for (std::size_t index = 0; index != scalars; ++index) vectors[index] = hash_fill(index, 29);
     if (!expect_true(narrow_to_bf16(vectors, staging) && widen_from_bf16(staging, vectors), "vector rounding failed"))
         return {};
@@ -1671,7 +1710,8 @@ static case_result_t test_tokens_oracle() {
     expect_true(relative < 5.0e-3, "tokens loss {:.6f} matches the Float64 oracle {:.6f}: relative {:.2e}", device_loss,
                 oracle, relative);
 
-    cuMemcpyDtoH(staging.data(), util::device_address(inputs.token_vectors_grad.data()), scalars * sizeof(nk_bf16_t));
+    cuMemcpyDtoH(staging.data(), util::device_address(inputs.token_vectors_grad.data()),
+                 scalars * sizeof(util::bf16_t));
     if (!expect_true(widen_from_bf16(staging, gradient), "gradient widening failed")) return {};
     // Query tokens of the triplet and the multi-positive bag, tokens of three documents, and
     // the two-sided segment.
@@ -1709,7 +1749,7 @@ static case_result_t test_tokens_distributed() {
                          !st::failed(widened.resize(rank_scalars)),
                      "host staging failed"))
         return {};
-    std::vector<nk_bf16_t> staging(vectors.size());
+    std::vector<util::bf16_t> staging(vectors.size());
     for (std::size_t index = 0; index != vectors.size(); ++index) vectors[index] = hash_fill(index, 31);
     if (!expect_true(narrow_to_bf16(vectors, staging), "vector rounding failed")) return {};
     nk_capability_t capabilities = 0;
@@ -1743,9 +1783,9 @@ static case_result_t test_tokens_distributed() {
         if (!expect_true(ran, "reference run: {}", ran.description_)) return {};
         cuStreamSynchronize(util::native_stream(stream));
         cuMemcpyDtoH(&reference_loss, util::device_address(inputs.loss_out.data()), sizeof(util::f32_t));
-        std::vector<nk_bf16_t> narrowed(vectors.size());
+        std::vector<util::bf16_t> narrowed(vectors.size());
         cuMemcpyDtoH(narrowed.data(), util::device_address(inputs.token_vectors_grad.data()),
-                     narrowed.size() * sizeof(nk_bf16_t));
+                     narrowed.size() * sizeof(util::bf16_t));
         if (!expect_true(widen_from_bf16(narrowed, reference_gradient), "gradient widening failed")) return {};
     }
 
@@ -1793,14 +1833,14 @@ static case_result_t test_tokens_distributed() {
     f64r2_view_t const reference_rows {reference_gradient.data(), gpus, live_scalars};
     util::f64_t worst = 0, largest = 0;
     util::f32_t world_loss = 0;
-    std::vector<nk_bf16_t> narrowed(rank_scalars);
+    std::vector<util::bf16_t> narrowed(rank_scalars);
     for (std::size_t rank = 0; rank != gpus; ++rank) {
         if ((streams.stream(rank)).bind().failed()) return {};
         cuStreamSynchronize(util::native_stream(streams.stream(rank)));
         if (rank == 0)
             cuMemcpyDtoH(&world_loss, util::device_address(distributed.world_loss(0).data()), sizeof(util::f32_t));
         cuMemcpyDtoH(narrowed.data(), util::device_address(inputs[rank].token_vectors_grad.data()),
-                     rank_scalars * sizeof(nk_bf16_t));
+                     rank_scalars * sizeof(util::bf16_t));
         if (!expect_true(widen_from_bf16(narrowed, widened), "gradient widening failed")) return {};
         for (std::size_t index = 0; index != live_scalars; ++index) {
             util::f64_t const expected = reference_rows[rank, index];
@@ -1848,7 +1888,7 @@ static case_result_t test_tokens_cross_domain() {
                          !st::failed(widened.resize(rank_scalars)),
                      "host staging failed"))
         return {};
-    std::vector<nk_bf16_t> staging(vectors.size());
+    std::vector<util::bf16_t> staging(vectors.size());
     for (std::size_t index = 0; index != vectors.size(); ++index) vectors[index] = hash_fill(index, 37);
     if (!expect_true(narrow_to_bf16(vectors, staging), "vector rounding failed")) return {};
     nk_capability_t capabilities = 0;
@@ -1885,9 +1925,9 @@ static case_result_t test_tokens_cross_domain() {
         if (!expect_true(ran, "reference run: {}", ran.description_)) return {};
         cuStreamSynchronize(util::native_stream(stream));
         cuMemcpyDtoH(&reference_loss, util::device_address(inputs.loss_out.data()), sizeof(util::f32_t));
-        std::vector<nk_bf16_t> narrowed(reference_gradient.size());
+        std::vector<util::bf16_t> narrowed(reference_gradient.size());
         cuMemcpyDtoH(narrowed.data(), util::device_address(inputs.token_vectors_grad.data()),
-                     narrowed.size() * sizeof(nk_bf16_t));
+                     narrowed.size() * sizeof(util::bf16_t));
         if (!expect_true(widen_from_bf16(narrowed, reference_gradient), "gradient widening failed")) return {};
     }
 
@@ -1928,7 +1968,7 @@ static case_result_t test_tokens_cross_domain() {
     // Two steps over the same inputs enqueued back to back, with no host wait between them, so a
     // gather of the second landing on blocks the first still reads would show as a mismatch.
     f64r2_view_t const reference_rows {reference_gradient.data(), world_gpus, live_scalars};
-    std::vector<nk_bf16_t> narrowed(rank_scalars);
+    std::vector<util::bf16_t> narrowed(rank_scalars);
     for (util::u32_t step = 0; step != 2u; ++step) {
         if (util::expected_t ran = distributed({step_inputs, gpus}, streams);
             !expect_true(ran, "cross-domain step {}: {}", step, ran.description_))
@@ -1942,7 +1982,7 @@ static case_result_t test_tokens_cross_domain() {
             if (rank == 0)
                 cuMemcpyDtoH(&world_loss, util::device_address(distributed.world_loss(0).data()), sizeof(util::f32_t));
             cuMemcpyDtoH(narrowed.data(), util::device_address(inputs[rank].token_vectors_grad.data()),
-                         rank_scalars * sizeof(nk_bf16_t));
+                         rank_scalars * sizeof(util::bf16_t));
             if (!expect_true(synchronized == CUDA_SUCCESS, "cross-domain sync on GPU {}: result {}", rank,
                              static_cast<int>(synchronized)))
                 return {};

@@ -182,14 +182,6 @@ template <typename value_type_>
     return {};
 }
 
-/** Stage @p bytes from pageable @p source at @p target for non-blocking streams to read: the
- *  synchronous @c cuMemcpyHtoD runs on the legacy stream, which those streams never wait on, and
- *  may return before its DMA lands, so this drains the legacy stream too. */
-inline CUresult upload_to_device(CUdeviceptr target, void const* source, std::size_t bytes) noexcept {
-    CUresult const copied = cuMemcpyHtoD(target, source, bytes);
-    return copied == CUDA_SUCCESS ? cuStreamSynchronize(CU_STREAM_LEGACY) : copied;
-}
-
 /** Enqueue zeroing every scalar of the contiguous device @p destination on @p stream — the typed
  *  spelling of @c cuMemsetD8Async . A strided @p destination is a loud failure. */
 template <typename value_type_, std::size_t rank_>

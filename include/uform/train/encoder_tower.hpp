@@ -143,7 +143,8 @@ struct tower_pool_t {
      *  @c max_segment_tokens , the Float32 pooled rows with their log-sum-exps, and the Float32 gradient
      *  rows the backward reads and writes. Uploads the offsets — outside any capture. */
     [[nodiscard]] static expected<tower_pool_t> make(gpu_arena_t& arena, transformer_block_config_t const& block,
-                                                     gpu_numerics_t const& numerics) noexcept;
+                                                     gpu_numerics_t const& numerics,
+                                                     executor_stream_t& stream) noexcept;
 
     /**
      *  @brief Pool every segment of @p states — pure enqueue: pack K=V, attend, cast to BFloat16.
@@ -305,7 +306,7 @@ struct encoder_tower_bf16_t {
     [[nodiscard]] static expected<encoder_tower_bf16_t> make(gpu_arena_t& arena, encoder_tower_config_t config,
                                                              multimodal_batch_shape_t shape,
                                                              gpu_numerics_t const& numerics,
-                                                             executor_stream_t const& stream) noexcept;
+                                                             executor_stream_t& stream) noexcept;
 
     /** One tower forward over @p batch — pure enqueue; every stash the backward reads is written
      *  along the way, including the per-token rotary @b (t,h,w) coordinates @ref coords_ derives fresh

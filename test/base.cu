@@ -894,7 +894,7 @@ static case_result_t test_spectrum_world(world_health_t& health, tier_t wide, ti
     std::size_t const rows = 24, hidden = 64, world_rows = rows * world_gpus;
     // A shared offset gives the rows the anisotropy pooled codes have.
     std::vector<util::f64_t> world_values(world_rows * hidden);
-    std::vector<nk_bf16_t> world_pooled(world_rows * hidden);
+    std::vector<util::bf16_t> world_pooled(world_rows * hidden);
     for (std::size_t index = 0; index != world_values.size(); ++index)
         world_values[index] =
             0.3 + util::f64_t(util::splitmix64_hash_t {}(test_run.settings.seed, 13u, index) >> 40) * 0x1.0p-23 - 1.0;
@@ -928,8 +928,11 @@ static case_result_t test_spectrum_world(world_health_t& health, tier_t wide, ti
                 !pooled[rank] || !pooled_grad[rank])
                 return util::expected_t::fail(util::status_code_t::out_of_memory_k, "pooled rows allocation failed");
             std::size_t const begin = (first_row + rank * rows_per_gpu) * hidden;
-            upload_to_device(util::device_address(pooled[rank].data()), world_pooled.data() + begin,
-                             rows_per_gpu * hidden * sizeof(nk_bf16_t));
+            if (util::expected_t uploaded = util::copy_host_to_device(
+                    std::span<util::bf16_t const> {world_pooled.data() + begin, rows_per_gpu * hidden},
+                    pooled[rank].span().flatten<1>(), streams.stream(rank));
+                !uploaded)
+                return uploaded;
             if (util::expected_t zeroed = util::zero_async(pooled_grad[rank].span(), streams.stream(rank)); !zeroed)
                 return zeroed;
         }

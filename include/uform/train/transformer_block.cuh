@@ -127,7 +127,7 @@ struct rope_angles_t {
      *  upload — once, at setup, outside any capture. The temporal denominator is the whole head
      *  width (the shape's sum), so text-degenerate coordinates match 1-D RoPE bit for bit. */
     [[nodiscard]] static expected<rope_angles_t> make(gpu_arena_t& arena, u32_t max_positions, rope_shape_t shape,
-                                                      f32_t base) noexcept;
+                                                      f32_t base, executor_stream_t& stream) noexcept;
 
     /** The kernel-facing bundle every block reads, valid while these grids live. */
     [[nodiscard]] rope_angles_view_t view() const noexcept {

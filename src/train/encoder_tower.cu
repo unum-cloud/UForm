@@ -262,7 +262,7 @@ static util::expected_t upload_pixel_constants(util::f32r1_tensor_arena_t& mean_
                                                util::f32r1_tensor_arena_t& inverse_std_arena,
                                                util::f32_t const* mean_source, util::f32_t const* std_source,
                                                util::u32_t channels, util::gpu_arena_alloc<util::f32_t>& f32_alloc,
-                                               util::gpu_arena_t& arena) noexcept {
+                                               util::gpu_arena_t& arena, util::executor_stream_t& stream) noexcept {
     bool const allocated = util::allocate_uninitialized(mean_arena, {channels}, f32_alloc) &&
                            util::allocate_uninitialized(inverse_std_arena, {channels}, f32_alloc);
     if (!allocated)
@@ -273,15 +273,13 @@ static util::expected_t upload_pixel_constants(util::f32r1_tensor_arena_t& mean_
         mean[channel] = mean_source[channel];
         inverse_std[channel] = 1.0f / std_source[channel];
     }
-    if (CUresult result = util::upload_to_device(util::device_address(mean_arena.data()), mean,
-                                                 channels * sizeof(util::f32_t));
-        result != CUDA_SUCCESS)
-        return util::cuda_failure(result, "pixel mean upload failed");
-    if (CUresult result = util::upload_to_device(util::device_address(inverse_std_arena.data()), inverse_std,
-                                                 channels * sizeof(util::f32_t));
-        result != CUDA_SUCCESS)
-        return util::cuda_failure(result, "pixel inverse-std upload failed");
-    return {};
+    // Pageable sources are staged before the async copy returns, so the stack arrays may die here.
+    util::expected_t uploaded = util::copy_host_to_device(util::f32r1_view_t {mean, channels}, mean_arena.span(),
+                                                          stream);
+    if (uploaded)
+        uploaded = util::copy_host_to_device(util::f32r1_view_t {inverse_std, channels}, inverse_std_arena.span(),
+                                             stream);
+    return uploaded;
 }
 
 /**
@@ -457,7 +455,7 @@ static util::expected_t project_media_weight_grads(
 util::expected<encoder_tower_bf16_t> encoder_tower_bf16_t::make(util::gpu_arena_t& arena, encoder_tower_config_t config,
                                                                 multimodal_batch_shape_t shape,
                                                                 util::gpu_numerics_t const& numerics,
-                                                                util::executor_stream_t const& stream) noexcept {
+                                                                util::executor_stream_t& stream) noexcept {
     using result_t = util::expected<encoder_tower_bf16_t>;
     if (config.depth == 0)
         return result_t::fail(util::status_code_t::invalid_argument_k, "A tower needs at least one block");
@@ -544,11 +542,11 @@ util::expected<encoder_tower_bf16_t> encoder_tower_bf16_t::make(util::gpu_arena_
     // The RoPE angle tables (model state; the frontend derives the per-token coordinates).
 
     auto [angles, make_angles_status] = rope_angles_t::make(arena, config.rope_max_positions, config.rope,
-                                                            config.rope_base);
+                                                            config.rope_base, stream);
     if (!make_angles_status) return result_t::fail(std::move(make_angles_status));
     tower.angles_ = std::move(angles);
 
-    auto [pool, make_pool_status] = tower_pool_t::make(arena, config.block, numerics);
+    auto [pool, make_pool_status] = tower_pool_t::make(arena, config.block, numerics, stream);
     if (!make_pool_status) return result_t::fail(std::move(make_pool_status));
     tower.pool_ = std::move(pool);
     if (config.token_width != 0) {
@@ -592,7 +590,7 @@ util::expected<encoder_tower_bf16_t> encoder_tower_bf16_t::make(util::gpu_arena_
     if (image_present) {
         if (util::expected_t uploaded = upload_pixel_constants(tower.image_pixel_mean_, tower.image_pixel_inverse_std_,
                                                                config.image_pixel_mean, config.image_pixel_std,
-                                                               config.image_channels, f32_alloc, arena);
+                                                               config.image_channels, f32_alloc, arena, stream);
             !uploaded)
             return result_t::fail(std::move(uploaded));
         allocated = util::allocate_uninitialized(tower.image_projection_, {hidden, image_patch_scalars}, bf16_alloc) &&
@@ -605,7 +603,7 @@ util::expected<encoder_tower_bf16_t> encoder_tower_bf16_t::make(util::gpu_arena_
     if (video_present) {
         if (util::expected_t uploaded = upload_pixel_constants(tower.video_pixel_mean_, tower.video_pixel_inverse_std_,
                                                                config.video_pixel_mean, config.video_pixel_std,
-                                                               config.video_channels, f32_alloc, arena);
+                                                               config.video_channels, f32_alloc, arena, stream);
             !uploaded)
             return result_t::fail(std::move(uploaded));
         allocated = util::allocate_uninitialized(tower.video_projection_, {hidden, video_tube_scalars}, bf16_alloc) &&
@@ -668,7 +666,8 @@ util::expected<encoder_tower_bf16_t> encoder_tower_bf16_t::make(util::gpu_arena_
 }
 
 util::expected<tower_pool_t> tower_pool_t::make(util::gpu_arena_t& arena, transformer_block_config_t const& block,
-                                                util::gpu_numerics_t const& numerics) noexcept {
+                                                util::gpu_numerics_t const& numerics,
+                                                util::executor_stream_t& stream) noexcept {
     using result_t = util::expected<tower_pool_t>;
     tower_pool_t pool;
     pool.numerics_ = numerics;
@@ -700,10 +699,11 @@ util::expected<tower_pool_t> tower_pool_t::make(util::gpu_arena_t& arena, transf
     if (!allocated)
         return result_t::fail(util::status_code_t::out_of_memory_k, "pool allocation failed (arena_used={})",
                               arena.used());
-    if (CUresult result = util::upload_to_device(util::device_address(pool.query_offsets_.data()), host.data(),
-                                                 (segments + 1u) * sizeof(util::u32_t));
-        result != CUDA_SUCCESS)
-        return util::cuda_failure<tower_pool_t>(result, "pool query-offset upload failed");
+    // A pageable source is staged before the async copy returns, so `host` may die here.
+    if (util::expected_t uploaded = util::copy_host_to_device(std::span<util::u32_t const> {host},
+                                                              pool.query_offsets_.span(), stream);
+        !uploaded)
+        return result_t::fail(std::move(uploaded));
     return result_t {std::move(pool)};
 }
 
@@ -1575,20 +1575,20 @@ util::expected<encoder_tower_e4m3_t> encoder_tower_bf16_t::quantize_weights(util
     if (image_projection_.data() != nullptr) {
         util::expected_t uploaded = upload_pixel_constants(twin.image_pixel_mean_, twin.image_pixel_inverse_std_,
                                                            config_.image_pixel_mean, config_.image_pixel_std,
-                                                           config_.image_channels, f32_alloc, arena);
+                                                           config_.image_channels, f32_alloc, arena, stream);
         if (!uploaded) return result_t::fail(std::move(uploaded));
     }
     if (video_projection_.data() != nullptr) {
         util::expected_t uploaded = upload_pixel_constants(twin.video_pixel_mean_, twin.video_pixel_inverse_std_,
                                                            config_.video_pixel_mean, config_.video_pixel_std,
-                                                           config_.video_channels, f32_alloc, arena);
+                                                           config_.video_channels, f32_alloc, arena, stream);
         if (!uploaded) return result_t::fail(std::move(uploaded));
     }
 
     // The rotary tables rebuild from the same config (their content is a pure function of it), and
     // the forward activations allocate at the tower's capacities.
     auto [angles, make_angles_status] = rope_angles_t::make(arena, config_.rope_max_positions, config_.rope,
-                                                            config_.rope_base);
+                                                            config_.rope_base, stream);
     if (!make_angles_status) return result_t::fail(std::move(make_angles_status));
     twin.angles_ = std::move(angles);
     bool allocated = util::allocate_uninitialized(twin.coords_, {tokens, 3}, i16_alloc) &&
@@ -1614,7 +1614,7 @@ util::expected<encoder_tower_e4m3_t> encoder_tower_bf16_t::quantize_weights(util
                                   "twin media scratch allocation failed (arena_used={})", arena.used());
     }
 
-    auto [pool, make_pool_status] = tower_pool_t::make(arena, twin.config_.block, numerics_);
+    auto [pool, make_pool_status] = tower_pool_t::make(arena, twin.config_.block, numerics_, stream);
     if (!make_pool_status) return result_t::fail(std::move(make_pool_status));
     twin.pool_ = std::move(pool);
     if (config_.token_width != 0) {

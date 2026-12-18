@@ -84,24 +84,25 @@ using namespace unum::uform::test;
 
 /** Download the BFloat16 scalars of @p device through @p staging into @p widened , widened once by
  *  NumKong. */
-[[nodiscard]] static bool download_widened_(std::span<util::bf16_t const> device, st::basic_vector<nk_bf16_t>& staging,
+[[nodiscard]] static bool download_widened_(std::span<util::bf16_t const> device,
+                                            st::basic_vector<util::bf16_t>& staging,
                                             st::basic_vector<util::f64_t>& widened) noexcept {
     std::size_t const count = device.size();
     if (st::failed(staging.resize(st::assume_uninitialized, count)) ||
         st::failed(widened.resize(st::assume_uninitialized, count)))
         return false;
-    cuMemcpyDtoH(staging.data(), util::device_address(device.data()), count * sizeof(nk_bf16_t));
+    cuMemcpyDtoH(staging.data(), util::device_address(device.data()), count * sizeof(util::bf16_t));
     return widen_from_bf16(staging, widened);
 }
 
 /** Narrow @p values onto the BFloat16 grid in place and upload them through @p staging to
- *  @p device , landed before the non-blocking stream reads them. */
-[[nodiscard]] static bool upload_narrowed_(std::span<util::f64_t> values, st::basic_vector<nk_bf16_t>& staging,
-                                           util::bf16_t* device) noexcept {
+ *  @p device on @p stream , ahead of the kernels it then runs. */
+[[nodiscard]] static bool upload_narrowed_(std::span<util::f64_t> values, st::basic_vector<util::bf16_t>& staging,
+                                           util::bf16_t* device, util::executor_stream_t& stream) noexcept {
     if (st::failed(staging.resize(st::assume_uninitialized, values.size())) || !narrow_to_bf16(values, staging))
         return false;
-    upload_to_device(util::device_address(device), staging.data(), staging.size() * sizeof(nk_bf16_t));
-    return true;
+    return static_cast<bool>(util::copy_host_to_device(std::span<util::bf16_t const> {staging},
+                                                       util::bf16r1_span_t {device, staging.size()}, stream));
 }
 
 /** The GPU every case uses, owned by @c main : one stream whose context the cases enter, and the
@@ -214,7 +215,7 @@ static void finite_differences(device_t& device, bool is_omni) {
     cuStreamSynchronize(util::native_stream(device.stream));
 
     st::basic_vector<util::f64_t> weights, gradient, plus, minus;
-    st::basic_vector<nk_bf16_t> staging;
+    st::basic_vector<util::bf16_t> staging;
     for (util::differentiable_weights_t const& matrix : replica.weights) {
         std::size_t const scalars = matrix.weights.numel();
         if (!expect_true(download_widened_({matrix.weights.data(), scalars}, staging, weights) &&
@@ -243,11 +244,11 @@ static void finite_differences(device_t& device, bool is_omni) {
                 return;
             predicted = dot(gradient, plus) - dot(gradient, minus);
         }
-        bool uploaded = upload_narrowed_(plus, staging, matrix.weights.data());
+        bool uploaded = upload_narrowed_(plus, staging, matrix.weights.data(), device.stream);
         auto [loss_plus, forward_loss_plus_status] = forward_loss_(replica, config, device.stream);
-        uploaded = uploaded && upload_narrowed_(minus, staging, matrix.weights.data());
+        uploaded = uploaded && upload_narrowed_(minus, staging, matrix.weights.data(), device.stream);
         auto [loss_minus, forward_loss_minus_status] = forward_loss_(replica, config, device.stream);
-        uploaded = uploaded && upload_narrowed_(weights, staging, matrix.weights.data());
+        uploaded = uploaded && upload_narrowed_(weights, staging, matrix.weights.data(), device.stream);
         if (!expect_true(uploaded && forward_loss_plus_status && forward_loss_minus_status,
                          "perturbed forward of {} failed", matrix.name))
             return;
@@ -353,19 +354,23 @@ static void test_token_head_finite_differences(device_t& device) {
         expected_offsets[segment + 1] = expected_offsets[segment] +
                                         (sided && length > prefixes[segment] ? length - prefixes[segment] : 0u);
     }
-    upload_to_device(util::device_address(replica.batch.segment_side.data()), sides, sizeof(sides));
-    upload_to_device(util::device_address(replica.batch.segment_prefix_length.data()), prefixes, sizeof(prefixes));
+    util::expected_t sides_uploaded = util::copy_host_to_device(std::span {sides}, replica.batch.segment_side.span(),
+                                                                device.stream);
+    if (sides_uploaded)
+        sides_uploaded = util::copy_host_to_device(std::span {prefixes}, replica.batch.segment_prefix_length.span(),
+                                                   device.stream);
+    if (!expect_true(sides_uploaded, "sides upload: {}", sides_uploaded.description_)) return;
 
     util::bf16r2_view_t const token_vectors = replica.tower.token_vectors();
     st::basic_vector<util::f64_t> direction;
-    st::basic_vector<nk_bf16_t> staging;
+    st::basic_vector<util::bf16_t> staging;
     st::basic_vector<util::f32_t> projection_staging;
     if (!expect_true(!st::failed(direction.resize(st::assume_uninitialized, token_vectors.numel())),
                      "direction staging failed"))
         return;
     for (std::size_t index = 0; index != direction.size(); ++index)
         direction[index] = util::f64_t((index * 2654435761ull + 40503ull) % 1000ull) / 1000.0 - 0.5;
-    if (!expect_true(upload_narrowed_(direction, staging, replica.token_vectors_grad.data()),
+    if (!expect_true(upload_narrowed_(direction, staging, replica.token_vectors_grad.data(), device.stream),
                      "direction upload failed"))
         return;
     auto [base_loss, evaluate_base_loss_status] = token_head_loss_(replica, direction, projection_staging,
@@ -465,13 +470,13 @@ static void test_token_head_finite_differences(device_t& device) {
         for (std::size_t index = 0; index != scalars; ++index)
             plus[index] = weights[index] + step * gradient[index] / largest,
             minus[index] = weights[index] - step * gradient[index] / largest;
-        bool uploaded = upload_narrowed_(plus, staging, matrix.weights.data());
+        bool uploaded = upload_narrowed_(plus, staging, matrix.weights.data(), device.stream);
         auto [loss_plus, evaluate_loss_plus_status] = token_head_loss_(replica, direction, projection_staging,
                                                                        device.stream);
-        uploaded = uploaded && upload_narrowed_(minus, staging, matrix.weights.data());
+        uploaded = uploaded && upload_narrowed_(minus, staging, matrix.weights.data(), device.stream);
         auto [loss_minus, evaluate_loss_minus_status] = token_head_loss_(replica, direction, projection_staging,
                                                                          device.stream);
-        uploaded = uploaded && upload_narrowed_(weights, staging, matrix.weights.data());
+        uploaded = uploaded && upload_narrowed_(weights, staging, matrix.weights.data(), device.stream);
         if (!expect_true(uploaded && evaluate_loss_plus_status && evaluate_loss_minus_status,
                          "perturbed forward of {} failed", name))
             return;
@@ -622,7 +627,7 @@ static void test_adafactor_reference(device_t& device, util::f32_t beta1) {
     std::size_t const shapes[2][2] = {{24, 40}, {1, 40}};
     optimized_matrix_t matrices[2];
     st::basic_vector<util::differentiable_weights_t> table;
-    st::basic_vector<nk_bf16_t> staging;
+    st::basic_vector<util::bf16_t> staging;
     for (util::u32_t matrix = 0; matrix != 2u; ++matrix) {
         if (util::expected_t allocated = allocate_matrix_(matrices[matrix], arena, shapes[matrix][0],
                                                           shapes[matrix][1]);
@@ -630,7 +635,8 @@ static void test_adafactor_reference(device_t& device, util::f32_t beta1) {
             return;
         for (std::size_t index = 0; index != matrices[matrix].host_weights.size(); ++index)
             matrices[matrix].host_weights[index] = keyed_uniform_(test_run.settings.seed, matrix, index);
-        if (!expect_true(upload_narrowed_(matrices[matrix].host_weights, staging, matrices[matrix].weights.data()),
+        if (!expect_true(upload_narrowed_(matrices[matrix].host_weights, staging, matrices[matrix].weights.data(),
+                                          device.stream),
                          "weights upload failed"))
             return;
         util::differentiable_weights_t entry {{}, matrices[matrix].weights.span(), matrices[matrix].gradient.view()};
@@ -660,7 +666,7 @@ static void test_adafactor_reference(device_t& device, util::f32_t beta1) {
             optimized_matrix_t& state = matrices[matrix];
             for (std::size_t index = 0; index != state.host_gradient.size(); ++index)
                 state.host_gradient[index] = keyed_uniform_(test_run.settings.seed, 16u * step + matrix + 2u, index);
-            if (!expect_true(upload_narrowed_(state.host_gradient, staging, state.gradient.data()),
+            if (!expect_true(upload_narrowed_(state.host_gradient, staging, state.gradient.data(), device.stream),
                              "gradient upload failed"))
                 return;
         }
@@ -778,14 +784,14 @@ static void test_adafactor_small_steps(device_t& device) {
     if (!expect_true(make_arena_status, "arena: {}", make_arena_status.description_)) return;
     std::size_t const rows = 64, columns = 256;
     optimized_matrix_t matrix;
-    st::basic_vector<nk_bf16_t> staging;
+    st::basic_vector<util::bf16_t> staging;
     if (util::expected_t allocated = allocate_matrix_(matrix, arena, rows, columns);
         !expect_true(allocated, "{}", allocated.description_))
         return;
     for (std::size_t index = 0; index != rows * columns; ++index)
         matrix.host_weights[index] = 1.0, matrix.host_gradient[index] = 1.0;
-    if (!expect_true(upload_narrowed_(matrix.host_weights, staging, matrix.weights.data()) &&
-                         upload_narrowed_(matrix.host_gradient, staging, matrix.gradient.data()),
+    if (!expect_true(upload_narrowed_(matrix.host_weights, staging, matrix.weights.data(), device.stream) &&
+                         upload_narrowed_(matrix.host_gradient, staging, matrix.gradient.data(), device.stream),
                      "upload failed"))
         return;
     st::basic_vector<util::differentiable_weights_t> table;
@@ -870,10 +876,17 @@ static void test_choices_cross_entropy(device_t& device) {
     util::token_id_t const choices[rows * width] = {'A', 'B', pad, pad, 's', 'r', pad, pad,
                                                     pad, pad, pad, pad, pad, pad, pad, pad};
     util::f32_t const targets[rows * width] = {1.0f, 0.0f, 0, 0, 0.5f, 0.5f, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
-    upload_to_device(util::device_address(batch.segment_offsets.data()), offsets, sizeof(offsets));
-    upload_to_device(util::device_address(batch.segment_lengths.data()), lengths, sizeof(lengths));
-    upload_to_device(util::device_address(batch.segment_choices.data()), choices, sizeof(choices));
-    upload_to_device(util::device_address(batch.segment_choice_targets.data()), targets, sizeof(targets));
+    util::expected_t batch_uploaded = util::copy_host_to_device(std::span {offsets}, batch.segment_offsets.span(),
+                                                                device.stream);
+    if (batch_uploaded)
+        batch_uploaded = util::copy_host_to_device(std::span {lengths}, batch.segment_lengths.span(), device.stream);
+    if (batch_uploaded)
+        batch_uploaded = util::copy_host_to_device(std::span {choices}, batch.segment_choices.span().flatten<1>(),
+                                                   device.stream);
+    if (batch_uploaded)
+        batch_uploaded = util::copy_host_to_device(std::span {targets},
+                                                   batch.segment_choice_targets.span().flatten<1>(), device.stream);
+    if (!expect_true(batch_uploaded, "batch upload: {}", batch_uploaded.description_)) return;
 
     st::basic_vector<util::differentiable_weights_t> table;
     if (util::expected_t listed = head.fill("masked_tokens", table); !expect_true(listed, "{}", listed.description_))
@@ -881,7 +894,7 @@ static void test_choices_cross_entropy(device_t& device) {
     if (util::expected_t seeded = seed_weights(table, device.stream); !expect_true(seeded, "{}", seeded.description_))
         return;
     st::basic_vector<util::f64_t> states, prior_grad, prior_weight_grad, decoder;
-    st::basic_vector<nk_bf16_t> staging;
+    st::basic_vector<util::bf16_t> staging;
     if (!expect_true(!st::failed(states.resize(std::size_t {tokens} * hidden)) &&
                          !st::failed(prior_grad.resize(std::size_t {tokens} * hidden)) &&
                          !st::failed(prior_weight_grad.resize(decoder_scalars)),
@@ -892,9 +905,9 @@ static void test_choices_cross_entropy(device_t& device) {
         prior_grad[index] = keyed_uniform_(test_run.settings.seed, 73u, index) * 0.01f;
     for (std::size_t index = 0; index != decoder_scalars; ++index)
         prior_weight_grad[index] = keyed_uniform_(test_run.settings.seed, 74u, index) * 0.01f;
-    if (!expect_true(upload_narrowed_(states, staging, normalized.data()) &&
-                         upload_narrowed_(prior_grad, staging, normalized_grad.data()) &&
-                         upload_narrowed_(prior_weight_grad, staging, head.decoder_gradients().data()) &&
+    if (!expect_true(upload_narrowed_(states, staging, normalized.data(), device.stream) &&
+                         upload_narrowed_(prior_grad, staging, normalized_grad.data(), device.stream) &&
+                         upload_narrowed_(prior_weight_grad, staging, head.decoder_gradients().data(), device.stream) &&
                          download_widened_({table[0].weights.data(), decoder_scalars}, staging, decoder),
                      "state staging failed"))
         return;
@@ -997,9 +1010,9 @@ static void test_choices_cross_entropy(device_t& device) {
             return;
         predicted = dot(weight_force, plus) - dot(weight_force, minus);
     }
-    bool uploaded = upload_narrowed_(plus, staging, table[0].weights.data());
+    bool uploaded = upload_narrowed_(plus, staging, table[0].weights.data(), device.stream);
     auto [loss_plus, choose_loss_plus_status] = choose();
-    uploaded = uploaded && upload_narrowed_(minus, staging, table[0].weights.data());
+    uploaded = uploaded && upload_narrowed_(minus, staging, table[0].weights.data(), device.stream);
     auto [loss_minus, choose_loss_minus_status] = choose();
     if (!expect_true(uploaded && choose_loss_plus_status && choose_loss_minus_status, "perturbed choose failed"))
         return;
@@ -1049,8 +1062,8 @@ static void rotate_(auto&& values, nk::tensor_view<util::i16_t, 1> coordinates, 
  *  norm scales to one, uploaded through @p staging , leaving the six narrowed host copies in
  *  @p weights . */
 [[nodiscard]] static bool seed_block_(transformer_block_bf16_t& block, util::u64_t seed, util::u32_t salt,
-                                      st::basic_vector<nk_bf16_t>& staging,
-                                      st::basic_vector<util::f64_t>* weights) noexcept {
+                                      st::basic_vector<util::bf16_t>& staging, st::basic_vector<util::f64_t>* weights,
+                                      util::executor_stream_t& stream) noexcept {
     std::size_t const hidden = block.config().hidden, ffn = block.config().ffn_expansion * hidden;
     struct seeded_t {
         util::bf16r1_span_t weights;
@@ -1065,7 +1078,7 @@ static void rotate_(auto&& values, nk::tensor_view<util::i16_t, 1> coordinates, 
         for (std::size_t index = 0; index != weights[matrix].size(); ++index)
             weights[matrix][index] = deviation ? keyed_uniform_(seed, salt + matrix, index) * 1.7320508 * deviation
                                                : 1.0;
-        if (!upload_narrowed_(weights[matrix], staging, seeded[matrix].weights.data())) return false;
+        if (!upload_narrowed_(weights[matrix], staging, seeded[matrix].weights.data(), stream)) return false;
     }
     return true;
 }
@@ -1092,14 +1105,15 @@ static void test_block_host_replay(device_t& device) {
     auto [block, make_block_status] = transformer_block_bf16_t::make(arena, scratch, config, device.numerics);
     if (!expect_true(make_block_status, "block: {}", make_block_status.description_)) return;
     auto [angles, make_angles_status] = rope_angles_t::make(arena, sequence, rope_shape_t {},
-                                                            static_cast<util::f32_t>(rope_base_k));
+                                                            static_cast<util::f32_t>(rope_base_k), device.stream);
     if (!expect_true(make_angles_status, "angles: {}", make_angles_status.description_)) return;
 
     // Weights of unit-variance outputs, unit norm scales, and unit-variance inputs
     // and output gradients.
     st::basic_vector<util::f64_t> weights[6];
-    st::basic_vector<nk_bf16_t> staging;
-    if (!expect_true(seed_block_(block, test_run.settings.seed, 32u, staging, weights), "weights upload failed"))
+    st::basic_vector<util::bf16_t> staging;
+    if (!expect_true(seed_block_(block, test_run.settings.seed, 32u, staging, weights, device.stream),
+                     "weights upload failed"))
         return;
     st::basic_vector<util::f32_t> input, output_grad, output;
     st::basic_vector<util::f64_t> widened_input;
@@ -1139,13 +1153,23 @@ static void test_block_host_replay(device_t& device) {
     util::u32_t* const device_offsets = arena.allocate_object<util::u32_t>(segments + 1);
     util::u32_t* const device_lengths = arena.allocate_object<util::u32_t>(segments);
     util::i16_t* const device_coordinates = arena.allocate_object<util::i16_t>(tokens * 3);
-    upload_to_device(util::device_address(device_input), input.data(), input.size() * sizeof(util::f32_t));
-    upload_to_device(util::device_address(device_output_grad), output_grad.data(),
-                     output_grad.size() * sizeof(util::f32_t));
-    upload_to_device(util::device_address(device_offsets), offsets.data(), offsets.size() * sizeof(util::u32_t));
-    upload_to_device(util::device_address(device_lengths), lengths.data(), lengths.size() * sizeof(util::u32_t));
-    upload_to_device(util::device_address(device_coordinates), coordinates.data(),
-                     coordinates.size() * sizeof(util::i16_t));
+    util::expected_t uploaded = util::copy_host_to_device(
+        std::span<util::f32_t const> {input}, util::f32r1_span_t {device_input, input.size()}, device.stream);
+    if (uploaded)
+        uploaded = util::copy_host_to_device(std::span<util::f32_t const> {output_grad},
+                                             util::f32r1_span_t {device_output_grad, output_grad.size()},
+                                             device.stream);
+    if (uploaded)
+        uploaded = util::copy_host_to_device(std::span<util::u32_t const> {offsets},
+                                             util::u32r1_span_t {device_offsets, offsets.size()}, device.stream);
+    if (uploaded)
+        uploaded = util::copy_host_to_device(std::span<util::u32_t const> {lengths},
+                                             util::u32r1_span_t {device_lengths, lengths.size()}, device.stream);
+    if (uploaded)
+        uploaded = util::copy_host_to_device(std::span<util::i16_t const> {coordinates},
+                                             nk::tensor_span<util::i16_t, 1> {device_coordinates, coordinates.size()},
+                                             device.stream);
+    if (!expect_true(uploaded, "block inputs upload: {}", uploaded.description_)) return;
     util::u32r1_view_t const segment_offsets {device_offsets, segments + 1}, segment_lengths {device_lengths, segments};
     util::i16r2_view_t const coordinate_view {device_coordinates, tokens, 3};
     util::expected_t staged = block.pack_weights(device.stream);
@@ -1328,12 +1352,12 @@ static void test_block_recompute_replays(device_t& device) {
     auto [other, make_other_status] = transformer_block_bf16_t::make(arena, scratch, config, device.numerics);
     if (!expect_true(make_other_status, "other block: {}", make_other_status.description_)) return;
     auto [angles, make_angles_status] = rope_angles_t::make(arena, sequence, rope_shape_t {},
-                                                            static_cast<util::f32_t>(rope_base_k));
+                                                            static_cast<util::f32_t>(rope_base_k), device.stream);
     if (!expect_true(make_angles_status, "angles: {}", make_angles_status.description_)) return;
     st::basic_vector<util::f64_t> weights[6];
-    st::basic_vector<nk_bf16_t> staging;
-    if (!expect_true(seed_block_(block, test_run.settings.seed, 48u, staging, weights) &&
-                         seed_block_(other, test_run.settings.seed, 56u, staging, weights),
+    st::basic_vector<util::bf16_t> staging;
+    if (!expect_true(seed_block_(block, test_run.settings.seed, 48u, staging, weights, device.stream) &&
+                         seed_block_(other, test_run.settings.seed, 56u, staging, weights, device.stream),
                      "weights upload failed"))
         return;
     st::basic_vector<util::f32_t> rows;
@@ -1350,10 +1374,18 @@ static void test_block_recompute_replays(device_t& device) {
     util::u32_t* const device_offsets = arena.allocate_object<util::u32_t>(segments + 1);
     util::u32_t* const device_lengths = arena.allocate_object<util::u32_t>(segments);
     util::i16_t* const device_coordinates = arena.allocate_object<util::i16_t>(tokens * 3);
-    upload_to_device(util::device_address(device_rows), rows.data(), rows.size() * sizeof(util::f32_t));
-    upload_to_device(util::device_address(device_offsets), offsets, sizeof(offsets));
-    upload_to_device(util::device_address(device_lengths), lengths, sizeof(lengths));
-    upload_to_device(util::device_address(device_coordinates), coordinates, sizeof(coordinates));
+    util::expected_t uploaded = util::copy_host_to_device(std::span<util::f32_t const> {rows},
+                                                          util::f32r1_span_t {device_rows, rows.size()}, device.stream);
+    if (uploaded)
+        uploaded = util::copy_host_to_device(std::span {offsets}, util::u32r1_span_t {device_offsets, segments + 1},
+                                             device.stream);
+    if (uploaded)
+        uploaded = util::copy_host_to_device(std::span {lengths}, util::u32r1_span_t {device_lengths, segments},
+                                             device.stream);
+    if (uploaded)
+        uploaded = util::copy_host_to_device(
+            std::span {coordinates}, nk::tensor_span<util::i16_t, 1> {device_coordinates, tokens * 3}, device.stream);
+    if (!expect_true(uploaded, "block inputs upload: {}", uploaded.description_)) return;
     util::u32r1_view_t const segment_offsets {device_offsets, segments + 1}, segment_lengths {device_lengths, segments};
     util::i16r2_view_t const coordinate_view {device_coordinates, tokens, 3};
     util::f32r2_view_t const input {device_rows, tokens, hidden},
@@ -1480,7 +1512,7 @@ static void test_spectrum_replay(device_t& device) {
 
     // A shared offset gives the rows a pooled code's anisotropy, so the top eigenvalue stands out.
     st::basic_vector<util::f64_t> pooled_host;
-    st::basic_vector<nk_bf16_t> staging;
+    st::basic_vector<util::bf16_t> staging;
     if (!expect_true(!st::failed(pooled_host.resize(rows * hidden)) && !st::failed(staging.resize(rows * hidden)),
                      "host staging failed"))
         return;
@@ -1496,7 +1528,7 @@ static void test_spectrum_replay(device_t& device) {
     // BFloat16 ones the device's Gram reads.
     st::basic_vector<util::f64_t> units, rounded, inverse_norms, lower, direction, image, projections, solve,
         expected_force;
-    st::basic_vector<nk_bf16_t> rounded_staging;
+    st::basic_vector<util::bf16_t> rounded_staging;
     if (!expect_true(!st::failed(units.resize(rows * hidden)) && !st::failed(rounded.resize(rows * hidden)) &&
                          !st::failed(inverse_norms.resize(rows)) && !st::failed(lower.resize(hidden * hidden)) &&
                          !st::failed(direction.resize(hidden)) && !st::failed(image.resize(hidden)) &&
@@ -1582,7 +1614,10 @@ static void test_spectrum_replay(device_t& device) {
     util::bf16r2_tensor_arena_t pooled_grad = make_uninitialized<util::bf16r2_tensor_arena_t>({rows, hidden},
                                                                                               bf16_alloc);
     if (!expect_true(pooled && pooled_grad, "pooled rows allocation failed")) return;
-    upload_to_device(util::device_address(pooled.data()), staging.data(), staging.size() * sizeof(nk_bf16_t));
+    if (util::expected_t uploaded = util::copy_host_to_device(std::span<util::bf16_t const> {staging},
+                                                              pooled.span().flatten<1>(), device.stream);
+        !expect_true(uploaded, "pooled upload: {}", uploaded.description_))
+        return;
     if (util::expected_t zeroed = util::zero_async(pooled_grad.span(), device.stream);
         !expect_true(zeroed, "gradient zeroing: {}", zeroed.description_))
         return;

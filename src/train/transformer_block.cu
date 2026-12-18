@@ -160,7 +160,8 @@ __global__ void ut::dropout_kernel(util::bf16r1_span_t values, util::u32r1_view_
 }
 
 util::expected<rope_angles_t> rope_angles_t::make(util::gpu_arena_t& arena, util::u32_t max_positions,
-                                                  rope_shape_t shape, util::f32_t base) noexcept {
+                                                  rope_shape_t shape, util::f32_t base,
+                                                  util::executor_stream_t& stream) noexcept {
     using result_t = util::expected<rope_angles_t>;
     rope_angles_t angles;
     angles.shape_ = shape;
@@ -184,10 +185,11 @@ util::expected<rope_angles_t> rope_angles_t::make(util::gpu_arena_t& arena, util
                                             std::pow(static_cast<util::f64_t>(base),
                                                      -2.0 * pair / static_cast<util::f64_t>(denominators[axis])));
     }
-    if (CUresult result = util::upload_to_device(util::device_address(angles.angles_.data()), host_angles.data(),
-                                                 total * sizeof(util::f32_t));
-        result != CUDA_SUCCESS)
-        return util::cuda_failure<rope_angles_t>(result, "angle grid upload failed");
+    // A pageable source is staged before the async copy returns, so `host_angles` may die here.
+    if (util::expected_t uploaded = util::copy_host_to_device(std::span<util::f32_t const> {host_angles},
+                                                              angles.angles_.span(), stream);
+        !uploaded)
+        return result_t::fail(std::move(uploaded));
     return result_t {std::move(angles)};
 }
 

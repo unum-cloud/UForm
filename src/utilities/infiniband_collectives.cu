@@ -711,10 +711,13 @@ util::expected<util::infiniband_reach_t> util::infiniband_reach_t::make_(
         link.fault = fault;
         host_links[round] = link;
     }
-    if (CUresult result = util::upload_to_device(util::device_address(member.links_.data()), host_links.data(),
-                                                 layout.rounds * sizeof(util::infiniband_link_t));
-        result != CUDA_SUCCESS)
-        return util::cuda_failure<util::infiniband_reach_t>(result, "link table upload failed");
+    if (util::expected_t uploaded = util::copy_host_to_device(std::span<util::infiniband_link_t const> {host_links},
+                                                              member.links_.span(), stream);
+        !uploaded)
+        return result_t::fail(std::move(uploaded));
+    // Partners start posting once this returns, so the link table must have landed.
+    if (cuStreamSynchronize(util::native_stream(stream)) != CUDA_SUCCESS)
+        return result_t::fail(util::status_code_t::device_k, "Link table upload did not land");
     return result_t {std::move(member)};
 }
 

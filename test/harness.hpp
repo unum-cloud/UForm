@@ -126,10 +126,6 @@ inline util::expected<util::cuda_executor_t> spawn_test_executor(std::span<int c
     return util::cuda_executor_t::spawn(harness.cuda, devices, {}, harness, harness.scratch_limit);
 }
 
-#if defined(__CUDACC__)
-using util::upload_to_device;
-#endif
-
 /** Stops in an attached debugger, or dumps core without one; crash handlers leave SIGTRAP alone. */
 inline void trap_into_debugger() noexcept {
 #if UFORM_OS_WINDOWS_
@@ -746,9 +742,11 @@ template <typename tensor_type_>
     return product;
 }
 
+#if defined(__CUDACC__)
+
 /** Narrow @p values onto the BFloat16 grid in place, leaving their bit patterns in @p staging for
  *  a device upload. */
-[[nodiscard]] inline bool narrow_to_bf16(std::span<util::f64_t> values, std::span<nk_bf16_t> staging) noexcept {
+[[nodiscard]] inline bool narrow_to_bf16(std::span<util::f64_t> values, std::span<util::bf16_t> staging) noexcept {
     // Typed spans, as naming both dtypes of `nk::cast` also instantiates its block-scaled overload.
     auto [wide, wide_status] = nk::span_of<nk::f64_t>(values);
     auto [narrow, narrow_status] = nk::span_of<nk::bf16_t>(staging);
@@ -757,10 +755,12 @@ template <typename tensor_type_>
 }
 
 /** Widen the BFloat16 bit patterns of a device download in @p staging into @p values . */
-[[nodiscard]] inline bool widen_from_bf16(std::span<nk_bf16_t const> staging, std::span<util::f64_t> values) noexcept {
+[[nodiscard]] inline bool widen_from_bf16(std::span<util::bf16_t const> staging,
+                                          std::span<util::f64_t> values) noexcept {
     auto const [narrow, narrow_status] = nk::view_of<nk::bf16_t>(staging);
     auto [wide, wide_status] = nk::span_of<nk::f64_t>(values);
     return nk::succeeded(narrow_status) && nk::succeeded(wide_status) && nk::succeeded(nk::cast(narrow, wide));
 }
+#endif
 
 } // namespace unum::uform::test

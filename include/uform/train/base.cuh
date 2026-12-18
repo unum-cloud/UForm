@@ -400,7 +400,7 @@ struct base_replica_t {
      *  @p stream 's device. Constructs no stream or arena, and seeds nothing. */
     [[nodiscard]] static expected<base_replica_t> make(gpu_arena_t& arena, trainer_config_t const& config,
                                                        std::size_t vertices_per_mesh, gpu_numerics_t const& numerics,
-                                                       executor_stream_t const& stream) noexcept;
+                                                       executor_stream_t& stream) noexcept;
 
     /** Draw the keyed synthetic mixture into @ref batch — row partition and contents, pure
      *  functions of @c config.seed , @p data_epoch , and @p gpu_index_in_colocated_domain ,

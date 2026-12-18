@@ -361,7 +361,8 @@ struct row_partition_t {
         tower.video_patch_height = batch.video.patch_side;
         tower.video_patch_width = batch.video.patch_side;
         tower.video_channels = batch.video.channels;
-        util::u64_t const last_tube = static_cast<util::u64_t>(batch.max_columns_per_row - 1u) * batch.video.tube_frames + 1u;
+        util::u64_t const last_tube =
+            static_cast<util::u64_t>(batch.max_columns_per_row - 1u) * batch.video.tube_frames + 1u;
         positions = fu::max_of(positions, last_tube);
     }
     if (batch.contains(modality_t::audio_k)) tower.audio_chunk_samples = batch.audio.chunk_samples;
@@ -472,17 +473,16 @@ util::expected_t ut::save_weights(util::checkpoint_to_save_t& checkpoint, traine
 
 util::expected<base_replica_t> base_replica_t::make(util::gpu_arena_t& arena, trainer_config_t const& config,
                                                     std::size_t vertices_per_mesh, util::gpu_numerics_t const& numerics,
-                                                    util::executor_stream_t const& stream) noexcept {
+                                                    util::executor_stream_t& stream) noexcept {
     using result_t = util::expected<base_replica_t>;
     multimodal_batch_shape_t const& shape = config.batch;
     util::u32_t const max_tokens = shape.max_rows_per_gpu * shape.max_columns_per_row;
     encoder_tower_config_t const tower_config = tower_config_(config);
     if (tower_config.rope_max_positions > static_cast<util::u32_t>((std::numeric_limits<util::i16_t>::max)()))
-        return result_t::fail(
-            util::status_code_t::unsupported_k,
-            "coordinates reach {} positions, past the i16 ceiling of {} (columns={} tube_frames={})",
-            tower_config.rope_max_positions, (std::numeric_limits<util::i16_t>::max)(), shape.max_columns_per_row,
-            shape.video.tube_frames);
+        return result_t::fail(util::status_code_t::unsupported_k,
+                              "coordinates reach {} positions, past the i16 ceiling of {} (columns={} tube_frames={})",
+                              tower_config.rope_max_positions, (std::numeric_limits<util::i16_t>::max)(),
+                              shape.max_columns_per_row, shape.video.tube_frames);
 
     base_replica_t replica;
     auto [tower, make_tower_status] = encoder_tower_bf16_t::make(arena, tower_config, shape, numerics, stream);
