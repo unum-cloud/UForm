@@ -409,6 +409,8 @@ __global__ void transpose_bf16_kernel(bf16r2_view_t source, bf16r2_span_t destin
 /** Lift a NumKong status into the cell's diagnostics, naming the @p step that returned it. */
 [[nodiscard]] inline expected_t numkong_result(nk_status_t status, sz::string_view_t step) noexcept {
     if (status == nk_success_k) return {};
+    if (status == nk_missing_kernel_k)
+        return expected_t::fail(status_code_t::unsupported_k, "{} has no kernel for this GPU class", step);
     return expected_t::fail(status_code_t::device_k, "{} failed: {}", step, nk_status_name(status));
 }
 
