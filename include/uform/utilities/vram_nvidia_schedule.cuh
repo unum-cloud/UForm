@@ -435,10 +435,11 @@ __global__ void transpose_bf16_kernel(bf16r2_view_t source, bf16r2_span_t destin
 [[nodiscard]] expected_t pack_transposed_bf16(bf16r2_view_t b_transposed, b8r1_span_t packed,
                                               gpu_numerics_t const& numerics, executor_stream_t& stream) noexcept;
 
-/** Enqueue the Float32 product @c c=a · Bᵀ against @p packed_b , the pack of a
- *  @b [columns,depth] B with @c columns=c.extent(1) and @c depth=a.extent(1) . NumKong
- *  products replay bit-identically. */
-[[nodiscard]] expected_t multiply_bf16(bf16r2_view_t a, b8r1_view_t packed_b, f32r2_span_t c,
+/** Enqueue the Float32 product @c c=a · Bᵀ against @p packed_b , the pack of a @b [columns,depth]
+ *  B with @c columns=c.extent(1) and @c depth=a.extent(1) , splitting the depth as far as
+ *  @p workspace , sized by @ref multiply_workspace_bytes_bf16 , allows; an empty one keeps it
+ *  whole. NumKong products replay bit-identically. */
+[[nodiscard]] expected_t multiply_bf16(bf16r2_view_t a, b8r1_view_t packed_b, f32r2_span_t c, b8r1_span_t workspace,
                                        gpu_numerics_t const& numerics, executor_stream_t& stream) noexcept;
 
 /** Pack @p weight @b [outputs,inputs] as the B operand of its forward product into @p packed , and
@@ -447,13 +448,12 @@ __global__ void transpose_bf16_kernel(bf16r2_view_t source, bf16r2_span_t destin
 [[nodiscard]] expected_t pack_weight_bf16(bf16r2_view_t weight, b8r1_span_t packed, b8r1_span_t packed_transposed,
                                           gpu_numerics_t const& numerics, executor_stream_t& stream) noexcept;
 
-/** The workspace bytes @ref weight_gradient_bf16 runs fastest with for a @b [outputs,inputs] weight
- *  over @p tokens under @p numerics on @p stream 's device, where NumKong splits the token depth
+/** The workspace bytes @ref multiply_bf16 runs fastest with for a @b [rows,depth] A against a
+ *  @b [columns,depth] B under @p numerics on @p stream 's device, where NumKong splits the depth
  *  into slices it sums in a fixed order. */
-[[nodiscard]] expected<std::size_t> weight_gradient_workspace_bytes_bf16(std::size_t outputs, std::size_t inputs,
-                                                                         std::size_t tokens,
-                                                                         gpu_numerics_t const& numerics,
-                                                                         executor_stream_t const& stream) noexcept;
+[[nodiscard]] expected<std::size_t> multiply_workspace_bytes_bf16(std::size_t rows, std::size_t columns,
+                                                                  std::size_t depth, gpu_numerics_t const& numerics,
+                                                                  executor_stream_t const& stream) noexcept;
 
 /**
  *  @brief One weight gradient @c dW=dYᵀ · X : transposes @p output_grad with token rows padded
@@ -465,8 +465,8 @@ __global__ void transpose_bf16_kernel(bf16r2_view_t source, bf16r2_span_t destin
  *  @param[in] transposed_grad At least <tt>outputs × round_up(tokens,8)</tt> scalars of scratch.
  *  @param[in] packed_input At least @ref pack_bytes_bf16 of @c [inputs,tokens] .
  *  @param[in] product At least @c outputs · inputs Float32 scalars of scratch.
- *  @param[in] workspace At least @ref weight_gradient_workspace_bytes_bf16 , or empty for
- *      the unsplit product.
+ *  @param[in] workspace At least @ref multiply_workspace_bytes_bf16 of @c [outputs,inputs,tokens] ,
+ *      or empty for the unsplit product.
  *  @param[in,out] stream The stream every launch enqueues on.
  */
 [[nodiscard]] expected_t weight_gradient_bf16(bf16r2_view_t output_grad, bf16r2_view_t input, bf16r2_span_t weight_grad,

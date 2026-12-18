@@ -149,14 +149,15 @@ util::expected_t util::pack_transposed_bf16(util::bf16r2_view_t b_transposed, ut
 }
 
 util::expected_t util::multiply_bf16(util::bf16r2_view_t a, util::b8r1_view_t packed_b, util::f32r2_span_t c,
-                                     util::gpu_numerics_t const& numerics, util::executor_stream_t& stream) noexcept {
+                                     util::b8r1_span_t workspace, util::gpu_numerics_t const& numerics,
+                                     util::executor_stream_t& stream) noexcept {
     if (c.extent(0) != a.extent(0))
         return util::expected_t::fail(util::status_code_t::unsupported_k, "[{}x{}]·Bᵀ cannot fill [{}x{}]", a.extent(0),
                                       a.extent(1), c.extent(0), c.extent(1));
     return util::numkong_result(
         numerics.multiply_bf16(nk::as_values<nk_bf16_t>(nk::as_bytes(a)).data(), packed_b.data(), c.data(), a.extent(0),
-                               c.extent(1), a.extent(1), a.stride_bytes(0), c.stride_bytes(0), NUMKONG_NULL, 0,
-                               util::numkong_stream(stream)),
+                               c.extent(1), a.extent(1), a.stride_bytes(0), c.stride_bytes(0), workspace.data(),
+                               workspace.extent(0), util::numkong_stream(stream)),
         "product");
 }
 
@@ -168,17 +169,15 @@ util::expected_t util::pack_weight_bf16(util::bf16r2_view_t weight, util::b8r1_s
     return staged;
 }
 
-util::expected<std::size_t> util::weight_gradient_workspace_bytes_bf16(std::size_t outputs, std::size_t inputs,
-                                                                       std::size_t tokens,
-                                                                       util::gpu_numerics_t const& numerics,
-                                                                       util::executor_stream_t const& stream) noexcept {
+util::expected<std::size_t> util::multiply_workspace_bytes_bf16(std::size_t rows, std::size_t columns,
+                                                                std::size_t depth, util::gpu_numerics_t const& numerics,
+                                                                util::executor_stream_t const& stream) noexcept {
     nk_workspace_t workspace {};
-    if (nk_status_t const status = numerics.multiply_workspace_bf16(outputs, inputs, tokens, &workspace,
-                                                                    util::numkong_stream(stream));
-        status != nk_success_k)
-        return util::expected<std::size_t>::fail(util::status_code_t::device_k,
-                                                 "weight gradient workspace sizing [{}x{}x{}] failed: {}", outputs,
-                                                 inputs, tokens, nk_status_name(status));
+    if (util::expected_t sized = util::numkong_result(
+            numerics.multiply_workspace_bf16(rows, columns, depth, &workspace, util::numkong_stream(stream)),
+            "product workspace sizing");
+        !sized)
+        return util::expected<std::size_t>::fail(std::move(sized));
     return util::expected<std::size_t> {static_cast<std::size_t>(workspace.fastest_bytes)};
 }
 

@@ -281,9 +281,9 @@ struct transformer_scratch_t {
     /** The NumKong pack of @c Xᵀ , sized for the largest. */
     b8r1_tensor_arena_t packed_input {};
 
-    /** The ordered depth slices of each weight gradient's product, sized for the most any
-     *  of them takes. */
-    b8r1_tensor_arena_t weight_gradient_workspace {};
+    /** The ordered depth slices of every product's forward, data and weight gradient, sized for
+     *  the most any of them takes. */
+    b8r1_tensor_arena_t product_workspace {};
 
     /** The forward results a block's backward reads, shared by every block of the stack: backward
      *  replays a block's forward from its stashed input to refill them, so one set serves every

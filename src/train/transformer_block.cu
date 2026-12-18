@@ -457,6 +457,7 @@ util::expected<transformer_scratch_t> transformer_scratch_t::make(
                                             {hidden, ffn},        {hidden, hidden}, {token_width, hidden}};
     std::size_t const fixed_shapes = std::size(weight_shapes);
     // Partials grow with depth until splits saturate; the ceiling keeps the envelope's fit convex.
+    // Forward and data-gradient products split within it: their partials stay smaller at any rows.
     std::size_t const deepest = (std::numeric_limits<util::u32_t>::max)();
     std::size_t workspace_bytes = 0;
     for (std::size_t shape = 0; shape != fixed_shapes + entry_inputs.size(); ++shape) {
@@ -464,8 +465,8 @@ util::expected<transformer_scratch_t> transformer_scratch_t::make(
         std::size_t const outputs = fixed ? weight_shapes[shape][0] : hidden;
         std::size_t const weight_inputs = fixed ? weight_shapes[shape][1] : entry_inputs[shape - fixed_shapes];
         if (outputs == 0 || weight_inputs == 0) continue;
-        auto [shape_bytes, measure_status] = util::weight_gradient_workspace_bytes_bf16(outputs, weight_inputs, deepest,
-                                                                                        numerics, stream);
+        auto [shape_bytes, measure_status] = util::multiply_workspace_bytes_bf16(outputs, weight_inputs, deepest,
+                                                                                 numerics, stream);
         if (!measure_status) return result_t::fail(std::move(measure_status));
         workspace_bytes = fu::max_of(workspace_bytes, shape_bytes);
     }
@@ -489,7 +490,7 @@ util::expected<transformer_scratch_t> transformer_scratch_t::make(
                                      b8_alloc) &&
         util::allocate_uninitialized(scratch.weight_grad_products, {fu::max_of(widest, inputs) * hidden}, f32_alloc) &&
         util::allocate_uninitialized(scratch.packed_input, {packed_bytes}, b8_alloc) &&
-        (util::allocate_uninitialized(scratch.weight_gradient_workspace, {workspace_bytes}, b8_alloc) ||
+        (util::allocate_uninitialized(scratch.product_workspace, {workspace_bytes}, b8_alloc) ||
          workspace_bytes == 0) &&
         util::allocate_uninitialized(scratch.qkv_products, {tokens, 3 * hidden}, f32_alloc) &&
         util::allocate_uninitialized(scratch.attn_residual, {tokens, hidden}, f32_alloc) &&
@@ -652,7 +653,8 @@ util::expected_t transformer_block_bf16_t::forward(util::f32r2_view_t input, uti
             "pre-attention norm");
     if (staged)
         staged = util::multiply_bf16(scratch_->normalized.view(), packed_weights_[product_qkv_k].view(),
-                                     scratch_->qkv_products.span(), numerics_, stream);
+                                     scratch_->qkv_products.span(), scratch_->product_workspace.span(), numerics_,
+                                     stream);
     // `nk_cast` has no row stride, so narrowing V narrows whole rows; the QK-norm then overwrites the Q|K slices.
     if (staged)
         staged = util::numkong_result(numerics_.cast(scratch_->qkv_products.data(), nk_f32_k, packed_qkv.data(),
@@ -696,7 +698,7 @@ util::expected_t transformer_block_bf16_t::forward(util::f32r2_view_t input, uti
     // Out-projection, the residual into the Float32 stream, and the post-attention
     // norm narrowing it.
     staged = util::multiply_bf16(scratch_->attn_output.view(), packed_weights_[product_out_k].view(),
-                                 scratch_->attn_residual.span(), numerics_, stream);
+                                 scratch_->attn_residual.span(), scratch_->product_workspace.span(), numerics_, stream);
     if (staged)
         staged = util::numkong_result(numerics_.sum_f32(scratch_->attn_residual.data(), input.data(), tokens * hidden,
                                                         scratch_->attn_residual.data(), util::numkong_stream(stream)),
@@ -714,7 +716,8 @@ util::expected_t transformer_block_bf16_t::forward(util::f32r2_view_t input, uti
     // down product, residual.
     if (staged)
         staged = util::multiply_bf16(scratch_->mlp_normalized.view(), packed_weights_[product_gate_up_k].view(),
-                                     scratch_->gate_up_products.span(), numerics_, stream);
+                                     scratch_->gate_up_products.span(), scratch_->product_workspace.span(), numerics_,
+                                     stream);
     util::f32_t const* const gate = scratch_->gate_up_products.data();
     std::size_t const gate_up_stride = 2 * ffn * sizeof(util::f32_t);
     if (staged)
@@ -728,7 +731,7 @@ util::expected_t transformer_block_bf16_t::forward(util::f32r2_view_t input, uti
                                       "SwiGLU narrowing");
     if (staged)
         staged = util::multiply_bf16(scratch_->silu_up.view(), packed_weights_[product_down_k].view(), output,
-                                     numerics_, stream);
+                                     scratch_->product_workspace.span(), numerics_, stream);
     if (staged)
         staged = util::numkong_result(numerics_.sum_f32(output.data(), scratch_->attn_residual.data(), tokens * hidden,
                                                         output.data(), util::numkong_stream(stream)),
@@ -776,7 +779,7 @@ util::expected_t transformer_block_bf16_t::backward(util::f32r2_view_t output_gr
                                util::bf16r2_span_t weight_grad) noexcept {
         return util::weight_gradient_bf16(product_grad, product_input, weight_grad, scratch.transposed_grad.span(),
                                           scratch.packed_input.span(), scratch.weight_grad_products.span(),
-                                          scratch.weight_gradient_workspace.span(), numerics_, stream);
+                                          scratch.product_workspace.span(), numerics_, stream);
     };
 
     // MLP backward: the output gradient narrows into the A operand of
@@ -787,7 +790,7 @@ util::expected_t transformer_block_bf16_t::backward(util::f32r2_view_t output_gr
         "output gradient narrowing");
     if (staged)
         staged = util::multiply_bf16(hidden_narrowed, packed_weights_transposed_[product_down_k].view(), silu_up_grad,
-                                     numerics_, stream);
+                                     scratch.product_workspace.span(), numerics_, stream);
     if (staged) staged = weight_gradient(hidden_narrowed, scratch_->silu_up.view(), down_weight_grad_.span());
     // The gate/up gradient overwrites the narrowed output gradient both
     // down-projection products consumed.
@@ -797,7 +800,7 @@ util::expected_t transformer_block_bf16_t::backward(util::f32r2_view_t output_gr
             scratch_->gate_up_products.view(), util::f32r2_view_t {silu_up_grad}, gate_up_grad);
     if (staged)
         staged = util::multiply_bf16(gate_up_grad, packed_weights_transposed_[product_gate_up_k].view(),
-                                     hidden_products, numerics_, stream);
+                                     hidden_products, scratch.product_workspace.span(), numerics_, stream);
     if (staged) staged = weight_gradient(gate_up_grad, scratch_->mlp_normalized.view(), gate_up_weight_grad_.span());
 
     // Post-attention norm backward: the residual-stream gradient adds the output gradient.
@@ -817,7 +820,7 @@ util::expected_t transformer_block_bf16_t::backward(util::f32r2_view_t output_gr
                                       "residual gradient narrowing");
     if (staged)
         staged = util::multiply_bf16(hidden_narrowed, packed_weights_transposed_[product_out_k].view(), hidden_products,
-                                     numerics_, stream);
+                                     scratch.product_workspace.span(), numerics_, stream);
     if (staged) staged = weight_gradient(hidden_narrowed, scratch_->attn_output.view(), out_weight_grad_.span());
 
     // Attention backward into the zeroed Float32 dQ|dK|dV rows, narrowed into the packed gradient,
@@ -862,7 +865,7 @@ util::expected_t transformer_block_bf16_t::backward(util::f32r2_view_t output_gr
     // the residual-stream gradient.
     if (staged)
         staged = util::multiply_bf16(scratch.packed_qkv.view(), packed_weights_transposed_[product_qkv_k].view(),
-                                     hidden_products, numerics_, stream);
+                                     hidden_products, scratch.product_workspace.span(), numerics_, stream);
     if (staged)
         staged = weight_gradient(scratch.packed_qkv.view(), scratch_->normalized.view(), qkv_weight_grad_.span());
     if (staged)

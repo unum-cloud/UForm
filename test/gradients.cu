@@ -1328,6 +1328,56 @@ static void test_block_host_replay(device_t& device) {
     for (util::u32_t role = 0; role != 3u; ++role)
         expect_true(worst_grad[role] <= 0.02 * largest_grad[role], "{}: off by {:.4g} of {:.4g} over {} segments",
                     roles[role], worst_grad[role], largest_grad[role], segments);
+
+    // A finite sum of 2¹²⁷ split in the block's workspace: -2¹²⁷ opens the first depth
+    // slice, and two +2¹²⁷ terms an MMA step apart close the last, whose partial overflows.
+    std::size_t const depth = ffn;
+    util::f64_t const row_term = std::ldexp(1.0, 64), weight_term = std::ldexp(1.0, 63), sum = std::ldexp(1.0, 127);
+    auto [split_bytes, split_status] = util::multiply_workspace_bytes_bf16(tokens, hidden, depth, device.numerics,
+                                                                           device.stream);
+    if (!expect_true(split_status && split_bytes != 0 && split_bytes <= scratch.product_workspace.size(),
+                     "the [{}x{}x{}] product splits within the block's workspace", tokens, hidden, depth))
+        return;
+    st::basic_vector<util::f64_t> extreme_rows, extreme_weights;
+    st::basic_vector<util::bf16_t> weights_staging;
+    st::basic_vector<util::f32_t> extreme_products;
+    if (!expect_true(!st::failed(extreme_rows.resize(tokens * depth)) &&
+                         !st::failed(extreme_weights.resize(hidden * depth)) &&
+                         !st::failed(extreme_products.resize(tokens * hidden)),
+                     "host staging failed"))
+        return;
+    std::fill(extreme_rows.begin(), extreme_rows.end(), 0.0);
+    std::fill(extreme_weights.begin(), extreme_weights.end(), 0.0);
+    f64r2_span_t const extreme_row_cells {extreme_rows.data(), tokens, depth};
+    f64r2_span_t const extreme_weight_cells {extreme_weights.data(), hidden, depth};
+    for (std::size_t const inner : {std::size_t {0}, depth - 17, depth - 1}) extreme_row_cells[0, inner] = row_term;
+    for (std::size_t column = 0; column != hidden; ++column)
+        extreme_weight_cells[column, 0] = -weight_term, extreme_weight_cells[column, depth - 17] = weight_term,
+                                     extreme_weight_cells[column, depth - 1] = weight_term;
+    util::bf16_t* const device_rows = arena.allocate_object<util::bf16_t>(tokens * depth);
+    util::bf16_t* const device_weights = arena.allocate_object<util::bf16_t>(hidden * depth);
+    util::f32_t* const device_products = arena.allocate_object<util::f32_t>(tokens * hidden);
+    auto [packed_weights, pack_status] = util::allocate_pack_bf16(hidden, depth, device.numerics, arena);
+    if (!expect_true(device_rows && device_weights && device_products && pack_status &&
+                         upload_narrowed_(extreme_rows, staging, device_rows, device.stream) &&
+                         upload_narrowed_(extreme_weights, weights_staging, device_weights, device.stream),
+                     "extreme operands staging failed"))
+        return;
+    util::expected_t multiplied = util::pack_bf16(util::bf16r2_view_t {device_weights, hidden, depth},
+                                                  packed_weights.span(), device.numerics, device.stream);
+    if (multiplied)
+        multiplied = util::multiply_bf16(util::bf16r2_view_t {device_rows, tokens, depth}, packed_weights.view(),
+                                         util::f32r2_span_t {device_products, tokens, hidden},
+                                         scratch.product_workspace.span(), device.numerics, device.stream);
+    if (!expect_true(multiplied, "extreme product: {}", multiplied.description_)) return;
+    cuStreamSynchronize(util::native_stream(device.stream));
+    cuMemcpyDtoH(extreme_products.data(), util::device_address(device_products),
+                 extreme_products.size() * sizeof(util::f32_t));
+    std::size_t missed = 0;
+    for (std::size_t column = 0; column != hidden; ++column)
+        missed += !(std::fabs(extreme_products[column] - sum) <= 0.01 * sum);
+    expect_true(missed == 0, "the split product of finite sum 2¹²⁷ missed it in {} of {} columns, as {}", missed,
+                hidden, extreme_products[0]);
 }
 
 /** A block's forward replayed from its own @c input() after another block's forward

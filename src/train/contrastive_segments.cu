@@ -958,7 +958,7 @@ util::expected_t contrastive_segments_t::score_(util::bf16r2_view_t vertices,
     util::f32r2_view_t const from_vertex_norms_view = from_vertex_norms_.view();
     auto multiply = [&](util::bf16r2_view_t a, util::bf16r2_view_t b, util::f32r2_span_t c) noexcept {
         util::expected_t multiplied = util::pack_bf16(b, packed_.span(), numerics_, stream);
-        if (multiplied) multiplied = util::multiply_bf16(a, packed_.view(), c, numerics_, stream);
+        if (multiplied) multiplied = util::multiply_bf16(a, packed_.view(), c, util::b8r1_span_t {}, numerics_, stream);
         return multiplied;
     };
 
@@ -1107,7 +1107,7 @@ util::expected_t contrastive_segments_t::operator()(util::bf16r2_view_t vertices
     auto multiply_transposed = [&](util::bf16r2_view_t a, util::bf16r2_view_t b_transposed,
                                    util::f32r2_span_t c) noexcept {
         util::expected_t multiplied = util::pack_transposed_bf16(b_transposed, packed_.span(), numerics_, stream);
-        if (multiplied) multiplied = util::multiply_bf16(a, packed_.view(), c, numerics_, stream);
+        if (multiplied) multiplied = util::multiply_bf16(a, packed_.view(), c, util::b8r1_span_t {}, numerics_, stream);
         return multiplied;
     };
 

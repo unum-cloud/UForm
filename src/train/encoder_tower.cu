@@ -233,12 +233,12 @@ static __global__ void tower_audio_segment_kernel_(nk::tensor_view<util::f32_t, 
 static util::expected_t head_forward_(util::bf16r2_view_t normalized, util::b8r1_tensor_arena_t const& packed_fc1,
                                       util::b8r1_tensor_arena_t const& packed_fc2, util::bf16r2_span_t hidden_state,
                                       util::bf16r2_span_t activated, util::f32r2_span_t products,
-                                      util::bf16r2_span_t vertices, util::gpu_numerics_t const& numerics,
-                                      util::executor_stream_t& stream) noexcept {
+                                      util::b8r1_span_t workspace, util::bf16r2_span_t vertices,
+                                      util::gpu_numerics_t const& numerics, util::executor_stream_t& stream) noexcept {
     std::size_t const cells = normalized.extent(0) * normalized.extent(1);
     dim3 const cell_grid {static_cast<util::u32_t>(util::divide_round_up(cells, util::kernel_block_size_default_k)), 1u,
                           1u};
-    util::expected_t staged = util::multiply_bf16(normalized, packed_fc1.view(), products, numerics, stream);
+    util::expected_t staged = util::multiply_bf16(normalized, packed_fc1.view(), products, workspace, numerics, stream);
     if (staged)
         staged = util::numkong_result(numerics.cast(products.data(), nk_f32_k, hidden_state.data(), nk_bf16_k, cells,
                                                     util::numkong_stream(stream)),
@@ -246,7 +246,7 @@ static util::expected_t head_forward_(util::bf16r2_view_t normalized, util::b8r1
     if (staged)
         staged = util::launch_kernel(&tower_silu_kernel_, cell_grid, dim3 {util::kernel_block_size_default_k, 1u, 1u},
                                      stream, hidden_state.flatten<1>(), activated.flatten<1>());
-    if (staged) staged = util::multiply_bf16(activated, packed_fc2.view(), products, numerics, stream);
+    if (staged) staged = util::multiply_bf16(activated, packed_fc2.view(), products, workspace, numerics, stream);
     if (staged)
         staged = util::numkong_result(
             numerics.cast(products.data(), nk_f32_k, vertices.data(), nk_bf16_k, cells, util::numkong_stream(stream)),
@@ -324,7 +324,7 @@ static util::expected_t project_media_entries(
     util::b8r1_tensor_arena_t& packed_image, util::f32r1_tensor_arena_t& video_mean,
     util::f32r1_tensor_arena_t& video_inverse_std, util::b8r1_tensor_arena_t& packed_video,
     util::b8r1_tensor_arena_t& packed_audio, util::f32r2_span_t entry_state, util::f32r1_span_t products,
-    util::gpu_numerics_t const& numerics, util::executor_stream_t& stream) noexcept {
+    util::b8r1_span_t workspace, util::gpu_numerics_t const& numerics, util::executor_stream_t& stream) noexcept {
     std::size_t const columns = batch.tokens.extent(1);
     std::size_t const live_tokens = static_cast<std::size_t>(batch.tokens.extent(0)) * columns;
     std::size_t const hidden = entry_state.extent(1);
@@ -337,7 +337,7 @@ static util::expected_t project_media_entries(
 
     auto add_projection = [&](util::bf16r2_view_t patches,
                               util::b8r1_tensor_arena_t const& packed) noexcept -> expected_t {
-        util::expected_t staged = util::multiply_bf16(patches, packed.view(), projected, numerics, stream);
+        util::expected_t staged = util::multiply_bf16(patches, packed.view(), projected, workspace, numerics, stream);
         if (staged)
             staged = util::numkong_result(numerics.sum_f32(entry_state.data(), projected.data(), live_tokens * hidden,
                                                            entry_state.data(), util::numkong_stream(stream)),
@@ -409,7 +409,7 @@ static util::expected_t project_media_weight_grads(
     auto weight_gradient = [&](util::bf16r2_view_t patches, util::bf16r2_span_t projection_grad) noexcept {
         return util::weight_gradient_bf16(entry_grad, patches, projection_grad, scratch.transposed_grad.span(),
                                           scratch.packed_input.span(), scratch.weight_grad_products.span(),
-                                          scratch.weight_gradient_workspace.span(), numerics, stream);
+                                          scratch.product_workspace.span(), numerics, stream);
     };
     // One pixel modality's weight grad: re-stage its cells, then fold the whole entry
     // gradient against them.
@@ -946,8 +946,8 @@ util::expected_t tower_token_head_t::forward(util::bf16r2_view_t states, multimo
         staged = util::launch_kernel(&rmsnorm_forward_kernel, row_grid, block_shape, stream, gathered_.view(),
                                      norm_scale_.view(), normalized_.span(), inverse_rms_.span(), epsilon_);
     if (staged)
-        staged = util::multiply_bf16(normalized_.view(), packed_projection_.view(), projected_.span(), numerics_,
-                                     stream);
+        staged = util::multiply_bf16(normalized_.view(), packed_projection_.view(), projected_.span(),
+                                     util::b8r1_span_t {}, numerics_, stream);
     if (staged)
         staged = util::launch_kernel(&tower_token_normalize_kernel_, row_grid, block_shape, stream, projected_.view(),
                                      inverse_norms_.span(), vectors_.span(), epsilon_);
@@ -973,11 +973,11 @@ util::expected_t tower_token_head_t::backward(util::bf16r2_view_t vectors_grad, 
     if (staged)
         staged = util::weight_gradient_bf16(projected_grad_.view(), normalized_.view(), projection_grad_.span(),
                                             scratch.transposed_grad.span(), scratch.packed_input.span(),
-                                            scratch.weight_grad_products.span(),
-                                            scratch.weight_gradient_workspace.span(), numerics_, stream);
+                                            scratch.weight_grad_products.span(), scratch.product_workspace.span(),
+                                            numerics_, stream);
     if (staged)
-        staged = util::multiply_bf16(projected_grad_.view(), packed_projection_transposed_.view(), products, numerics_,
-                                     stream);
+        staged = util::multiply_bf16(projected_grad_.view(), packed_projection_transposed_.view(), products,
+                                     scratch.product_workspace.span(), numerics_, stream);
     // The normalized stash is dead once the projection's weight gradient read it, so it holds the
     // narrowed data gradient into the norm's backward.
     if (staged)
@@ -1092,10 +1092,10 @@ util::expected_t encoder_tower_bf16_t::forward(multimodal_batch_on_gpu_t const& 
                                                      live_tokens * hidden, util::numkong_stream(stream)),
                                       "entry widening");
     if (staged)
-        staged = project_media_entries(batch, patch_scratch_, image_pixel_mean_, image_pixel_inverse_std_,
-                                       packed_image_projection_, video_pixel_mean_, video_pixel_inverse_std_,
-                                       packed_video_projection_, packed_audio_projection_, activations_b_.span(),
-                                       scratch_->products.span(), numerics_, stream);
+        staged = project_media_entries(
+            batch, patch_scratch_, image_pixel_mean_, image_pixel_inverse_std_, packed_image_projection_,
+            video_pixel_mean_, video_pixel_inverse_std_, packed_video_projection_, packed_audio_projection_,
+            activations_b_.span(), scratch_->products.span(), scratch_->product_workspace.span(), numerics_, stream);
     if (!staged) return staged;
 
     // The block stack keeps the Float32 residual stream: layer n reads layer n-1's output,
@@ -1146,7 +1146,7 @@ util::expected_t encoder_tower_bf16_t::forward(multimodal_batch_on_gpu_t const& 
     if (!staged) return staged;
     return head_forward_(head_normalized_.view(), packed_head_fc1_, packed_head_fc2_, head_hidden_.span(),
                          head_activated_.span(), util::f32r2_span_t {scratch_->products.data(), segments, hidden},
-                         vertices, numerics_, stream);
+                         scratch_->product_workspace.span(), vertices, numerics_, stream);
 }
 
 util::expected_t encoder_tower_bf16_t::patchify_media_targets(multimodal_batch_on_gpu_t const& batch,
@@ -1241,12 +1241,12 @@ util::expected_t encoder_tower_bf16_t::backward(util::bf16r2_view_t vertices_gra
                                    util::bf16r2_span_t weight_grad) noexcept {
             return util::weight_gradient_bf16(product_grad, product_input, weight_grad, scratch.transposed_grad.span(),
                                               scratch.packed_input.span(), scratch.weight_grad_products.span(),
-                                              scratch.weight_gradient_workspace.span(), numerics_, stream);
+                                              scratch.product_workspace.span(), numerics_, stream);
         };
         auto data_gradient = [&](util::bf16r2_view_t product_grad,
                                  util::b8r1_tensor_arena_t const& packed_transposed) noexcept {
             util::expected_t multiplied = util::multiply_bf16(product_grad, packed_transposed.view(), head_products,
-                                                              numerics_, stream);
+                                                              scratch.product_workspace.span(), numerics_, stream);
             if (multiplied)
                 multiplied = util::numkong_result(numerics_.cast(head_products.data(), nk_f32_k, segment_grad_a_.data(),
                                                                  nk_bf16_k, head_cells, util::numkong_stream(stream)),
@@ -1683,7 +1683,7 @@ util::expected_t encoder_tower_e4m3_t::forward(multimodal_batch_on_gpu_t const& 
             staged = project_media_entries(batch, patch_scratch_, image_pixel_mean_, image_pixel_inverse_std_,
                                            packed_image_projection_, video_pixel_mean_, video_pixel_inverse_std_,
                                            packed_video_projection_, packed_audio_projection_, entry_state,
-                                           products_.span(), numerics_, stream);
+                                           products_.span(), util::b8r1_span_t {}, numerics_, stream);
         if (staged)
             staged = util::numkong_result(numerics_.cast(entry_state.data(), nk_f32_k, entry_output_.data(), nk_bf16_k,
                                                          cells, util::numkong_stream(stream)),
@@ -1728,6 +1728,6 @@ util::expected_t encoder_tower_e4m3_t::forward(multimodal_batch_on_gpu_t const& 
                                  config_.block.rms_eps);
     if (!staged) return staged;
     return head_forward_(head_normalized_.view(), packed_head_fc1_, packed_head_fc2_, head_hidden_.span(),
-                         head_activated_.span(), util::f32r2_span_t {products_.data(), segments, hidden}, vertices,
-                         numerics_, stream);
+                         head_activated_.span(), util::f32r2_span_t {products_.data(), segments, hidden},
+                         util::b8r1_span_t {}, vertices, numerics_, stream);
 }
