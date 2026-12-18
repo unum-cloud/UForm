@@ -1,4 +1,4 @@
-# `uform_base`, the trainer, and `uform_eval` and `uform_grow`, which score and grow its checkpoints, at the build root
+# `uform_base`, the trainer, and `uform_eval` and `uform_grow`, which calibrate and grow its checkpoints, at the build root
 # beside the suites and bundled with them by `uform_bundle`. `uform_base` reads its enumerators through the C names.
 set(CMAKE_JOB_POOL_COMPILE uform_cuda_units)
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}")
@@ -11,7 +11,6 @@ target_link_libraries(
     PRIVATE uform::static
             uform::train
             numkong::types
-            numkong::static
             forkunion::cpp
             smashtable::header
             yyjson

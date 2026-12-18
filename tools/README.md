@@ -1,6 +1,6 @@
 # UForm Tools
 
-Three binaries train, score and grow UForm checkpoints, each through the library the C interface wraps, for operators running training jobs.
+Three binaries train, calibrate and grow UForm checkpoints, each through the library the C interface wraps, for operators running training jobs.
 They build with `-D UFORM_BUILD_TOOLS=ON` beside `-D UFORM_BUILD_TRAIN=ON`, and land at the build root beside the suites.
 
 ## Commands
@@ -10,7 +10,7 @@ Each binary does one job, and `--help` prints its flags:
 | Command                                 | Job                                                                 |
 | :-------------------------------------- | :------------------------------------------------------------------ |
 | `uform_base --tier <name>`              | Trains a tier on a mixture and writes checkpoints                   |
-| `uform_eval <checkpoint>`               | Scores retrieval, or calibrates the choice head                     |
+| `uform_eval <checkpoint>`               | Calibrates the choice head                                          |
 | `uform_grow <in> <out> --deepen`        | Doubles a checkpoint's depth or width, verified against the source  |
 
 ## Training
@@ -24,18 +24,18 @@ uform_base --tier small --mixture scripts/mixtures/text_contrastive.json --objec
 `--choices-weight` also trains calibrated choices through the byte decoder: a softmax over each item's legal bytes alone, scored by a soft cross-entropy and a Brier term that `--brier-weight` weighs.
 The regularizer, pair-loss and late-interaction flags are described with their math in [`include/uform/train/README.md`](../include/uform/train/README.md).
 
-## Evaluation & Calibration
+## Choice Calibration
 
-`uform_eval <checkpoint>` scores a checkpoint through the C interface as Recall@1, @5 and @10 in both directions between captions and media, on host threads or in the VRAM of the GPU `--gpu` names:
+`uform_eval <checkpoint> --calibrate` fits one inverse temperature per question type on held-out choices through the C interface, on host threads or in the VRAM of the GPU `--gpu` names:
 
 ```bash
-uform_eval small.safetensors --coco /data/coco2017 --gpu 0
-uform_eval small.safetensors --calibrate choices.jsonl --output calibrated.safetensors
+uform_eval small.safetensors --calibrate choices.jsonl --output calibrated.safetensors --gpu 0
 ```
 
-`--coco` takes COCO 2017 val, `--msrvtt` the MSR-VTT 1K-A test, `--clotho` the Clotho evaluation set, and `--coco-sm` the COCO-SM captions in 21 languages.
-`--calibrate` fits one inverse temperature per question type on held-out choices, printing each group's negative log-likelihood and top-choice calibration error before and after.
-It writes the checkpoint again with them as `choices.inverse_temperatures`, which `uform_text_choose` reads, and a checkpoint without them chooses at an inverse temperature of 1.
+It prints each group's negative log-likelihood and top-choice calibration error before and after.
+It writes the checkpoint again with the fitted temperatures as `choices.inverse_temperatures`, which `uform_text_choose` reads, and a checkpoint without them chooses at an inverse temperature of 1.
+Without `--calibrate` it prints its usage and exits with 1.
+Retrieval benchmarks on COCO, MSR-VTT, Clotho and COCO-SM run in [EmbedEval](https://github.com/ashvardanian/EmbedEval).
 
 ## Checkpoint Growth
 
@@ -61,7 +61,7 @@ Every binary exits with one of 3 codes:
 - `1`: a flag, a variable or the run failed, with one line saying why, as `--batch="0" does not parse, expected a positive count`.
 - `130`: a SIGINT or SIGTERM stopped the run.
 
-Every step of a long run prints `<phase>: <completed> of <total> <unit>` at most once a second, as `train: 120 of 1000 steps` or `coco: 2048 of 25010 captions`, and the library's own progress reports print through the same line.
+Every step of a long run prints `<phase>: <completed> of <total> <unit>` at most once a second, as `train: 120 of 1000 steps` or `calibrate: 2048 of 20000 choices`, and the library's own progress reports print through the same line.
 The first signal stops the run at its next barrier: `uform_base` before its next step, writing the checkpoint at the steps completed, `uform_eval` between batches, writing no calibrated checkpoint, and `uform_grow` between blocks or check encodings, deleting its unverified output.
 Each then prints `stopped in <phase>` and exits with 130, and a second signal ends the process at once.
 A `uform_base` run across hosts keeps the default disposition, since one host leaving the step loop alone would strand its peers.

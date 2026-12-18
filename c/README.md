@@ -123,7 +123,7 @@ uform_text_choose(&(uform_text_choose_t){
 ```
 
 A checkpoint stores one inverse temperature per question type as `choices.inverse_temperatures`, and one without them chooses at an inverse temperature of one.
-`uform_eval --calibrate` fits them on held-out choices, as the [tools guide](../tools/README.md#evaluation--calibration) describes.
+`uform_eval --calibrate` fits them on held-out choices, as the [tools guide](../tools/README.md#choice-calibration) describes.
 
 ## Models
 
