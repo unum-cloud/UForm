@@ -49,7 +49,7 @@
 #include <numkong/tensor.hpp> // `nk::tensor_view`, `nk::tensor_span`, `nk::tensor`
 
 #include "uform/utilities/safetensors_format.hpp" // `checkpoint_to_save_t`, `checkpoint_to_load_t` — the state a resume reads
-#include "uform/utilities/vram_nvidia_memory.hpp" // `gpu_arena_t`
+#include "uform/utilities/vram_nvidia_memory.hpp"     // `gpu_arena_t`
 #include "uform/utilities/infiniband_collectives.cuh" // `infiniband_all_reduce` — the main-owned level-2 buffer
 #include "uform/train/introspect.cuh"                 // `telemetry_ledger_t` — the main-owned signal-probe ledger
 #include "uform/utilities/multimem_collectives.cuh"   // `multimem_domain_t` — the main-owned level-1 gradient surface
@@ -316,9 +316,11 @@ struct adafactor_temperatures_t {
                                                                  executor_stream_t& stream) noexcept;
 
     /** One step of the @b [groups] @p inverse_temperatures and @p biases in place, from the
-     *  @b [2·groups] @p gradients : every group's log-β gradient, then its bias gradient. */
+     *  @b [2·groups] @p gradients : every group's log-β gradient, then its bias gradient. The
+     *  second moment decays as the weights' do, @c min(β₂,1−t^−e) at @p optimizer_step 's @c t . */
     [[nodiscard]] expected_t step(f32r1_span_t inverse_temperatures, f32r1_span_t biases, f32r1_view_t gradients,
-                                  f32_t learning_rate, executor_stream_t& stream) noexcept;
+                                  f32_t learning_rate, optimizer_step_t optimizer_step,
+                                  executor_stream_t& stream) noexcept;
 
     /** Insert the second moment into @p checkpoint under its key, draining @p stream . */
     [[nodiscard]] expected_t save(checkpoint_to_save_t& checkpoint, executor_stream_t& stream) const noexcept;

@@ -938,11 +938,12 @@ util::expected_t trainer_t::step(batch_source_t source, util::optimizer_step_t o
         if (stepped && config.contrasts())
             stepped = temperatures[member].step(replicas[member].inverse_temperatures.span(),
                                                 replicas[member].biases.span(), contrastive.temperature_grads(member),
-                                                report.learning_rate, streams->stream(member));
+                                                report.learning_rate, optimizer_step, streams->stream(member));
         if (stepped && config.late_interacts())
-            stepped = token_temperatures[member].step(
-                replicas[member].token_inverse_temperatures.span(), replicas[member].token_biases.span(),
-                late_interaction.temperature_grads(member), report.learning_rate, streams->stream(member));
+            stepped = token_temperatures[member].step(replicas[member].token_inverse_temperatures.span(),
+                                                      replicas[member].token_biases.span(),
+                                                      late_interaction.temperature_grads(member), report.learning_rate,
+                                                      optimizer_step, streams->stream(member));
         if (!stepped) return stepped;
     }
     completed_steps = optimizer_step.ordinal + 1u;

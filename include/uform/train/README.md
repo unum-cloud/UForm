@@ -111,6 +111,7 @@ v_{ij} = \frac{r_i\, c_j}{\operatorname{mean}(r)}, \qquad u = \frac{G}{\sqrt{v}}
 $$
 
 A bias-corrected first moment of the clipped update, at $\beta_1 = 0.9$ by default, lets a step follow the last few batches rather than one.
+The second moment decays by $\min(\beta_2, 1 - t^{-0.8})$ at step $t$, the paper's schedule, for the weights and the learnable temperatures alike.
 Every reduction is a fixed-order tree, so the update is bit-reproducible, and every replica takes the identical step from the identical world-mean gradient.
 
 Neither [Lion](https://arxiv.org/abs/2302.06675) nor [AdamW](https://arxiv.org/abs/1711.05101) ships; both served as ablation baselines.

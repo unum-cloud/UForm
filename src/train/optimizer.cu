@@ -590,13 +590,12 @@ util::expected_t distributed_adafactor_t::world_gradient_step_(std::size_t rank,
 static __global__ void adafactor_temperatures_kernel_(util::f32r1_span_t inverse_temperatures,
                                                       util::f32r1_span_t biases, util::f32r1_view_t gradients,
                                                       util::f32r1_span_t moments, adafactor_config_t config,
-                                                      util::f32_t learning_rate) {
+                                                      util::f32_t decay, util::f32_t learning_rate) {
     std::size_t const groups = inverse_temperatures.extent(0), scalars = 2u * groups;
     util::f32_t thread_update_energy = 0.0f;
     for (std::size_t index = threadIdx.x; index < scalars; index += blockDim.x) {
         util::f32_t const gradient = gradients[index];
-        util::f32_t const moment = config.beta2 * moments[index] +
-                                   (1.0f - config.beta2) * (gradient * gradient + config.epsilon1);
+        util::f32_t const moment = decay * moments[index] + (1.0f - decay) * (gradient * gradient + config.epsilon1);
         moments[index] = moment;
         util::f32_t const update = gradient * rsqrtf(moment);
         thread_update_energy += update * update;
@@ -632,6 +631,7 @@ util::expected<adafactor_temperatures_t> adafactor_temperatures_t::make(util::gp
 
 util::expected_t adafactor_temperatures_t::step(util::f32r1_span_t inverse_temperatures, util::f32r1_span_t biases,
                                                 util::f32r1_view_t gradients, util::f32_t learning_rate,
+                                                util::optimizer_step_t optimizer_step,
                                                 util::executor_stream_t& stream) noexcept {
     std::size_t const scalars = moments_.numel();
     if (inverse_temperatures.extent(0) * 2u != scalars || biases.extent(0) * 2u != scalars ||
@@ -639,9 +639,12 @@ util::expected_t adafactor_temperatures_t::step(util::f32r1_span_t inverse_tempe
         return util::expected_t::fail(util::status_code_t::unsupported_k,
                                       "temperatures [{}], biases [{}] and gradients [{}] disagree with {} moments",
                                       inverse_temperatures.extent(0), biases.extent(0), gradients.extent(0), scalars);
-    return util::launch_kernel(&adafactor_temperatures_kernel_, dim3 {1u, 1u, 1u},
-                               dim3 {util::kernel_block_size_default_k, 1u, 1u}, stream, inverse_temperatures, biases,
-                               gradients, moments_.span(), config_, learning_rate);
+    return util::launch_kernel(
+        &adafactor_temperatures_kernel_, dim3 {1u, 1u, 1u}, dim3 {util::kernel_block_size_default_k, 1u, 1u}, stream,
+        inverse_temperatures, biases, gradients, moments_.span(), config_,
+        fu::min_of(config_.beta2,
+                   1.0f - std::pow(static_cast<util::f32_t>(optimizer_step.ordinal + 1u), -config_.decay_exponent)),
+        learning_rate);
 }
 
 util::expected_t adafactor_temperatures_t::save(util::checkpoint_to_save_t& checkpoint,
