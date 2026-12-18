@@ -2,18 +2,20 @@
  *  @file tools/eval.cpp
  *  @author Ash Vardanian
  *  @date October 21, 2026
- *  @brief The evaluation binary: calibrates a checkpoint's choice head through the C interface.
+ *  @brief The evaluation binary: checks a checkpoint's embeddings or calibrates its choice head
+ *      through the C interface.
  *
  *  It loads a checkpoint <tt>uform_base --checkpoint</tt> wrote onto the host, or with @c --gpu into that
  *  device's VRAM. With @c --calibrate it fits each question type's inverse temperature of the
  *  choice head on the held-out choices that JSON-lines file lists, prints each group's negative
  *  log-likelihood and the top-choice calibration error before and after, and writes the checkpoint
- *  again at @c --output with them as @c choices.inverse_temperatures . Without it, it prints the
- *  usage and exits with 1.
+ *  again at @c --output with them as @c choices.inverse_temperatures . Without it, it runs the
+ *  checkup of @c checkup.hpp on @c --batch generated items per modality, with @c --gpu against a
+ *  copy loaded onto the host, and exits with 1 once an invariant fails.
  *
- *  Scoring prints, at most once a second, the choices it has scored. The first SIGINT or SIGTERM
- *  stops it between batches: it prints the phase it stopped in, writes no calibrated checkpoint,
- *  and exits with 130.
+ *  Scoring and checking print, at most once a second, the choices scored or the checks done. The
+ *  first SIGINT or SIGTERM stops either between calls: it prints the phase it stopped in, writes no
+ *  calibrated checkpoint, and exits with 130.
  */
 #include <cmath>   // `std::exp`, `std::log`, `std::sqrt`
 #include <csignal> // `std::signal`, `SIGINT`, `SIGTERM`
@@ -41,6 +43,7 @@
 #include "uform/utilities/safetensors_format.hpp" // `checkpoint_to_load_t`, `checkpoint_to_save_t` — the calibrated copy
 
 #include "arguments.hpp" // `flag_t`, `parse_or_exit`, `stop_requested`, `verb_phase_t`
+#include "checkup.hpp"   // `checkup`, `checkup_model_t`
 
 namespace fu = ashvardanian::forkunion;
 namespace st = ashvardanian::smashtable;
@@ -309,17 +312,73 @@ struct choices_t {
     return true;
 }
 
+/** Copies @p bytes of a GPU call's outputs at @p outputs into @p host in the current context. */
+static bool copy_from_device_(void* host, void const* outputs, std::size_t bytes) noexcept {
+    return cuMemcpyDtoH(host, reinterpret_cast<CUdeviceptr>(outputs), bytes) == CUDA_SUCCESS;
+}
+
+/** Opens @p encoder on host threads with its arena, and loads @p checkpoint into host memory. */
+[[nodiscard]] static bool open_ram_(encoder_t& encoder, std::string_view checkpoint, verb_phase_t& phase) noexcept {
+    uform_outcome_t outcome {};
+    uform_executor_for_ram_t executor_arguments {.executor = &encoder.executor,
+                                                 .outcome = &outcome,
+                                                 .threads = encoder.threads};
+    uform_executor_for_ram(&executor_arguments);
+    uform_arena_init_t arena_arguments {.arena = &encoder.arena, .executor = encoder.executor, .outcome = &outcome};
+    if (outcome.status == uform_status_success_k) uform_arena_init(&arena_arguments);
+    uform_model_load_ram_t load_arguments {.model = &encoder.model,
+                                           .executor = encoder.executor,
+                                           .outcome = &outcome,
+                                           .path = bytes_view(checkpoint),
+                                           .quantization = uform_scalar_bf16_k,
+                                           .progress = verb_progress_of(phase)};
+    if (outcome.status == uform_status_success_k) uform_model_load_ram(&load_arguments);
+    if (outcome.status != uform_status_success_k && !stop_requested)
+        fmt::println(stderr, "uform_eval: {}", outcome.message);
+    return outcome.status == uform_status_success_k;
+}
+
+/** Opens @p encoder on GPU @p device with its arena, makes the device's primary context current
+ *  through @p handle , and loads @p checkpoint into its VRAM. */
+[[nodiscard]] static bool open_vram_(encoder_t& encoder, std::int32_t device, CUdevice& handle,
+                                     std::string_view checkpoint, verb_phase_t& phase) noexcept {
+    uform_outcome_t outcome {};
+    uform_executor_for_vram_t executor_arguments {.executor = &encoder.executor,
+                                                  .outcome = &outcome,
+                                                  .vram = {&device, 1}};
+    uform_executor_for_vram(&executor_arguments);
+    if (outcome.status != uform_status_success_k) return fmt::println(stderr, "uform_eval: {}", outcome.message), false;
+    // Calls push and pop their own context, so copying outputs out needs the device's made current.
+    if (cuDeviceGet(&handle, device) != CUDA_SUCCESS ||
+        cuDevicePrimaryCtxRetain(&encoder.context, handle) != CUDA_SUCCESS ||
+        cuCtxSetCurrent(encoder.context) != CUDA_SUCCESS)
+        return fmt::println(stderr, "uform_eval: cannot make GPU {} current", device), false;
+    uform_arena_init_t arena_arguments {.arena = &encoder.arena, .executor = encoder.executor, .outcome = &outcome};
+    uform_arena_init(&arena_arguments);
+    uform_model_load_vram_t load_arguments {.model = &encoder.model,
+                                            .executor = encoder.executor,
+                                            .outcome = &outcome,
+                                            .path = bytes_view(checkpoint),
+                                            .vram = {&device, 1},
+                                            .quantization = uform_scalar_bf16_k,
+                                            .progress = verb_progress_of(phase)};
+    if (outcome.status == uform_status_success_k) uform_model_load_vram(&load_arguments);
+    if (outcome.status != uform_status_success_k && !stop_requested)
+        fmt::println(stderr, "uform_eval: {}", outcome.message);
+    return outcome.status == uform_status_success_k;
+}
+
 int main(int argc, char** argv) {
     // Progress lines reach a redirected log as they are printed.
     std::setvbuf(stdout, nullptr, _IOLBF, 0);
-    encoder_t encoder;
+    encoder_t encoder, host;
     std::string_view calibrate, output;
     // An ordinal past every `int32_t` never parses, so the largest count marks the flag absent.
     std::size_t constexpr host_k = (std::numeric_limits<std::size_t>::max)();
     count_t batch {256}, threads {0, 0}, gpu {host_k, 0, (std::numeric_limits<std::int32_t>::max)()};
     std::array<flag_t, 5> const flags {{
         {"--gpu", "ordinal", "run in the VRAM of this GPU instead of on host threads", &gpu},
-        {"--batch", "items", "items one scoring call takes", &batch},
+        {"--batch", "items", "items one scoring call or the checkup's every modality takes", &batch},
         {"--threads", "count", "host threads the model runs on, zero for every core", &threads},
         {"--calibrate", "choices.jsonl", "fit the choice head's temperatures on these held-out choices", &calibrate},
         {"--output", "calibrated.safetensors", "where --calibrate writes the checkpoint again", &output},
@@ -330,67 +389,20 @@ int main(int argc, char** argv) {
     if (given != 1) return fmt::println(stderr, "uform_eval: pass the checkpoint, see --help"), 1;
     if (calibrate.empty() != output.empty())
         return fmt::println(stderr, "uform_eval: --calibrate and --output come together"), 1;
-    if (calibrate.empty()) return print_usage(synopsis, flags), 1;
-    encoder.batch = batch.value, encoder.threads = threads.value;
+    encoder.batch = batch.value, encoder.threads = host.threads = threads.value;
     std::signal(SIGINT, request_stop);
     std::signal(SIGTERM, request_stop);
 
-    uform_outcome_t outcome {};
     bool const on_gpu = gpu.value != host_k;
-    std::int32_t const device = static_cast<std::int32_t>(gpu.value);
     CUdevice handle = 0;
-    if (on_gpu) {
-        uform_executor_for_vram_t executor_arguments {.executor = &encoder.executor,
-                                                      .outcome = &outcome,
-                                                      .vram = {&device, 1}};
-        uform_executor_for_vram(&executor_arguments);
-        // Every call pushes and pops its own context, so copying outputs out needs the
-        // device's made current.
-        if (outcome.status == uform_status_success_k &&
-            (cuDeviceGet(&handle, device) != CUDA_SUCCESS ||
-             cuDevicePrimaryCtxRetain(&encoder.context, handle) != CUDA_SUCCESS ||
-             cuCtxSetCurrent(encoder.context) != CUDA_SUCCESS))
-            return fmt::println(stderr, "uform_eval: cannot make GPU {} current", device), 1;
-    }
-    else {
-        uform_executor_for_ram_t executor_arguments {.executor = &encoder.executor,
-                                                     .outcome = &outcome,
-                                                     .threads = encoder.threads};
-        uform_executor_for_ram(&executor_arguments);
-    }
-    if (outcome.status != uform_status_success_k) return fmt::println(stderr, "uform_eval: {}", outcome.message), 1;
-    uform_arena_init_t arena_arguments {.arena = &encoder.arena, .executor = encoder.executor, .outcome = &outcome};
-    uform_arena_init(&arena_arguments);
-    if (outcome.status != uform_status_success_k) return fmt::println(stderr, "uform_eval: {}", outcome.message), 1;
     std::string_view const checkpoint = checkpoints[0];
     verb_phase_t phase {.name = "load", .unit = "tensors"};
-    if (on_gpu) {
-        uform_model_load_vram_t load_arguments {.model = &encoder.model,
-                                                .executor = encoder.executor,
-                                                .outcome = &outcome,
-                                                .path = bytes_view(checkpoint),
-                                                .vram = {&device, 1},
-                                                .quantization = uform_scalar_bf16_k,
-                                                .progress = verb_progress_of(phase)};
-        uform_model_load_vram(&load_arguments);
-    }
-    else {
-        uform_model_load_ram_t load_arguments {.model = &encoder.model,
-                                               .executor = encoder.executor,
-                                               .outcome = &outcome,
-                                               .path = bytes_view(checkpoint),
-                                               .quantization = uform_scalar_bf16_k,
-                                               .progress = verb_progress_of(phase)};
-        uform_model_load_ram(&load_arguments);
-    }
-    if (outcome.status != uform_status_success_k) {
-        uform_arena_free(encoder.arena);
-        uform_executor_free(encoder.executor);
-        if (encoder.context) cuDevicePrimaryCtxRelease(handle);
-        if (stop_requested) return verb_stopped(phase), exit_stopped_k;
-        return fmt::println(stderr, "uform_eval: {}", outcome.message), 1;
-    }
-    {
+    // A GPU checkup also loads the checkpoint onto the host, the reference its rows must match.
+    bool passed = on_gpu ? open_vram_(encoder, static_cast<std::int32_t>(gpu.value), handle, checkpoint, phase)
+                         : open_ram_(encoder, checkpoint, phase);
+    if (passed && on_gpu && calibrate.empty()) passed = open_ram_(host, checkpoint, phase);
+    if (passed) {
+        uform_outcome_t outcome {};
         uform_model_description_t description {};
         uform_model_describe_t describe_arguments {.model = encoder.model,
                                                    .executor = encoder.executor,
@@ -402,13 +414,23 @@ int main(int argc, char** argv) {
                      description.cpu_class != uform_cpu_class_unknown_k ? uform_cpu_class_name(description.cpu_class)
                                                                         : uform_gpu_class_name(description.gpu_class));
     }
-
-    phase = {.name = "calibrate", .unit = "choices"};
-    bool const calibrated = calibrate_(encoder, checkpoint, calibrate, output, phase);
-    uform_model_free(encoder.model);
-    uform_arena_free(encoder.arena);
-    uform_executor_free(encoder.executor);
+    if (passed && !calibrate.empty()) {
+        phase = {.name = "calibrate", .unit = "choices"};
+        passed = calibrate_(encoder, checkpoint, calibrate, output, phase);
+    }
+    else if (passed) {
+        phase = {.name = "checkup", .unit = "checks"};
+        checkup_model_t const tested {encoder.model, encoder.executor, encoder.arena,
+                                      on_gpu ? copy_from_device_ : nullptr};
+        checkup_model_t const reference {host.model, host.executor, host.arena};
+        passed = checkup(tested, on_gpu ? &reference : nullptr, encoder.batch, verb_progress_of(phase));
+    }
+    for (encoder_t const* opened : {&encoder, &host}) {
+        uform_model_free(opened->model);
+        uform_arena_free(opened->arena);
+        uform_executor_free(opened->executor);
+    }
     if (encoder.context) cuDevicePrimaryCtxRelease(handle);
     if (stop_requested) return verb_stopped(phase), exit_stopped_k;
-    return calibrated ? 0 : 1;
+    return passed ? 0 : 1;
 }

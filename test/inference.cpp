@@ -22,6 +22,7 @@
  *
  *  The checkpoint also round-trips: every tensor and metadata pair is saved twice beside it, the
  *  second save replacing the first, and must read back byte for byte with no staging file left.
+ *  And it passes the checkup of @c tools/checkup.hpp that @c uform_eval runs without a task.
  *
  *  Usage: <tt>uform_test_inference --checkpoint tiny.safetensors</tt>, adding
  *  <tt>--states rust_states.f32 --embeddings rust_embeddings.f32</tt> for the Rust parity case.
@@ -52,6 +53,7 @@
 
 #include "uform/uform.h" // `uform_model_load_ram`, `uform_text_encode` - the class cells' path
 
+#include "checkup.hpp"        // `checkup`, the self-check `uform_eval` runs without a task
 #include "encoder_punned.hpp" // `encoder_verbs`, `encoder_class_tables`, `pick_gpu_variant`, `visit_vram_residency`
 #include "harness.hpp"        // `run_test_case`, `expect_true`
 
@@ -521,6 +523,26 @@ static case_result_t test_token_vectors_unit_length(encoded_t const& reference, 
     return {};
 }
 
+/** The checkup @c uform_eval runs without a task keeps every invariant on the checkpoint at
+ *  @p path , loaded through the C interface onto the calling thread. */
+static case_result_t test_checkup(char const* path) {
+    if (!precision_compiled(precision_t::bf16_k)) return case_result_t::skipped(left_out_k);
+    uform_outcome_t outcome {};
+    tools::checkup_model_t host;
+    uform_model_load_ram_t load {.model = &host.model,
+                                 .outcome = &outcome,
+                                 .path = {reinterpret_cast<std::uint8_t const*>(path), std::strlen(path)},
+                                 .quantization = uform_scalar_bf16_k};
+    uform_model_load_ram(&load);
+    uform_arena_init_t init {.arena = &host.arena, .outcome = &outcome};
+    if (outcome.status == uform_status_success_k) uform_arena_init(&init);
+    if (expect_true(outcome.status == uform_status_success_k, "load: {}", outcome.message))
+        expect_true(tools::checkup(host, nullptr, 16, {}), "the checkup keeps every invariant");
+    uform_arena_free(host.arena);
+    uform_model_free(host.model);
+    return {};
+}
+
 /** Saves every tensor and metadata pair of @p checkpoint to @p path twice, the second save
  *  replacing the first, and reads them back byte for byte with no @c .tmp sibling left behind.
  *  Float32 entries go first, as the payload packs them ahead of the BFloat16 ones. */
@@ -713,6 +735,7 @@ int main(int argc, char** argv) {
     run_test_case("test_large_file_offsets", test_large_file_offsets, std::string {path} + ".sparse");
     run_test_case("test_arena_refuses_past_reserve", test_arena_refuses_past_reserve);
     run_test_case("test_expected_value_and_status", test_expected_value_and_status);
+    run_test_case("test_checkup", test_checkup, path);
     run_test_case("test_tower_names_device_causes", test_tower_names_device_causes);
     auto [geometry, read_status] = geometry_t::from(checkpoint);
     if (!expect_true(read_status, "geometry: {}", read_status.description_)) return finish_test_run();

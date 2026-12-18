@@ -9,7 +9,8 @@
  *  naming the flag and exits with 1, and that the flag's @c UFORM_ variable is read the same way.
  *  With @c UFORM_TEST_CHECKPOINT naming a checkpoint, @c uform_eval also calibrates on generated
  *  choices, takes a SIGINT once it prints progress, and must print @c stopped @c in, exit with 130
- *  and write no output.
+ *  and write no output. Given no task, it must check that checkpoint, exit with 0 and print that
+ *  each text row lies nearest its own.
  */
 #undef NDEBUG // ! A test's oracle must stay live in every build
 
@@ -168,6 +169,9 @@ int main(int argc, char** argv) {
                 "SIGINT during calibration exited {} with {:?}", run.exit_code, run.text());
         if (written) std::fclose(written), std::remove(output_path);
         std::remove(choices_path);
+        run_(run, {checkpoint, "--batch", "16"});
+        expect_(run.exit_code == 0 && run.contains("PASS packing text: 16 of 16 rows nearest their own"),
+                "the checkup exited {} with {:?}", run.exit_code, run.text());
     }
     fmt::println("{}: {} failures", binary, failures_count);
     return failures_count ? 1 : 0;

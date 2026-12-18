@@ -347,7 +347,7 @@ static prepared_call_t serve_model_describe(uform_model_describe_t& arguments) n
         model.tables);
     *arguments.description = {
         model.geometry.hidden,
-        model.geometry.context,
+        model.geometry.columns,
         model.precision == ue::precision_t::e4m3_k ? uform_scalar_e4m3_k : uform_scalar_bf16_k,
         model.memory_usage,
         static_cast<uform_cpu_class_t>(picked_cpu),
