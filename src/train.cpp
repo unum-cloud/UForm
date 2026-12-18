@@ -13,7 +13,7 @@
 #include <memory> // `std::unique_ptr` - a handle under construction
 #include <new>    // `std::nothrow`
 
-#include <cuda.h>      // `cuMemcpyHtoD`
+#include <cuda.h>      // `cuMemcpyHtoD`, `cuStreamSynchronize`
 #include <cuda_fp16.h> // `__float2half` - embeddings landing as Float16
 
 #include <stringzilla/find.hpp> // `sz::contains`
@@ -404,7 +404,9 @@ static bool propagate_train_error(expected_t const& failure, uform_mesh_handle_t
     void* const landed = memory.chunks.allocate(wanted);
     if (!landed) return propagate_error(uform_status_out_of_memory_k, outcome, "Failed to allocate the embeddings");
     [[maybe_unused]] status_t const gpu_scope = (held.run.streams->stream(0)).bind();
-    if (gpu_scope.failed() || cuMemcpyHtoD(device_address(landed), staging, bytes) != CUDA_SUCCESS)
+    // The upload runs on the legacy stream, which the run's non-blocking streams never wait on.
+    if (gpu_scope.failed() || cuMemcpyHtoD(device_address(landed), staging, bytes) != CUDA_SUCCESS ||
+        cuStreamSynchronize(CU_STREAM_LEGACY) != CUDA_SUCCESS)
         return propagate_error(uform_status_device_k, outcome, "The embeddings could not land in the arena");
     rows = {landed, hidden * bytes_per_value, hidden, scalar};
     return true;

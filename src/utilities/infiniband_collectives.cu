@@ -715,6 +715,9 @@ util::expected<util::infiniband_reach_t> util::infiniband_reach_t::make_(
                                        layout.rounds * sizeof(util::infiniband_link_t));
         result != CUDA_SUCCESS)
         return util::cuda_failure<util::infiniband_reach_t>(result, "link table upload failed");
+    // The upload ran on the legacy stream, which the member's non-blocking streams never wait on.
+    if (CUresult result = cuStreamSynchronize(CU_STREAM_LEGACY); result != CUDA_SUCCESS)
+        return util::cuda_failure<util::infiniband_reach_t>(result, "link table upload drain failed");
     return result_t {std::move(member)};
 }
 

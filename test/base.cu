@@ -928,8 +928,8 @@ static case_result_t test_spectrum_world(world_health_t& health, tier_t wide, ti
                 !pooled[rank] || !pooled_grad[rank])
                 return util::expected_t::fail(util::status_code_t::out_of_memory_k, "pooled rows allocation failed");
             std::size_t const begin = (first_row + rank * rows_per_gpu) * hidden;
-            cuMemcpyHtoD(util::device_address(pooled[rank].data()), world_pooled.data() + begin,
-                         rows_per_gpu * hidden * sizeof(nk_bf16_t));
+            upload_to_device(util::device_address(pooled[rank].data()), world_pooled.data() + begin,
+                             rows_per_gpu * hidden * sizeof(nk_bf16_t));
             if (util::expected_t zeroed = util::zero_async(pooled_grad[rank].span(), streams.stream(rank)); !zeroed)
                 return zeroed;
         }

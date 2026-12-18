@@ -126,6 +126,17 @@ inline util::expected<util::cuda_executor_t> spawn_test_executor(std::span<int c
     return util::cuda_executor_t::spawn(harness.cuda, devices, {}, harness, harness.scratch_limit);
 }
 
+#if defined(CUDA_VERSION)
+
+/** Stage @p bytes from pageable @p source at @p target for a test's streams: @c cuMemcpyHtoD
+ *  returns before its DMA lands, on the legacy stream those non-blocking streams never wait on. */
+inline CUresult upload_to_device(CUdeviceptr target, void const* source, std::size_t bytes) noexcept {
+    CUresult const copied = cuMemcpyHtoD(target, source, bytes);
+    return copied == CUDA_SUCCESS ? cuStreamSynchronize(CU_STREAM_LEGACY) : copied;
+}
+
+#endif
+
 /** Stops in an attached debugger, or dumps core without one; crash handlers leave SIGTRAP alone. */
 inline void trap_into_debugger() noexcept {
 #if UFORM_OS_WINDOWS_

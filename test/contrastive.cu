@@ -20,7 +20,7 @@
 #include <utility> // `std::move`
 #include <vector>  // `std::vector`
 
-#include <cuda.h> // `cuInit`, `cuMemcpyHtoD`, `cuMemsetD8` — the raw staging boundary
+#include <cuda.h> // `cuInit`, `cuMemcpyDtoH` — the raw readback boundary
 
 #include "uform/train/contrastive_segments.cuh"
 #include "uform/train/contrastive_tokens.cuh" // `contrastive_tokens_t`, `distributed_contrastive_tokens_t`
@@ -302,7 +302,7 @@ static case_result_t test_oracle(std::size_t num_vertices, std::size_t hidden, s
     util::f32_t* grad_f32 = arena.allocate_object<util::f32_t>(scalars);
     util::f32_t* loss_out = arena.allocate_object<util::f32_t>(1);
     util::u32_t* effective = arena.allocate_object<util::u32_t>(num_vertices);
-    cuMemcpyHtoD(util::device_address(tower), staging.data(), scalars * sizeof(nk_bf16_t));
+    upload_to_device(util::device_address(tower), staging.data(), scalars * sizeof(nk_bf16_t));
 
     // Relations: self-edge default, or explicit attract/repel with an ignore override; PAD via the
     // effective-length columns.
@@ -317,7 +317,7 @@ static case_result_t test_oracle(std::size_t num_vertices, std::size_t hidden, s
     std::vector<util::u32_t> host_effective(num_vertices, 1u);
     if (has_pad) host_effective[num_vertices - 1] = 0u;
     if (graph == oracle_graph_t::roles_k) host_effective = bags.lengths;
-    cuMemcpyHtoD(util::device_address(effective), host_effective.data(), num_vertices * sizeof(util::u32_t));
+    upload_to_device(util::device_address(effective), host_effective.data(), num_vertices * sizeof(util::u32_t));
     bool const padded = has_pad || graph == oracle_graph_t::roles_k;
     util::u32r1_view_t const effective_view {effective, padded ? num_vertices : 0};
     if (padded) {
@@ -358,7 +358,7 @@ static case_result_t test_oracle(std::size_t num_vertices, std::size_t hidden, s
         host_relations.vertex_keys = bags.keys;
         host_relations.neighbor_keys = bags.keys;
         util::u64r1_span_t const keys {arena.allocate_object<util::u64_t>(num_vertices), num_vertices};
-        cuMemcpyHtoD(util::device_address(keys.data()), bags.keys.data(), num_vertices * sizeof(util::u64_t));
+        upload_to_device(util::device_address(keys.data()), bags.keys.data(), num_vertices * sizeof(util::u64_t));
         staged = relations.upload(edges.attract(), edges.repel(), edges.ignore(), effective_view, effective_view, keys,
                                   keys, num_vertices, 0, ambient_weight, stream);
     }
@@ -525,10 +525,10 @@ static case_result_t test_oracle(std::size_t num_vertices, std::size_t hidden, s
         if (!expect_true(narrow_to_bf16(parallel, staging) && widen_from_bf16(staging, parallel),
                          "parallel tower rounding failed"))
             return {};
-        cuMemcpyHtoD(util::device_address(tower), staging.data(), scalars * sizeof(nk_bf16_t));
+        upload_to_device(util::device_address(tower), staging.data(), scalars * sizeof(nk_bf16_t));
         check_retrieval(parallel, "nearly parallel");
         if (!expect_true(narrow_to_bf16(host_tower, staging), "tower rounding failed")) return {};
-        cuMemcpyHtoD(util::device_address(tower), staging.data(), scalars * sizeof(nk_bf16_t));
+        upload_to_device(util::device_address(tower), staging.data(), scalars * sizeof(nk_bf16_t));
     }
 
     // Capture once, replay twice: the replays land where the eager run did, up to reduction order.
@@ -640,10 +640,10 @@ static case_result_t test_sharded_oracle(oracle_graph_t graph, contrastive_pair_
     util::f32r1_span_t const temperatures {arena.allocate_object<util::f32_t>(2), 2};
     util::f32r2_span_t const outputs {arena.allocate_object<util::f32_t>(3 * (ranks_k + 1)), ranks_k + 1, 3};
     util::f32_t const host_temperatures[2] = {beta_k, bias_k};
-    cuMemcpyHtoD(util::device_address(tower.data()), staging.data(), staging.size() * sizeof(nk_bf16_t));
-    cuMemcpyHtoD(util::device_address(world_lengths.data()), host_lengths, sizeof(host_lengths));
-    cuMemcpyHtoD(util::device_address(world_keys.data()), world_bags.keys.data(), world_k * sizeof(util::u64_t));
-    cuMemcpyHtoD(util::device_address(temperatures.data()), host_temperatures, sizeof(host_temperatures));
+    upload_to_device(util::device_address(tower.data()), staging.data(), staging.size() * sizeof(nk_bf16_t));
+    upload_to_device(util::device_address(world_lengths.data()), host_lengths, sizeof(host_lengths));
+    upload_to_device(util::device_address(world_keys.data()), world_bags.keys.data(), world_k * sizeof(util::u64_t));
+    upload_to_device(util::device_address(temperatures.data()), host_temperatures, sizeof(host_temperatures));
     contrastive_recipe_t recipe;
     recipe.inverse_temperature_device = temperatures[nk::range(0, 1), nk::slice];
     recipe.bias_device = temperatures[nk::range(1, 2), nk::slice];
@@ -827,7 +827,8 @@ static case_result_t test_distributed() {
             return {};
         util::bf16_t* tower = arenas[rank].allocate_object<util::bf16_t>(scalars_k);
         util::bf16_t* grad = arenas[rank].allocate_object<util::bf16_t>(scalars_k);
-        cuMemcpyHtoD(util::device_address(tower), staging_rows[rank, nk::slice].data(), scalars_k * sizeof(nk_bf16_t));
+        upload_to_device(util::device_address(tower), staging_rows[rank, nk::slice].data(),
+                         scalars_k * sizeof(nk_bf16_t));
         towers[rank] = util::bf16r2_view_t {tower, vertices_k, hidden_k};
         grads[rank] = util::bf16r2_span_t {grad, vertices_k, hidden_k};
         auto [owner, status] = contrastive_relations_t::make(arenas[rank], vertices_k, 0);
@@ -959,8 +960,8 @@ static case_result_t test_cross_domain() {
         util::bf16_t* tower = arenas[rank].allocate_object<util::bf16_t>(scalars_k);
         util::bf16_t* grad = arenas[rank].allocate_object<util::bf16_t>(scalars_k);
         std::size_t const global_rank = std::size_t(domain) * gpus + rank;
-        cuMemcpyHtoD(util::device_address(tower), staging_rows[global_rank, nk::slice].data(),
-                     scalars_k * sizeof(nk_bf16_t));
+        upload_to_device(util::device_address(tower), staging_rows[global_rank, nk::slice].data(),
+                         scalars_k * sizeof(nk_bf16_t));
         towers[rank] = util::bf16r2_view_t {tower, vertices_k, hidden_k};
         grads[rank] = util::bf16r2_span_t {grad, vertices_k, hidden_k};
         auto [owner, status] = contrastive_relations_t::make(arenas[rank], vertices_k, 0);
@@ -1123,7 +1124,8 @@ static case_result_t test_pool_parity() {
             expect_true(false, "pool-parity weight rounding");
             return {};
         }
-        cuMemcpyHtoD(util::device_address(weights[matrix].weights.data()), staging.data(), scalars * sizeof(nk_bf16_t));
+        upload_to_device(util::device_address(weights[matrix].weights.data()), staging.data(),
+                         scalars * sizeof(nk_bf16_t));
     }
 
     // A fabricated ragged batch: three live text segments of lengths {8, 5, 2}, a gap token closing
@@ -1141,10 +1143,11 @@ static case_result_t test_pool_parity() {
     std::vector<util::token_id_t> host_tokens(tokens_k);
     for (util::u32_t token = 0; token != tokens_k; ++token)
         host_tokens[token] = static_cast<util::token_id_t>(token % 251u);
-    cuMemcpyHtoD(util::device_address(batch.segment_offsets.data()), host_offsets, sizeof(host_offsets));
-    cuMemcpyHtoD(util::device_address(batch.segment_lengths.data()), host_lengths, sizeof(host_lengths));
-    cuMemcpyHtoD(util::device_address(batch.segment_modality.data()), host_modality, sizeof(host_modality));
-    cuMemcpyHtoD(util::device_address(batch.tokens.data()), host_tokens.data(), tokens_k * sizeof(util::token_id_t));
+    upload_to_device(util::device_address(batch.segment_offsets.data()), host_offsets, sizeof(host_offsets));
+    upload_to_device(util::device_address(batch.segment_lengths.data()), host_lengths, sizeof(host_lengths));
+    upload_to_device(util::device_address(batch.segment_modality.data()), host_modality, sizeof(host_modality));
+    upload_to_device(util::device_address(batch.tokens.data()), host_tokens.data(),
+                     tokens_k * sizeof(util::token_id_t));
 
     // Forward with vertices, then read back the tower's own final-norm states — the oracle's input,
     // so the parity isolates exactly the new pool + head math.
@@ -1156,11 +1159,9 @@ static case_result_t test_pool_parity() {
         expect_true(false, "pool-parity vertices alloc");
         return {};
     }
-    cuMemsetD8(util::device_address(vertices_tensor.data()), 0,
-               std::size_t(segments_k) * hidden_k * sizeof(util::bf16_t));
-    cuMemsetD8(util::device_address(vertices_grad_tensor.data()), 0,
-               std::size_t(segments_k) * hidden_k * sizeof(util::bf16_t));
-    util::expected_t ran = tower.pack_weights(stream);
+    util::expected_t ran = util::zero_async(vertices_tensor.span(), stream);
+    if (ran) ran = util::zero_async(vertices_grad_tensor.span(), stream);
+    if (ran) ran = tower.pack_weights(stream);
     if (ran) ran = tower.forward(batch, vertices_tensor.span(), stream);
     expect_true(static_cast<bool>(ran), "pool-parity forward: {}", ran.description_);
     if (!ran) { return {}; }
@@ -1273,8 +1274,8 @@ static case_result_t test_pool_parity() {
 
     // Backward smoke over the same chain: the keyed vertices force, then every pool / head gradient
     // finite and the query gradient nonzero (the pool actually differentiated).
-    cuMemcpyHtoD(util::device_address(vertices_grad_tensor.data()), host_force_staging.data(),
-                 host_force_staging.size() * sizeof(nk_bf16_t));
+    upload_to_device(util::device_address(vertices_grad_tensor.data()), host_force_staging.data(),
+                     host_force_staging.size() * sizeof(nk_bf16_t));
     util::expected_t propagated = tower.backward(vertices_grad_tensor.view(), util::bf16r2_view_t {}, batch, stream);
     expect_true(static_cast<bool>(propagated), "pool-parity backward: {}", propagated.description_);
     if (propagated) {
@@ -1563,9 +1564,9 @@ struct device_tokens_inputs_t {
     util::u32_t* offsets_device = arena.allocate_object<util::u32_t>(segments + 1u);
     late_interaction_side_t* sides_device = arena.allocate_object<late_interaction_side_t>(segments);
     util::f32_t* loss = arena.allocate_object<util::f32_t>(1);
-    cuMemcpyHtoD(util::device_address(vectors), compacted.data(), compacted.size() * sizeof(nk_bf16_t));
-    cuMemcpyHtoD(util::device_address(offsets_device), offsets.data(), offsets.size() * sizeof(util::u32_t));
-    cuMemcpyHtoD(util::device_address(sides_device), sides.data(), sides.size() * sizeof(late_interaction_side_t));
+    upload_to_device(util::device_address(vectors), compacted.data(), compacted.size() * sizeof(nk_bf16_t));
+    upload_to_device(util::device_address(offsets_device), offsets.data(), offsets.size() * sizeof(util::u32_t));
+    upload_to_device(util::device_address(sides_device), sides.data(), sides.size() * sizeof(late_interaction_side_t));
     inputs.token_vectors = util::bf16r2_view_t {vectors, rows, width};
     inputs.token_vectors_grad = util::bf16r2_span_t {grad, rows, width};
     inputs.token_offsets = util::u32r1_view_t {offsets_device, segments + 1u};

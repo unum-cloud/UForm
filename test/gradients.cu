@@ -54,7 +54,7 @@
 #include <limits>    // `std::numeric_limits`
 #include <span>      // `std::span`
 
-#include <cuda.h> // `cuInit`, `cuMemcpyHtoD`, `cuMemcpyDtoH`, `cuStreamSynchronize`
+#include <cuda.h> // `cuInit`, `cuMemcpyDtoH`, `cuStreamSynchronize`
 
 #include <numkong/reduce.hpp> // `nk::reduce_moments`
 
@@ -100,8 +100,7 @@ using namespace unum::uform::test;
                                            util::bf16_t* device) noexcept {
     if (st::failed(staging.resize(st::assume_uninitialized, values.size())) || !narrow_to_bf16(values, staging))
         return false;
-    cuMemcpyHtoD(util::device_address(device), staging.data(), staging.size() * sizeof(nk_bf16_t));
-    cuCtxSynchronize(); // a pageable copy may return before its DMA lands
+    upload_to_device(util::device_address(device), staging.data(), staging.size() * sizeof(nk_bf16_t));
     return true;
 }
 
@@ -354,8 +353,8 @@ static void test_token_head_finite_differences(device_t& device) {
         expected_offsets[segment + 1] = expected_offsets[segment] +
                                         (sided && length > prefixes[segment] ? length - prefixes[segment] : 0u);
     }
-    cuMemcpyHtoD(util::device_address(replica.batch.segment_side.data()), sides, sizeof(sides));
-    cuMemcpyHtoD(util::device_address(replica.batch.segment_prefix_length.data()), prefixes, sizeof(prefixes));
+    upload_to_device(util::device_address(replica.batch.segment_side.data()), sides, sizeof(sides));
+    upload_to_device(util::device_address(replica.batch.segment_prefix_length.data()), prefixes, sizeof(prefixes));
 
     util::bf16r2_view_t const token_vectors = replica.tower.token_vectors();
     st::basic_vector<util::f64_t> direction;
@@ -871,10 +870,10 @@ static void test_choices_cross_entropy(device_t& device) {
     util::token_id_t const choices[rows * width] = {'A', 'B', pad, pad, 's', 'r', pad, pad,
                                                     pad, pad, pad, pad, pad, pad, pad, pad};
     util::f32_t const targets[rows * width] = {1.0f, 0.0f, 0, 0, 0.5f, 0.5f, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
-    cuMemcpyHtoD(util::device_address(batch.segment_offsets.data()), offsets, sizeof(offsets));
-    cuMemcpyHtoD(util::device_address(batch.segment_lengths.data()), lengths, sizeof(lengths));
-    cuMemcpyHtoD(util::device_address(batch.segment_choices.data()), choices, sizeof(choices));
-    cuMemcpyHtoD(util::device_address(batch.segment_choice_targets.data()), targets, sizeof(targets));
+    upload_to_device(util::device_address(batch.segment_offsets.data()), offsets, sizeof(offsets));
+    upload_to_device(util::device_address(batch.segment_lengths.data()), lengths, sizeof(lengths));
+    upload_to_device(util::device_address(batch.segment_choices.data()), choices, sizeof(choices));
+    upload_to_device(util::device_address(batch.segment_choice_targets.data()), targets, sizeof(targets));
 
     st::basic_vector<util::differentiable_weights_t> table;
     if (util::expected_t listed = head.fill("masked_tokens", table); !expect_true(listed, "{}", listed.description_))
@@ -1137,14 +1136,13 @@ static void test_block_host_replay(device_t& device) {
     util::u32_t* const device_offsets = arena.allocate_object<util::u32_t>(segments + 1);
     util::u32_t* const device_lengths = arena.allocate_object<util::u32_t>(segments);
     util::i16_t* const device_coordinates = arena.allocate_object<util::i16_t>(tokens * 3);
-    cuMemcpyHtoD(util::device_address(device_input), input.data(), input.size() * sizeof(util::f32_t));
-    cuMemcpyHtoD(util::device_address(device_output_grad), output_grad.data(),
-                 output_grad.size() * sizeof(util::f32_t));
-    cuMemcpyHtoD(util::device_address(device_offsets), offsets.data(), offsets.size() * sizeof(util::u32_t));
-    cuMemcpyHtoD(util::device_address(device_lengths), lengths.data(), lengths.size() * sizeof(util::u32_t));
-    cuMemcpyHtoD(util::device_address(device_coordinates), coordinates.data(),
-                 coordinates.size() * sizeof(util::i16_t));
-    cuCtxSynchronize(); // the pageable copies land before the non-blocking stream reads them
+    upload_to_device(util::device_address(device_input), input.data(), input.size() * sizeof(util::f32_t));
+    upload_to_device(util::device_address(device_output_grad), output_grad.data(),
+                     output_grad.size() * sizeof(util::f32_t));
+    upload_to_device(util::device_address(device_offsets), offsets.data(), offsets.size() * sizeof(util::u32_t));
+    upload_to_device(util::device_address(device_lengths), lengths.data(), lengths.size() * sizeof(util::u32_t));
+    upload_to_device(util::device_address(device_coordinates), coordinates.data(),
+                     coordinates.size() * sizeof(util::i16_t));
     util::u32r1_view_t const segment_offsets {device_offsets, segments + 1}, segment_lengths {device_lengths, segments};
     util::i16r2_view_t const coordinate_view {device_coordinates, tokens, 3};
     util::expected_t staged = block.pack_weights(device.stream);
@@ -1349,11 +1347,10 @@ static void test_block_recompute_replays(device_t& device) {
     util::u32_t* const device_offsets = arena.allocate_object<util::u32_t>(segments + 1);
     util::u32_t* const device_lengths = arena.allocate_object<util::u32_t>(segments);
     util::i16_t* const device_coordinates = arena.allocate_object<util::i16_t>(tokens * 3);
-    cuMemcpyHtoD(util::device_address(device_rows), rows.data(), rows.size() * sizeof(util::f32_t));
-    cuMemcpyHtoD(util::device_address(device_offsets), offsets, sizeof(offsets));
-    cuMemcpyHtoD(util::device_address(device_lengths), lengths, sizeof(lengths));
-    cuMemcpyHtoD(util::device_address(device_coordinates), coordinates, sizeof(coordinates));
-    cuCtxSynchronize();
+    upload_to_device(util::device_address(device_rows), rows.data(), rows.size() * sizeof(util::f32_t));
+    upload_to_device(util::device_address(device_offsets), offsets, sizeof(offsets));
+    upload_to_device(util::device_address(device_lengths), lengths, sizeof(lengths));
+    upload_to_device(util::device_address(device_coordinates), coordinates, sizeof(coordinates));
     util::u32r1_view_t const segment_offsets {device_offsets, segments + 1}, segment_lengths {device_lengths, segments};
     util::i16r2_view_t const coordinate_view {device_coordinates, tokens, 3};
     util::f32r2_view_t const input {device_rows, tokens, hidden},
@@ -1582,7 +1579,7 @@ static void test_spectrum_replay(device_t& device) {
     util::bf16r2_tensor_arena_t pooled_grad = make_uninitialized<util::bf16r2_tensor_arena_t>({rows, hidden},
                                                                                               bf16_alloc);
     if (!expect_true(pooled && pooled_grad, "pooled rows allocation failed")) return;
-    cuMemcpyHtoD(util::device_address(pooled.data()), staging.data(), staging.size() * sizeof(nk_bf16_t));
+    upload_to_device(util::device_address(pooled.data()), staging.data(), staging.size() * sizeof(nk_bf16_t));
     if (util::expected_t zeroed = util::zero_async(pooled_grad.span(), device.stream);
         !expect_true(zeroed, "gradient zeroing: {}", zeroed.description_))
         return;
