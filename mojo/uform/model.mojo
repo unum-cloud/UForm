@@ -196,7 +196,7 @@ struct Model(ModelVerbs, Movable):
         path_origin: ImmOrigin, ram_origin: ImmOrigin, //
     ](
         executor: Executor,
-        path: StringSlice[path_origin],
+        path: StringSpan[path_origin],
         ram: RamOptions[ram_origin] = RamOptions(),
         cpu_class_ceiling: CPUClass = CPUClass.UNKNOWN,
         quantization: ScalarKind = ScalarKind.BF16,
@@ -299,7 +299,7 @@ struct Model(ModelVerbs, Movable):
         path_origin: ImmOrigin, vram_origin: ImmOrigin, //
     ](
         executor: Executor,
-        path: StringSlice[path_origin],
+        path: StringSpan[path_origin],
         vram: VramOptions[vram_origin] = VramOptions(),
         gpu_class_ceiling: GPUClass = GPUClass.UNKNOWN,
         quantization: ScalarKind = ScalarKind.BF16,
@@ -403,10 +403,8 @@ struct Model(ModelVerbs, Movable):
         Returns:
             A receiver pointing at both, which may outlive neither.
         """
-        return ModelOn[ImmOrigin(origin_of(self, executor))](
-            Pointer[Model, ImmOrigin(origin_of(self, executor))](unsafe_from_address=Int(Pointer(to=self))),
-            executor.address,
-        )
+        comptime combined = ImmOrigin(origin_of(self, executor))
+        return ModelOn[combined](Pointer[Model, combined](to=self), executor.address)
 
     def deferred(ref self, ref executor: Executor) -> ModelDeferredOn[ImmOrigin(origin_of(self, executor))]:
         """The same verbs, each submitted to `executor` and answering a `Deferred` at once. Binding-only.
@@ -414,10 +412,8 @@ struct Model(ModelVerbs, Movable):
         Returns:
             A receiver pointing at both, which neither it nor any `Deferred` it answers may outlive.
         """
-        return ModelDeferredOn[ImmOrigin(origin_of(self, executor))](
-            Pointer[Model, ImmOrigin(origin_of(self, executor))](unsafe_from_address=Int(Pointer(to=self))),
-            executor.address,
-        )
+        comptime combined = ImmOrigin(origin_of(self, executor))
+        return ModelDeferredOn[combined](Pointer[Model, combined](to=self), executor.address)
 
     def _route[C: Call](self, var call: C) raises Error -> C.Result:
         """Runs `call` on the calling thread."""

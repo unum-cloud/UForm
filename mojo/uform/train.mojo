@@ -41,10 +41,12 @@ from uform.types import (
     Unwritten,
     Verb,
     _anchor,
+    _array,
     _block,
     _cross,
     _refuse,
     _served,
+    _slot,
 )
 
 # region Vocabulary
@@ -447,13 +449,8 @@ struct Contrastive(Copyable, Defaultable, Movable):
 
     def _arguments(self) -> ContrastiveArguments:
         """The C layout, pointing at `matryoshka_dimensions`, read only during the call."""
-        var dimensions: Optional[Pointer[c_size_t, ImmUntrackedOrigin]] = None
-        if len(self.matryoshka_dimensions):
-            dimensions = Pointer[c_size_t, ImmUntrackedOrigin](
-                unsafe_from_address=Int(self.matryoshka_dimensions.unsafe_ptr())
-            )
         return ContrastiveArguments(
-            dimensions,
+            _array(Span(self.matryoshka_dimensions)),
             c_size_t(len(self.matryoshka_dimensions)),
             c_size_t(self.temperature_groups),
             self.inverse_temperature,
@@ -572,20 +569,6 @@ struct RelationsViewArguments(ImplicitlyCopyable):
     var ignore: EdgesViewArguments
 
 
-def _array[T: AnyType, origin: ImmOrigin, //](items: Span[T, origin]) -> Optional[Pointer[T, ImmUntrackedOrigin]]:
-    """The caller's host array with its origin erased, absent when empty, as the C layout names it."""
-    if len(items) == 0:
-        return None
-    return Pointer[T, ImmUntrackedOrigin](unsafe_from_address=Int(items.unsafe_ptr()))
-
-
-def _widened[T: Copyable, origin: ImmOrigin, //, wider: ImmOrigin](items: Span[T, origin]) -> Span[T, wider]:
-    """The same items under an origin that unions theirs with others."""
-    if len(items) == 0:
-        return Span[T, wider]()
-    return Span[T, wider](unsafe_ptr=Pointer[T, wider](unsafe_from_address=Int(items.unsafe_ptr())), length=len(items))
-
-
 @fieldwise_init
 struct Edges[origin: ImmOrigin = ImmUntrackedOrigin](Defaultable, ImplicitlyCopyable):
     """One edge set over a step's items as compressed sparse rows; empty offsets name no edges.
@@ -612,10 +595,10 @@ struct Edges[origin: ImmOrigin = ImmUntrackedOrigin](Defaultable, ImplicitlyCopy
         offsets: Span[c_size_t, offsets_origin], ids: Span[UInt32, ids_origin], weights: Span[Float32, weights_origin]
     ) -> Edges[ImmOrigin(origin_of(_anchor[offsets_origin](), _anchor[ids_origin](), _anchor[weights_origin]()))]:
         """Points at the caller's three arrays of one edge set; an empty `weights` weighs every edge one."""
-        comptime union = ImmOrigin(
+        comptime combined = ImmOrigin(
             origin_of(_anchor[offsets_origin](), _anchor[ids_origin](), _anchor[weights_origin]())
         )
-        return Edges[union](_widened[union](offsets), _widened[union](ids), _widened[union](weights))
+        return Edges[combined](offsets, ids, weights)
 
     def _arguments(self) -> EdgesViewArguments:
         """The C layout, erased inside the verb that reads it."""
@@ -652,15 +635,13 @@ struct Relations[origin: ImmOrigin = ImmUntrackedOrigin](Defaultable, Implicitly
         ignore: Edges[ignore_origin] = Edges(),
     ) -> Relations[ImmOrigin(origin_of(_anchor[attract_origin](), _anchor[repel_origin](), _anchor[ignore_origin]()))]:
         """Gathers the three edge sets of one step."""
-        comptime union = ImmOrigin(
+        comptime combined = ImmOrigin(
             origin_of(_anchor[attract_origin](), _anchor[repel_origin](), _anchor[ignore_origin]())
         )
-        return Relations[union](
-            Edges[union](
-                _widened[union](attract.offsets), _widened[union](attract.ids), _widened[union](attract.weights)
-            ),
-            Edges[union](_widened[union](repel.offsets), _widened[union](repel.ids), _widened[union](repel.weights)),
-            Edges[union](_widened[union](ignore.offsets), _widened[union](ignore.ids), _widened[union](ignore.weights)),
+        return Relations[combined](
+            Edges[combined](attract.offsets, attract.ids, attract.weights),
+            Edges[combined](repel.offsets, repel.ids, repel.weights),
+            Edges[combined](ignore.offsets, ignore.ids, ignore.weights),
         )
 
     def _arguments(self) -> RelationsViewArguments:
@@ -856,7 +837,7 @@ struct _TrainerStepCall[origin: MutOrigin](Call):
             return _refuse(outcome, Status.SHAPE_MISMATCH)
         var embeddings: Optional[Pointer[RowsViewArguments, MutUntrackedOrigin]] = None
         var arena = NULL_ADDRESS
-        if case .Some(arena_pointer) = self.arena:
+        if case .some(arena_pointer) = self.arena:
             embeddings = outputs
             arena = arena_pointer[]._address
         _cross(
@@ -883,12 +864,12 @@ struct _TrainerStepCall[origin: MutOrigin](Call):
         )
 
     def served(self) -> Int:
-        if case .Some(arena_pointer) = self.arena:
+        if case .some(arena_pointer) = self.arena:
             return _served(arena_pointer)
         return 0
 
     def conclude(deinit self, outputs: RowsViewArguments, generation: Int) -> Self.Result:
-        if case .Some(arena_pointer) = self.arena:
+        if case .some(arena_pointer) = self.arena:
             return Rows[Self.origin](arena_pointer, generation, outputs, self.count)
         return None
 
@@ -923,15 +904,12 @@ def _step_call[
         and optional_length(len(config.temperature_groups))
         and optional_length(len(config.sides))
     )
-    var choices = TapeViewArguments()
-    if case .Some(tape) = config.choices:
-        choices = tape.arguments()
-    var choice_targets = TapeViewArguments()
-    if case .Some(tape) = config.choice_targets:
-        choice_targets = tape.arguments()
-    var stats: Optional[Pointer[TrainerStepStats, MutUntrackedOrigin]] = None
-    if case .Some(slot) = config.stats:
-        stats = slot.unsafe_origin_cast[MutUntrackedOrigin]()
+
+    def optional_tape[o: ImmOrigin, //](view: Optional[TapeView[o]]) -> TapeViewArguments:
+        if case .some(tape) = view:
+            return tape.arguments()
+        return TapeViewArguments()
+
     return _TrainerStepCall[origin](
         count,
         refused,
@@ -940,12 +918,12 @@ def _step_call[
         _array(config.bags),
         _array(config.temperature_groups),
         _array(config.sides),
-        choices,
-        choice_targets,
+        optional_tape(config.choices),
+        optional_tape(config.choice_targets),
         config.relations._arguments(),
         arena,
         config.outputs_scalar,
-        stats,
+        _slot(config.stats),
     )
 
 
@@ -1104,7 +1082,7 @@ struct Trainer[mesh_origin: ImmOrigin = ImmUntrackedOrigin](Movable):
         var outcome = stack_allocation[1, Outcome]()
         outcome[unsafe_offset=0] = Outcome()
         var mesh = NULL_ADDRESS
-        if case .Some(mesh_pointer) = config.mesh:
+        if case .some(mesh_pointer) = config.mesh:
             mesh = mesh_pointer[].address
         _cross(
             TrainerInitVramArguments(
@@ -1219,7 +1197,7 @@ trait TrainVerbs:
 
     def save[
         path_origin: ImmOrigin, //
-    ](self, path: StringSlice[path_origin], progress: Progress = Progress()) raises Error:
+    ](self, path: StringSpan[path_origin], progress: Progress = Progress()) raises Error:
         """Writes the weights and the step, which the model loads serve and `init_vram` resumes; only the
         process of index zero writes. Calls `uform_trainer_save`."""
         _ = self._route(_TrainerSaveCall(BytesView.of(path).arguments(), progress))
@@ -1364,7 +1342,7 @@ struct TrainerDeferredOn[origin: ImmOrigin](ImplicitlyCopyable):
 
     def save[
         path_origin: ImmOrigin, //
-    ](self, path: StringSlice[path_origin], progress: Progress = Progress()) -> Deferred[
+    ](self, path: StringSpan[path_origin], progress: Progress = Progress()) -> Deferred[
         _TrainerSaveCall,
         ImmOrigin(origin_of(_anchor[Self.origin](), _anchor[path_origin]())),
     ]:

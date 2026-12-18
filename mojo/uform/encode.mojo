@@ -32,9 +32,11 @@ from uform.types import (
     TapeView,
     TapeViewArguments,
     Verb,
+    _array,
     _cross,
     _refuse,
     _served,
+    _slot,
 )
 
 # region Outputs
@@ -192,22 +194,6 @@ struct TextChooseConfig[groups_origin: ImmOrigin = ImmUntrackedOrigin, stats_ori
         self.temperature_groups = temperature_groups
         self.progress = progress
         self.stats = stats
-
-
-def _slot[
-    T: AnyType, origin: MutOrigin, //
-](slot: Optional[Pointer[T, origin]]) -> Optional[Pointer[T, MutUntrackedOrigin]]:
-    """The caller's output slot with its origin erased, as the C layout names it."""
-    if case .Some(pointer) = slot:
-        return pointer.unsafe_origin_cast[MutUntrackedOrigin]()
-    return None
-
-
-def _array[T: AnyType, origin: ImmOrigin, //](items: Span[T, origin]) -> Optional[Pointer[T, ImmUntrackedOrigin]]:
-    """The caller's host array with its origin erased, absent when empty, as the C layout names it."""
-    if len(items) == 0:
-        return None
-    return Pointer[T, ImmUntrackedOrigin](unsafe_from_address=Int(items.unsafe_ptr()))
 
 
 # endregion Configs

@@ -3,7 +3,7 @@
 
 [workspace]
 authors = ["Ash Vardanian <info@unum.cloud>"]
-channels = ["conda-forge", "https://conda.modular.com/max-nightly"]
+channels = ["conda-forge", "https://conda.modular.com/max"]
 description = "Distributed training and inference engine for multi-modal perception"
 documentation = "https://www.unum.cloud/docs/uform"
 homepage = "https://www.unum.cloud/docs/uform"
@@ -33,7 +33,7 @@ c_stdlib_version = ["26.0"]
 
 # A dependency of the environment too, so `pixi run` puts the library in the prefix `mojo build` bakes as runpath.
 [dependencies]
-mojo = "==1.3.0.dev2026111805" # ? Mojo minors and nightlies still change the language, so each, like this nightly, is adopted by hand
+mojo = ">=1.3.0,<1.4"
 uform = { path = "." }
 
 # `mojo build` links against a MAX runtime that needs a newer glibc than conda-forge's default

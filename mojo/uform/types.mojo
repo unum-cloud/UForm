@@ -22,6 +22,7 @@ Date: November 8, 2026
 from std.ffi import c_char, c_int, c_size_t
 from std.builtin._coroutine import AnyCoroutine, _suspend_async
 from std.memory import stack_allocation
+from std.os import abort
 from std.runtime._asyncrt import _async_execute
 from std.sys.info import size_of
 from std.utils import StaticTuple
@@ -160,7 +161,7 @@ struct Error(Copyable, ImplicitlyCopyable, Writable):
             writer: The sink the message is appended to.
         """
         writer.write("UForm: ")
-        if case .Some(name) = self.name:
+        if case .some(name) = self.name:
             writer.write(text_at(name))
         else:
             match self.status:
@@ -173,17 +174,13 @@ struct Error(Copyable, ImplicitlyCopyable, Writable):
                 case _:
                     writer.write("status ", self.status.code)
         writer.write(" [", self.detail, "]")
-        if case .Some(message) = self.message:
+        if case .some(message) = self.message:
             writer.write(": ", text_at(message))
 
 
 def text_at(text: CString) -> String:
     """Copies a null-terminated C string the engine owns, stopping at its terminator."""
-    var bytes = text.unsafe_bitcast[UInt8]()
-    var length = 0
-    while bytes[unsafe_offset=length] != 0:
-        length += 1
-    return String(StringSlice(unsafe_from_utf8=Span[UInt8, ImmUntrackedOrigin](unsafe_ptr=bytes, length=length)))
+    return String(unsafe_from_utf8_ptr=text.unsafe_bitcast[UInt8]())
 
 
 # endregion Errors
@@ -260,19 +257,21 @@ struct ScalarKind(Equatable, ImplicitlyCopyable, TrivialRegisterPassable):
 
     def bits_per_scalar(self) -> Int:
         """How many bits one logical dimension occupies, which sub-byte kinds share; zero for `UNKNOWN`."""
-        if self == Self.F64:
-            return 64
-        if self == Self.F32 or self == Self.I32:
-            return 32
-        if self == Self.BF16 or self == Self.F16:
-            return 16
-        if self == Self.I4X2 or self == Self.U4X2:
-            return 4
-        if self == Self.U1X8:
-            return 1
-        if self == Self.UNKNOWN:
-            return 0
-        return 8
+        match self:
+            case == Self.F64:
+                return 64
+            case == Self.F32 | == Self.I32:
+                return 32
+            case == Self.BF16 | == Self.F16:
+                return 16
+            case == Self.I4X2 | == Self.U4X2:
+                return 4
+            case == Self.U1X8:
+                return 1
+            case == Self.UNKNOWN:
+                return 0
+            case _:
+                return 8
 
     def stores[dtype: DType](self) -> Bool:
         """Whether values of this kind read as whole `dtype` elements: equal widths, or bytes for packed
@@ -468,7 +467,7 @@ struct GPUDevice(Copyable, Defaultable, Movable):
 
     def name(self) -> String:
         """The vendor's own name for the device."""
-        return text_at(CString(unsafe_from_address=Int(Pointer(to=self._name))))
+        return text_at(Pointer(to=self._name).unsafe_bitcast[c_char]().unsafe_origin_cast[ImmUntrackedOrigin]())
 
 
 @fieldwise_init
@@ -564,6 +563,22 @@ comptime ArenaDescribe = Verb[ArenaDescribeArguments]
 """`uform_arena_describe`."""
 
 
+def _slot[
+    T: AnyType, origin: MutOrigin, //
+](slot: Optional[Pointer[T, origin]]) -> Optional[Pointer[T, MutUntrackedOrigin]]:
+    """The caller's output slot with its origin erased, as the C layout names it."""
+    if case .some(pointer) = slot:
+        return pointer.unsafe_origin_cast[MutUntrackedOrigin]()
+    return None
+
+
+def _array[T: AnyType, origin: ImmOrigin, //](items: Span[T, origin]) -> Optional[Pointer[T, ImmUntrackedOrigin]]:
+    """The caller's host array with its origin erased, absent when empty, as the C layout names it."""
+    if len(items) == 0:
+        return None
+    return items.unsafe_ptr().unsafe_origin_cast[ImmUntrackedOrigin]()
+
+
 def _cross[Arguments: ImplicitlyCopyable & Deinitable, //](arguments: Arguments, verb: Verb[Arguments]):
     """Materializes one argument structure in a stack slot and hands its address to `verb`."""
     var slot = stack_allocation[1, Arguments]()
@@ -599,18 +614,16 @@ struct BytesView[origin: ImmOrigin = ImmUntrackedOrigin](ImplicitlyCopyable):
     """How many bytes the run covers, since nothing terminates it."""
 
     @staticmethod
-    def of[text_origin: ImmOrigin, //](text: StringSlice[text_origin]) -> BytesView[text_origin]:
+    def of[text_origin: ImmOrigin, //](text: StringSpan[text_origin]) -> BytesView[text_origin]:
         """Points at a string's bytes, with no terminator manufactured."""
-        return BytesView[text_origin](
-            Pointer[UInt8, text_origin](unsafe_from_address=Int(text.unsafe_ptr())), text.byte_length()
-        )
+        return BytesView[text_origin](text.unsafe_ptr(), text.byte_length())
 
     @staticmethod
     def of[bytes_origin: ImmOrigin, //](bytes: Span[UInt8, bytes_origin]) -> BytesView[bytes_origin]:
         """Points at a run of raw bytes, such as a checkpoint held in memory."""
-        return BytesView[bytes_origin](
-            Pointer[UInt8, bytes_origin](unsafe_from_address=Int(bytes.unsafe_ptr())), len(bytes)
-        )
+        if len(bytes) == 0:
+            return BytesView[bytes_origin](BytesView.of(StaticString("")).data.unsafe_origin_cast[bytes_origin](), 0)
+        return BytesView[bytes_origin](bytes.unsafe_ptr(), len(bytes))
 
     def arguments(self) -> BytesViewArguments:
         """The C layout, erased only inside a verb so the storage outlives the call."""
@@ -671,8 +684,12 @@ struct TapeView[origin: ImmOrigin = ImmUntrackedOrigin](ImplicitlyCopyable, Size
         if len(offsets) == 0 or Int(offsets[len(offsets) - 1]) > len(data):
             raise Error(Status.SHAPE_MISMATCH, "TapeView.of")
         # An empty run is never read, so the offsets' address stands in for its possibly null base.
-        var base = Int(data.unsafe_ptr()) if len(data) else Int(offsets.unsafe_ptr())
-        return Self.of(Pointer[Scalar[dtype], data_origin](unsafe_from_address=base), offsets, scalar)
+        if len(data) == 0:
+            comptime combined = ImmOrigin(origin_of(_anchor[data_origin](), _anchor[offsets_origin]()))
+            return TapeView[combined](
+                offsets.unsafe_ptr().unsafe_bitcast[NoneType](), offsets.unsafe_ptr(), len(offsets) - 1, scalar
+            )
+        return Self.of(data.unsafe_ptr(), offsets, scalar)
 
     @staticmethod
     def of[
@@ -688,12 +705,12 @@ struct TapeView[origin: ImmOrigin = ImmUntrackedOrigin](ImplicitlyCopyable, Size
         Raises:
             `Error` with `SHAPE_MISMATCH` when no offset is given.
         """
-        comptime union = ImmOrigin(origin_of(_anchor[data_origin](), _anchor[offsets_origin]()))
+        comptime combined = ImmOrigin(origin_of(_anchor[data_origin](), _anchor[offsets_origin]()))
         if len(offsets) == 0:
             raise Error(Status.SHAPE_MISMATCH, "TapeView.of")
-        return TapeView[union](
-            Pointer[NoneType, union](unsafe_from_address=Int(data)),
-            Pointer[c_size_t, union](unsafe_from_address=Int(offsets.unsafe_ptr())),
+        return TapeView[combined](
+            data.unsafe_bitcast[NoneType](),
+            offsets.unsafe_ptr(),
             len(offsets) - 1,
             scalar,
         )
@@ -914,7 +931,7 @@ struct Tape[origin: MutOrigin](ImplicitlyCopyable, Sized):
 
 def _address_of[T: AnyType, origin: Origin, //](pointer: Optional[Pointer[T, origin]]) -> Address:
     """The numeric value of a pointer the engine may have left null."""
-    if case .Some(present) = pointer:
+    if case .some(present) = pointer:
         return Int(present)
     return NULL_ADDRESS
 
@@ -960,15 +977,14 @@ struct RamOptions[origin: ImmOrigin = ImmUntrackedOrigin](ImplicitlyCopyable):
     @staticmethod
     def on[domains_origin: ImmOrigin, //](memory_domains: Span[Int32, domains_origin]) -> RamOptions[domains_origin]:
         """Names the NUMA nodes explicitly, pointing at the caller's array, read only during the call."""
-        return RamOptions[domains_origin](
-            Pointer[Int32, domains_origin](unsafe_from_address=Int(memory_domains.unsafe_ptr())),
-            len(memory_domains),
-        )
+        if len(memory_domains) == 0:
+            return RamOptions[domains_origin]()
+        return RamOptions[domains_origin](memory_domains.unsafe_ptr(), len(memory_domains))
 
     def arguments(self) -> RamOptionsArguments:
         """The C layout, erased only inside a verb so the storage outlives the call."""
         var domains: Optional[Pointer[Int32, ImmUntrackedOrigin]] = None
-        if case .Some(named) = self.memory_domains:
+        if case .some(named) = self.memory_domains:
             domains = named.unsafe_origin_cast[ImmUntrackedOrigin]()
         return RamOptionsArguments(domains, c_size_t(self.memory_domains_count))
 
@@ -1002,15 +1018,14 @@ struct VramOptions[origin: ImmOrigin = ImmUntrackedOrigin](ImplicitlyCopyable):
     @staticmethod
     def on[devices_origin: ImmOrigin, //](devices: Span[Int32, devices_origin]) -> VramOptions[devices_origin]:
         """Names the device ordinals explicitly, pointing at the caller's array, read only during the call."""
-        return VramOptions[devices_origin](
-            Pointer[Int32, devices_origin](unsafe_from_address=Int(devices.unsafe_ptr())),
-            len(devices),
-        )
+        if len(devices) == 0:
+            return VramOptions[devices_origin]()
+        return VramOptions[devices_origin](devices.unsafe_ptr(), len(devices))
 
     def arguments(self) -> VramOptionsArguments:
         """The C layout, erased only inside a verb so the storage outlives the call."""
         var devices: Optional[Pointer[Int32, ImmUntrackedOrigin]] = None
-        if case .Some(named) = self.devices:
+        if case .some(named) = self.devices:
             devices = named.unsafe_origin_cast[ImmUntrackedOrigin]()
         return VramOptionsArguments(devices, c_size_t(self.devices_count))
 
@@ -1475,11 +1490,23 @@ def _block[C: Call](library: Library, var call: C, handle: Address, executor: Ad
         Pointer(to=mutable_slots[unsafe_offset=0].outcome).unsafe_origin_cast[MutUntrackedOrigin](),
         Pointer(to=mutable_slots[unsafe_offset=0].outputs).unsafe_origin_cast[MutUntrackedOrigin](),
     )
-    var written = mutable_slots[unsafe_offset=0]
+    ref written = mutable_slots[unsafe_offset=0]
     var generation = call.served()
     var result = call^.conclude(written.outputs, generation)
     library._check(written.outcome, C.symbol)
     return result^
+
+
+def _requeue(handle: AnyCoroutine):
+    """Returns the suspended coroutine to the runtime while the engine works."""
+    _async_execute[NoneType](handle, -1)
+
+
+union _DeferredState[C: Call]:
+    # take() moves the call out only after the engine has stopped reading it.
+    case pending(Optional[Self.C])
+    case completed(Self.C.Result)
+    case failed(Error)
 
 
 struct Deferred[C: Call, origin: ImmOrigin]:
@@ -1502,12 +1529,8 @@ struct Deferred[C: Call, origin: ImmOrigin]:
     """The loaded engine, held so the wait can still reach `uform_outcome_wait`."""
     var slots: CallSlots[Self.C.Outputs]
     """The outcome and outputs the engine writes."""
-    var call: Optional[Self.C]
-    """The crossing whose inputs the engine reads, until a wait concludes it."""
-    var answer: Optional[Self.C.Result]
-    """The result, once a wait found the call succeeded."""
-    var failure: Optional[Error]
-    """The failure, once a wait found the call failed."""
+    var state: _DeferredState[Self.C]
+    """The submitted call until its first wait, then the cached result or error."""
     var generation: Int
     """The stamp `served` answered at submission, so a result waited on late still reads as stale."""
 
@@ -1515,12 +1538,12 @@ struct Deferred[C: Call, origin: ImmOrigin]:
         """Submits `call` deferred, on the receiver's executor."""
         self.library = library
         self.slots = CallSlots[Self.C.Outputs]()
-        self.call = call^
-        self.answer = None
-        self.failure = None
+        self.state = .pending(call^)
         self.generation = 0
         var slots = self._slots()
-        self.call.value().submit(
+        guard case .pending(ref pending) = self.state else:
+            abort()
+        pending.value().submit(
             self.library,
             handle,
             executor,
@@ -1528,26 +1551,30 @@ struct Deferred[C: Call, origin: ImmOrigin]:
             Pointer(to=slots[].outcome).unsafe_origin_cast[MutUntrackedOrigin](),
             Pointer(to=slots[].outputs).unsafe_origin_cast[MutUntrackedOrigin](),
         )
-        self.generation = self.call.value().served()
+        self.generation = pending.value().served()
 
     def __deinit__(deinit self):
         """Waits until the call is final, then frees the inputs it kept alive for the call. Calls `uform_outcome_wait`.
         """
-        if self.call:
-            var slots = Pointer[CallSlots[Self.C.Outputs], MutAnyOrigin](
-                unsafe_from_address=Int(Pointer(to=self.slots))
-            )
+        var slots = self._slots()
+        if case .pending(ref pending) = self.state:
             _ = self.library.symbols().outcome_wait(Pointer(to=slots[].outcome))
-            _ = self.call.take().conclude(slots[].outputs, self.generation)
+            _ = pending.take().conclude(slots[].outputs, self.generation)
         _ = self.library^
 
-    def _slots(self) -> Pointer[CallSlots[Self.C.Outputs], MutAnyOrigin]:
+    def _slots(mut self) -> Pointer[CallSlots[Self.C.Outputs], MutAnyOrigin]:
         """The slots, through the origin the engine's writes need."""
-        return Pointer[CallSlots[Self.C.Outputs], MutAnyOrigin](unsafe_from_address=Int(Pointer(to=self.slots)))
+        return Pointer(to=self.slots).unsafe_origin_cast[MutAnyOrigin]()
+
+    def _outcome(self) -> Pointer[Outcome, MutAnyOrigin]:
+        """The status word and detail shared with the engine."""
+        return Pointer(to=self.slots.outcome).unsafe_mut_cast[True]().unsafe_origin_cast[MutAnyOrigin]()
 
     def status(self) -> Status:
         """`DEFERRED` until the call is final, then its final status; never blocks. Calls `uform_outcome_status`."""
-        return Status(self.library.symbols().outcome_status(Pointer(to=self._slots()[].outcome)))
+        if case .pending(_) = self.state:
+            return Status(self.library.symbols().outcome_status(self._outcome()))
+        return Status(self.slots.outcome.status)
 
     def wait(mut self) raises Error -> ref[self] Self.C.Result:
         """Blocks until the call is final, then answers its result or raises its failure, every time it
@@ -1559,18 +1586,27 @@ struct Deferred[C: Call, origin: ImmOrigin]:
         Raises:
             `Error` carrying the call's failure, whether the engine or the binding refused it.
         """
-        if self.call:
-            var slots = self._slots()
-            _ = self.library.symbols().outcome_wait(Pointer(to=slots[].outcome))
-            var written = slots[]
-            var result = self.call.take().conclude(written.outputs, self.generation)
+        if case .pending(_) = self.state:
+            _ = self.library.symbols().outcome_wait(self._outcome())
+        return self._finish()
+
+    def _finish(mut self) raises Error -> ref[self] Self.C.Result:
+        """Concludes the call once a wait or a final status has published its outputs."""
+        var slots = self._slots()
+        if case .pending(ref pending) = self.state:
+            ref written = slots[]
+            var result = pending.take().conclude(written.outputs, self.generation)
             if written.outcome.status == c_int(0):
-                self.answer = result^
+                self.state = .completed(result^)
             else:
-                self.failure = self.library._error(written.outcome, Self.C.symbol)
-        if self.failure:
-            raise self.failure.value()
-        return Pointer(to=self.answer.value()).unsafe_origin_cast[origin_of(self)]()[]
+                self.state = .failed(self.library._error(written.outcome, Self.C.symbol))
+        match self.state:
+            case .completed(ref answer):
+                return Pointer(to=answer).unsafe_origin_cast[origin_of(self)]()[]
+            case .failed(error):
+                raise error
+            case .pending(_):
+                abort()
 
     @always_inline
     def __await__(mut self) raises Error -> ref[self] Self.C.Result:
@@ -1584,13 +1620,8 @@ struct Deferred[C: Call, origin: ImmOrigin]:
             `Error` carrying the call's failure, whether the engine or the binding refused it.
         """
         while self.status() == Status.DEFERRED:
-
-            @always_inline
-            def requeue(handle: AnyCoroutine):
-                _async_execute[NoneType](handle, -1)
-
-            _suspend_async(requeue)
-        return self.wait()
+            _suspend_async(_requeue)
+        return self._finish()
 
 
 # endregion Deferred Calls

@@ -1,7 +1,7 @@
 # UForm for Mojo
 
 The Mojo package binds the C ABI in `c/uform/`, opening the engine's shared library with `dlopen` rather than linking it, so a consumer builds with no linker flags of its own.
-It needs the Mojo nightly the workspace pins, through pixi, on Linux x86-64, Linux AArch64 or macOS on Apple silicon.
+It needs Mojo 1.3, through pixi, on Linux x86-64, Linux AArch64 or macOS on Apple silicon.
 It binds every exported verb: the model and its encode verbs, the mesh and the trainer, and the executors and arenas they run on and write into.
 
 ## Installation

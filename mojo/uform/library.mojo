@@ -73,6 +73,7 @@ from uform.types import (
     ScalarKind,
     Status,
     StatusRelease,
+    _cross,
     text_at,
 )
 
@@ -115,9 +116,9 @@ def _resolve[
     stale library name the symbol it is missing instead of dying without a message.
     """
     comptime assert __fn_type_is_cabi[Signature](), 'the signature must declare abi("C")'
-    if case .Some(address) = handle.get_symbol[NoneType](name):
-        return Pointer(to=address).unsafe_bitcast[Signature]()[]
-    raise Error(Status.SYMBOL_MISSING, name)
+    guard case .some(address) = handle.get_symbol[NoneType](name) else:
+        raise Error(Status.SYMBOL_MISSING, name)
+    return Pointer(to=address).unsafe_bitcast[Signature]()[]
 
 
 def _version(version: VersionOf) -> Tuple[Int, Int, Int]:
@@ -443,15 +444,16 @@ struct Library(ImplicitlyCopyable):
         outcome[unsafe_offset=0] = Outcome()
         var listed: Optional[Pointer[GPUDevice, MutUntrackedOrigin]] = None
         if len(devices):
-            listed = Pointer[GPUDevice, MutUntrackedOrigin](unsafe_from_address=Int(devices.unsafe_ptr()))
-        var arguments = stack_allocation[1, GPUDevicesArguments]()
-        arguments[unsafe_offset=0] = GPUDevicesArguments(
-            outcome.unsafe_origin_cast[MutUntrackedOrigin](),
-            listed,
-            c_size_t(len(devices)),
-            count.unsafe_origin_cast[MutUntrackedOrigin](),
+            listed = devices.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+        _cross(
+            GPUDevicesArguments(
+                outcome.unsafe_origin_cast[MutUntrackedOrigin](),
+                listed,
+                c_size_t(len(devices)),
+                count.unsafe_origin_cast[MutUntrackedOrigin](),
+            ),
+            self.symbols().gpu_devices,
         )
-        self.symbols().gpu_devices(arguments.unsafe_origin_cast[MutAnyOrigin]())
         self._check(outcome.unsafe_origin_cast[MutAnyOrigin]()[unsafe_offset=0], "uform_gpu_devices")
         return Int(count.unsafe_origin_cast[MutAnyOrigin]()[unsafe_offset=0])
 
@@ -459,7 +461,7 @@ struct Library(ImplicitlyCopyable):
         """The engine's spelling of a status, "unrecognized" for a code it does not name. Calls `uform_status_name`."""
         return text_at(self.symbols().status_name(c_int(status.code)))
 
-    def status_from_name(self, name: StringSlice) raises Error -> Status:
+    def status_from_name(self, name: StringSpan) raises Error -> Status:
         """Reads a spelling back, raising `INVALID_ARGUMENT` when unrecognized. Calls `uform_status_from_name`."""
         return Status.of(self._from_name(self.symbols().status_from_name, name, "uform_status_from_name"))
 
@@ -467,7 +469,7 @@ struct Library(ImplicitlyCopyable):
         """The engine's spelling of a scalar kind, as `F32` spells "f32". Calls `uform_scalar_name`."""
         return text_at(self.symbols().scalar_name(scalar.code))
 
-    def scalar_from_name(self, name: StringSlice) raises Error -> ScalarKind:
+    def scalar_from_name(self, name: StringSpan) raises Error -> ScalarKind:
         """Reads a spelling back, raising `INVALID_ARGUMENT` when unrecognized. Calls `uform_scalar_from_name`."""
         return ScalarKind(self._from_name(self.symbols().scalar_from_name, name, "uform_scalar_from_name"))
 
@@ -475,7 +477,7 @@ struct Library(ImplicitlyCopyable):
         """The engine's spelling of a mood, as `PARKED` spells "parked". Calls `uform_mood_name`."""
         return text_at(self.symbols().mood_name(mood.code))
 
-    def mood_from_name(self, name: StringSlice) raises Error -> Mood:
+    def mood_from_name(self, name: StringSpan) raises Error -> Mood:
         """Reads a spelling back, raising `INVALID_ARGUMENT` when unrecognized. Calls `uform_mood_from_name`."""
         return Mood(self._from_name(self.symbols().mood_from_name, name, "uform_mood_from_name"))
 
@@ -484,7 +486,7 @@ struct Library(ImplicitlyCopyable):
         """
         return text_at(self.symbols().cpu_class_name(cpu_class.code))
 
-    def cpu_class_from_name(self, name: StringSlice) raises Error -> CPUClass:
+    def cpu_class_from_name(self, name: StringSpan) raises Error -> CPUClass:
         """Reads a spelling back, raising `INVALID_ARGUMENT` when unrecognized. Calls `uform_cpu_class_from_name`."""
         return CPUClass(self._from_name(self.symbols().cpu_class_from_name, name, "uform_cpu_class_from_name"))
 
@@ -493,7 +495,7 @@ struct Library(ImplicitlyCopyable):
         """
         return text_at(self.symbols().gpu_class_name(gpu_class.code))
 
-    def gpu_class_from_name(self, name: StringSlice) raises Error -> GPUClass:
+    def gpu_class_from_name(self, name: StringSpan) raises Error -> GPUClass:
         """Reads a spelling back, raising `INVALID_ARGUMENT` when unrecognized. Calls `uform_gpu_class_from_name`."""
         return GPUClass(self._from_name(self.symbols().gpu_class_from_name, name, "uform_gpu_class_from_name"))
 
@@ -509,7 +511,7 @@ struct Library(ImplicitlyCopyable):
         """The engine's spelling of a modality, as `TEXT` spells "text". Calls `uform_modality_name`."""
         return text_at(self.symbols().modality_name(modality.code))
 
-    def modality_from_name(self, name: StringSlice) raises Error -> Modality:
+    def modality_from_name(self, name: StringSpan) raises Error -> Modality:
         """Reads a spelling back, raising `INVALID_ARGUMENT` when unrecognized. Calls `uform_modality_from_name`."""
         return Modality(self._from_name(self.symbols().modality_from_name, name, "uform_modality_from_name"))
 
@@ -517,7 +519,7 @@ struct Library(ImplicitlyCopyable):
         """The engine's spelling of an objective, as `JOINT` spells "joint". Calls `uform_objective_name`."""
         return text_at(self.symbols().objective_name(objective.code))
 
-    def objective_from_name(self, name: StringSlice) raises Error -> Objective:
+    def objective_from_name(self, name: StringSpan) raises Error -> Objective:
         """Reads a spelling back, raising `INVALID_ARGUMENT` when unrecognized. Calls `uform_objective_from_name`."""
         return Objective(self._from_name(self.symbols().objective_from_name, name, "uform_objective_from_name"))
 
@@ -525,7 +527,7 @@ struct Library(ImplicitlyCopyable):
         """The engine's spelling of a negatives policy, as `NAMED` spells "named". Calls `uform_negatives_name`."""
         return text_at(self.symbols().negatives_name(negatives.code))
 
-    def negatives_from_name(self, name: StringSlice) raises Error -> Negatives:
+    def negatives_from_name(self, name: StringSpan) raises Error -> Negatives:
         """Reads a spelling back, raising `INVALID_ARGUMENT` when unrecognized. Calls `uform_negatives_from_name`."""
         return Negatives(self._from_name(self.symbols().negatives_from_name, name, "uform_negatives_from_name"))
 
@@ -534,7 +536,7 @@ struct Library(ImplicitlyCopyable):
         """
         return text_at(self.symbols().multimem_tier_name(tier.code))
 
-    def multimem_tier_from_name(self, name: StringSlice) raises Error -> MultimemTier:
+    def multimem_tier_from_name(self, name: StringSpan) raises Error -> MultimemTier:
         """Reads a spelling back, raising `INVALID_ARGUMENT` when unrecognized. Calls `uform_multimem_tier_from_name`.
         """
         return MultimemTier(
@@ -546,7 +548,7 @@ struct Library(ImplicitlyCopyable):
         """
         return text_at(self.symbols().pair_loss_form_name(form.code))
 
-    def pair_loss_form_from_name(self, name: StringSlice) raises Error -> PairLossForm:
+    def pair_loss_form_from_name(self, name: StringSpan) raises Error -> PairLossForm:
         """Reads a spelling back, raising `INVALID_ARGUMENT` when unrecognized. Calls `uform_pair_loss_form_from_name`.
         """
         return PairLossForm(
@@ -559,7 +561,7 @@ struct Library(ImplicitlyCopyable):
         """
         return text_at(self.symbols().late_interaction_side_name(side.code))
 
-    def late_interaction_side_from_name(self, name: StringSlice) raises Error -> LateInteractionSide:
+    def late_interaction_side_from_name(self, name: StringSpan) raises Error -> LateInteractionSide:
         """Reads a spelling back, raising `INVALID_ARGUMENT` when unrecognized. Calls
         `uform_late_interaction_side_from_name`.
         """
@@ -569,18 +571,17 @@ struct Library(ImplicitlyCopyable):
             )
         )
 
+    def _from_name(self, verb: FromName, name: StringSpan, symbol: StaticString) raises Error -> c_int:
+        """Reads an enumerator through its native name table."""
+        var value = c_int(0)
+        var status = verb(BytesView.of(name).arguments(), Pointer(to=value).unsafe_origin_cast[MutAnyOrigin]())
+        self._check(Outcome(status, None), symbol)
+        return value
+
     def _error(self, outcome: Outcome, symbol: StaticString) -> Error:
         """The failure a final outcome reports, its status spelled by the engine's own table."""
         var status = Status.of(outcome.status)
         return Error(status, symbol, outcome.message, self.symbols().status_name(c_int(status.code)), self)
-
-    def _from_name(self, verb: FromName, name: StringSlice, symbol: StaticString) raises Error -> c_int:
-        """Reads `name` through a `_from_name` verb, raising the status it fails with."""
-        var value = c_int(0)
-        var status = verb(BytesView.of(name).arguments(), Pointer(to=value).unsafe_origin_cast[MutAnyOrigin]())
-        if status != c_int(0):
-            raise Error(Status.of(status), symbol)
-        return value
 
     def _check(self, outcome: Outcome, symbol: StaticString) raises Error:
         """Raises the failure a final outcome reports, and returns on success."""

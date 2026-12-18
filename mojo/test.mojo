@@ -18,8 +18,11 @@ from std.testing import TestSuite, assert_equal, assert_false, assert_true
 from uform import (
     Arena,
     ArenaDescription,
+    BytesView,
     Continuation,
+    Contrastive,
     CPUClass,
+    Edges,
     EncodeConfig,
     EncodeStats,
     Error,
@@ -41,6 +44,7 @@ from uform import (
     PairLossForm,
     Progress,
     RamOptions,
+    Relations,
     Residency,
     ScalarKind,
     Status,
@@ -48,6 +52,7 @@ from uform import (
     TextChooseConfig,
     Trainer,
     TrainerInitVramConfig,
+    VramOptions,
 )
 from uform.types import NULL_ADDRESS
 
@@ -97,6 +102,26 @@ def test_scalar_kinds_follow_their_element_types() raises:
     assert_true(ScalarKind.of[DType.uint8]() == ScalarKind.U8)
     assert_true(ScalarKind.of[DType.uint16]() == ScalarKind.UNKNOWN)
 
+    assert_equal(ScalarKind.I32.bits_per_scalar(), 32)
+    assert_equal(ScalarKind.U4X2.bits_per_scalar(), 4)
+    assert_equal(ScalarKind.UNKNOWN.bits_per_scalar(), 0)
+    assert_equal(ScalarKind(99).bits_per_scalar(), 8)
+
+
+def test_empty_buffers_preserve_pointer_contracts() raises:
+    var bytes = BytesView.of(Span[UInt8, ImmUntrackedOrigin]()).arguments()
+    assert_true(bytes.data != NULL_ADDRESS)
+    assert_equal(bytes.length, UInt(0))
+    var ids: List[Int32] = [1]
+    ids.clear()
+    assert_false(Bool(RamOptions.on(ids).arguments().memory_domains))
+    assert_false(Bool(VramOptions.on(ids).arguments().devices))
+    var config = Contrastive()
+    assert_false(Bool(config._arguments().matryoshka_dimensions))
+    config.matryoshka_dimensions.append(8)
+    assert_equal(config._arguments().matryoshka_dimensions.value()[], UInt(8))
+    _ = config^
+
 
 def test_tapes_refuse_offsets_past_their_elements() raises:
     """A tape whose last offset ends past its elements is refused before any call reads it."""
@@ -110,6 +135,20 @@ def test_tapes_refuse_offsets_past_their_elements() raises:
     assert_true(refused == Status.SHAPE_MISMATCH, "offsets past the elements must be refused")
     var fitting: List[UInt] = [0, 1, 3]
     assert_equal(len(TapeView.of(data, fitting)), 2)
+    var empty = List[UInt8]()
+    var start: List[UInt] = [0]
+    assert_equal(len(TapeView.of(empty, start)), 0)
+
+
+def test_relations_view_the_callers_arrays() raises:
+    """Gathering edge sets keeps the original arrays and leaves absent weights empty."""
+    var offsets: List[UInt] = [0, 1, 1]
+    var ids: List[UInt32] = [1]
+    var weights = List[Float32]()
+    var relations = Relations.of(Edges.of(offsets, ids, weights))
+    assert_equal(Int(relations.attract.ids.unsafe_ptr()), Int(ids.unsafe_ptr()))
+    assert_equal(len(relations.attract.weights), 0)
+    assert_equal(len(relations.repel.offsets), 0)
 
 
 # endregion Pure Logic
@@ -341,12 +380,13 @@ def test_training_verbs_refuse_a_host_executor() raises:
     except error:
         statuses.append(error.status)
     var call = trainer.deferred(executor).save("uform-mojo-refused.safetensors")
-    try:
-        _ = call.wait()
-    except error:
-        statuses.append(error.status)
+    for _ in range(2):
+        try:
+            _ = call.wait()
+        except error:
+            statuses.append(error.status)
     var training_refusal = Status.DEVICE if library.training_compiled() else Status.UNSUPPORTED
-    assert_equal(len(statuses), 6, "every training verb must be refused")
+    assert_equal(len(statuses), 7, "every training verb must be refused")
     for position in range(len(statuses)):
         if position < 2:
             assert_true(statuses[position] == training_refusal, "a training constructor refuses a RAM executor")
@@ -495,13 +535,16 @@ def test_deferred_encoding_matches_the_blocking_one() raises:
     var blocking_arena = Arena(executor)
     var deferred_arena = Arena(executor)
     var blocking = model.on(executor).text_encode(TapeView.of(texts, offsets), Outputs.EMBEDDINGS, blocking_arena)
-    var call = model.deferred(executor).text_encode(TapeView.of(texts, offsets), Outputs.EMBEDDINGS, deferred_arena)
+    var deferred = model.deferred(executor)
+    _ = deferred.text_encode(TapeView.of(texts, offsets), Outputs.EMBEDDINGS, deferred_arena)
+    var call = deferred.text_encode(TapeView.of(texts, offsets), Outputs.EMBEDDINGS, deferred_arena)
     var status = call.status()
     assert_true(status == Status.DEFERRED or status == Status.SUCCESS)
-    var waited = call.wait().embeddings().value()
     var expected = blocking.embeddings().value()
-    for position in range(expected.columns()):
-        assert_equal(waited.row[DType.float32](0)[position], expected.row[DType.float32](0)[position])
+    for _ in range(2):
+        var waited = call.wait().embeddings().value()
+        for position in range(expected.columns()):
+            assert_equal(waited.row[DType.float32](0)[position], expected.row[DType.float32](0)[position])
     _ = blocking_arena^  # the rows read their arenas, which Mojo would free at their last use
     _ = deferred_arena^
 
@@ -873,7 +916,9 @@ def main() raises:
     var suite = TestSuite()
     suite.test[test_outputs_combine_as_flags]()
     suite.test[test_scalar_kinds_follow_their_element_types]()
+    suite.test[test_empty_buffers_preserve_pointer_contracts]()
     suite.test[test_tapes_refuse_offsets_past_their_elements]()
+    suite.test[test_relations_view_the_callers_arrays]()
     suite.test[test_library_reports_its_version_and_capabilities]()
     suite.test[test_names_round_trip_through_the_library_and_refuse_strangers]()
     suite.test[test_gpu_devices_count_what_the_process_drives]()
