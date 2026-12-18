@@ -207,8 +207,8 @@ typedef struct uform_model_description_t {
     /** Scalars per embedding row; Matryoshka prefixes of it are embeddings too. */
     size_t dimensions;
 
-    /** Tokens one item may span before it is truncated: bytes of text, patches of an image, tubes
-     *  of a clip, frames of a recording. */
+    /** The row width: the tokens a text or a clip may span before it is truncated, bytes of text
+     *  or tubes of a clip; an image or a recording takes half of it, in patches or frames. */
     size_t context;
 
     /** The scalar the transformer blocks run in. */

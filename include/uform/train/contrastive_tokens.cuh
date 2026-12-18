@@ -230,9 +230,9 @@ struct contrastive_tokens_t {
     f32r1_tensor_arena_t live_queries_ {};
     u32r1_tensor_arena_t overflow_ {};
 
-    /** @b [width,query_tokens] and @b [width,document_tokens] the tiles transposed, rows padded to
-     *  8. */
-    bf16r2_tensor_arena_t query_tile_transposed_ {}, document_tile_transposed_ {};
+    /** @b [query_tokens,width] one subgraph's query tile, staged locally since a peer's is every
+     *  band's A operand. */
+    bf16r2_tensor_arena_t query_tile_staged_ {};
 
     /** Every band's document pack, forward and transposed, band after band, and the query pack. */
     b8r1_tensor_arena_t packed_documents_ {}, packed_documents_transposed_ {}, packed_queries_transposed_ {};

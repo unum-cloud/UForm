@@ -137,6 +137,17 @@ util::expected_t util::pack_bf16(util::bf16r2_view_t b, util::b8r1_span_t packed
         "packing");
 }
 
+util::expected_t util::pack_transposed_bf16(util::bf16r2_view_t b_transposed, util::b8r1_span_t packed,
+                                            util::gpu_numerics_t const& numerics,
+                                            util::executor_stream_t& stream) noexcept {
+    std::size_t const columns = b_transposed.extent(1);
+    return util::numkong_result(
+        numerics.pack_transposed_bf16(nk::as_values<nk_bf16_t>(nk::as_bytes(b_transposed)).data(), columns,
+                                      b_transposed.extent(0), b_transposed.stride_bytes(0), packed.data(), 0, columns,
+                                      util::numkong_stream(stream)),
+        "transposed packing");
+}
+
 util::expected_t util::multiply_bf16(util::bf16r2_view_t a, util::b8r1_view_t packed_b, util::f32r2_span_t c,
                                      util::gpu_numerics_t const& numerics, util::executor_stream_t& stream) noexcept {
     if (c.extent(0) != a.extent(0))
@@ -149,16 +160,11 @@ util::expected_t util::multiply_bf16(util::bf16r2_view_t a, util::b8r1_view_t pa
         "product");
 }
 
-util::expected_t util::pack_weight_bf16(util::bf16r2_view_t weight, util::bf16r1_span_t transposed,
-                                        util::b8r1_span_t packed, util::b8r1_span_t packed_transposed,
-                                        util::gpu_numerics_t const& numerics,
+util::expected_t util::pack_weight_bf16(util::bf16r2_view_t weight, util::b8r1_span_t packed,
+                                        util::b8r1_span_t packed_transposed, util::gpu_numerics_t const& numerics,
                                         util::executor_stream_t& stream) noexcept {
-    std::size_t const outputs = weight.extent(0), inputs = weight.extent(1);
-    util::bf16r2_span_t const padded {transposed.data(), inputs, util::round_up_to_multiple(outputs, std::size_t {8})};
-    util::bf16r2_span_t const weight_transposed = padded[nk::all, nk::range(0, outputs), nk::slice];
     util::expected_t staged = util::pack_bf16(weight, packed, numerics, stream);
-    if (staged) staged = util::transpose_bf16(weight, weight_transposed, stream);
-    if (staged) staged = util::pack_bf16(weight_transposed, packed_transposed, numerics, stream);
+    if (staged) staged = util::pack_transposed_bf16(weight, packed_transposed, numerics, stream);
     return staged;
 }
 
@@ -178,19 +184,15 @@ util::expected<std::size_t> util::weight_gradient_workspace_bytes_bf16(std::size
 
 util::expected_t util::weight_gradient_bf16(util::bf16r2_view_t output_grad, util::bf16r2_view_t input,
                                             util::bf16r2_span_t weight_grad, util::bf16r1_span_t transposed_grad,
-                                            util::bf16r1_span_t transposed_input, util::b8r1_span_t packed_input,
-                                            util::f32r1_span_t product, util::b8r1_span_t workspace,
-                                            util::gpu_numerics_t const& numerics,
+                                            util::b8r1_span_t packed_input, util::f32r1_span_t product,
+                                            util::b8r1_span_t workspace, util::gpu_numerics_t const& numerics,
                                             util::executor_stream_t& stream) noexcept {
     std::size_t const tokens = output_grad.extent(0), outputs = output_grad.extent(1), inputs = input.extent(1);
     std::size_t const padded_tokens = util::round_up_to_multiple(tokens, std::size_t {8});
     util::bf16r2_span_t const output_grad_padded {transposed_grad.data(), outputs, padded_tokens};
-    util::bf16r2_span_t const input_padded {transposed_input.data(), inputs, padded_tokens};
     util::bf16r2_span_t const output_grad_transposed = output_grad_padded[nk::all, nk::range(0, tokens), nk::slice];
-    util::bf16r2_span_t const input_transposed = input_padded[nk::all, nk::range(0, tokens), nk::slice];
     util::expected_t staged = util::transpose_bf16(output_grad, output_grad_transposed, stream);
-    if (staged) staged = util::transpose_bf16(input, input_transposed, stream);
-    if (staged) staged = util::pack_bf16(input_transposed, packed_input, numerics, stream);
+    if (staged) staged = util::pack_transposed_bf16(input, packed_input, numerics, stream);
     if (staged)
         staged = util::numkong_result(
             numerics.multiply_bf16(nk::as_values<nk_bf16_t>(nk::as_bytes(output_grad_transposed)).data(),

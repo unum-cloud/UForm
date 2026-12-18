@@ -223,16 +223,24 @@ static uform_arena_t create_arena(uform_executor_t executor) {
     return arena;
 }
 
-/** Loads the checkpoint in BFloat16 through @p executor and reports its geometry
- *  into @p description. */
-static uform_model_t load_model(uform_executor_t executor, uform_model_description_t* description) {
+/** Every dtype a build may compile its blocks in. */
+static uform_scalar_t const block_dtypes[] = {uform_scalar_bf16_k, uform_scalar_e4m3_k};
+enum { block_dtypes_count = sizeof(block_dtypes) / sizeof(block_dtypes[0]) };
+
+/** Whether this build compiled its blocks in @p dtype. */
+static bool is_compiled(uform_scalar_t dtype) { return (uform_encoder_dtypes_compiled() >> dtype) & 1; }
+
+/** Loads the checkpoint in @p quantization through @p executor and reports its geometry into
+ *  @p description. */
+static uform_model_t load_model(uform_executor_t executor, uform_scalar_t quantization,
+                                uform_model_description_t* description) {
     uform_outcome_t outcome = {0};
     uform_model_t model = NULL;
     uform_model_load_ram(&(uform_model_load_ram_t) {.model = &model,
                                                     .executor = executor,
                                                     .outcome = &outcome,
                                                     .path = view_of(checkpoint_path),
-                                                    .quantization = uform_scalar_bf16_k});
+                                                    .quantization = quantization});
     expect_at(!outcome.message, __FILE__, __LINE__, outcome.message);
     expect_(model != NULL);
     uform_model_describe(&(uform_model_describe_t) {.model = model,
@@ -296,8 +304,9 @@ static void check_states(uform_rows_tape_view_t const* states, size_t count, ufo
  *  table read back. */
 static void test_library_probes(void) {
     expect_(uform_capabilities_compiled() != NULL);
-    uint64_t const block_dtypes = (UINT64_C(1) << uform_scalar_bf16_k) | (UINT64_C(1) << uform_scalar_e4m3_k);
-    expect_((uform_encoder_dtypes_compiled() & ~block_dtypes) == 0);
+    uint64_t unlisted = uform_encoder_dtypes_compiled();
+    for (size_t index = 0; index != block_dtypes_count; ++index) unlisted &= ~(UINT64_C(1) << block_dtypes[index]);
+    expect_(unlisted == 0);
     expect_(uform_capabilities_available() != NULL);
     int major = -1, minor = -1, patch = -1;
     uform_version(&major, &minor, &patch);
@@ -477,7 +486,9 @@ static void test_executors(void) {
 
     uform_executor_t gpu = NULL;
     uform_executor_for_vram(&(uform_executor_for_vram_t) {.executor = &gpu, .outcome = &outcome});
-    expect_(outcome.status == uform_status_success_k || outcome.status == uform_status_device_k);
+    // No GPU answers "device", and a GPU this build compiled no kernels for answers "unsupported"
+    expect_(outcome.status == uform_status_success_k || outcome.status == uform_status_device_k ||
+            outcome.status == uform_status_unsupported_k);
     expect_((outcome.status == uform_status_success_k) == (gpu != NULL));
     uform_executor_free(gpu);
 
@@ -584,28 +595,26 @@ static void test_executor_streams(void) {
 
 /** Loads in every dtype this build's UFORM_ENCODER_DTYPES leaves out answer unsupported. */
 static void test_left_out_dtypes(void) {
-    uform_scalar_t const dtypes[] = {uform_scalar_bf16_k, uform_scalar_e4m3_k};
-    for (size_t index = 0; index != sizeof(dtypes) / sizeof(dtypes[0]); ++index) {
-        if ((uform_encoder_dtypes_compiled() >> dtypes[index]) & 1) continue;
+    for (size_t index = 0; index != block_dtypes_count; ++index) {
+        if (is_compiled(block_dtypes[index])) continue;
         uform_outcome_t outcome = {0};
         uform_model_t model = NULL;
         uform_model_load_ram(&(uform_model_load_ram_t) {.model = &model,
                                                         .outcome = &outcome,
                                                         .path = view_of(checkpoint_path),
-                                                        .quantization = dtypes[index]});
+                                                        .quantization = block_dtypes[index]});
         expect_(outcome.status == uform_status_unsupported_k);
         expect_(model == NULL);
     }
 }
 
-/** A checkpoint loads from a path and from a buffer, in either quantization, and its description
- *  echoes the quantization asked for; another quantization and a missing file are refused,
- *  leaving no model. */
-static void test_model_load(void) {
+/** A checkpoint loads from a path and from a buffer in @p quantization, and its description echoes
+ *  it; another quantization and a missing file are refused, leaving no model. */
+static void test_model_load(uform_scalar_t quantization) {
     uform_executor_t const executor = create_executor();
     uform_model_description_t description = {0};
-    uform_model_t const model = load_model(executor, &description);
-    expect_(description.quantization == uform_scalar_bf16_k);
+    uform_model_t const model = load_model(executor, quantization, &description);
+    expect_(description.quantization == quantization);
     expect_(description.cpu_class != uform_cpu_class_unknown_k);
     expect_(description.gpu_class == uform_gpu_class_unknown_k);
 
@@ -619,7 +628,7 @@ static void test_model_load(void) {
                                                     .outcome = &pin_outcome,
                                                     .path = view_of(checkpoint_path),
                                                     .cpu_class_ceiling = capped_class,
-                                                    .quantization = uform_scalar_bf16_k});
+                                                    .quantization = quantization});
     expect_at(!pin_outcome.message, __FILE__, __LINE__, pin_outcome.message);
     uform_model_description_t capped_description = {0};
     uform_model_describe(&(uform_model_describe_t) {.model = capped,
@@ -639,7 +648,7 @@ static void test_model_load(void) {
                                                     .outcome = &pin_outcome,
                                                     .path = view_of(checkpoint_path),
                                                     .cpu_class_ceiling = foreign_class,
-                                                    .quantization = uform_scalar_bf16_k});
+                                                    .quantization = quantization});
     if (monoversioned) {
         expect_(pin_outcome.status == uform_status_unsupported_k);
         expect_(foreign == NULL);
@@ -666,22 +675,11 @@ static void test_model_load(void) {
 
     uform_outcome_t outcome = {0};
     uform_model_t buffered = NULL;
-    uform_scalar_t quantization = uform_scalar_e4m3_k;
     uform_model_load_ram_buffer(&(uform_model_load_ram_buffer_t) {.model = &buffered,
                                                                   .executor = executor,
                                                                   .outcome = &outcome,
                                                                   .buffer = {buffer, (size_t)length},
                                                                   .quantization = quantization});
-    // A class without E4M3 products refuses E4M3, so the buffer path is then checked in BFloat16.
-    if (outcome.status == uform_status_unsupported_k) {
-        expect_(buffered == NULL);
-        quantization = uform_scalar_bf16_k;
-        uform_model_load_ram_buffer(&(uform_model_load_ram_buffer_t) {.model = &buffered,
-                                                                      .executor = executor,
-                                                                      .outcome = &outcome,
-                                                                      .buffer = {buffer, (size_t)length},
-                                                                      .quantization = quantization});
-    }
     expect_at(!outcome.message, __FILE__, __LINE__, outcome.message);
     free(buffer);
     uform_model_description_t buffered_description = {0};
@@ -705,7 +703,7 @@ static void test_model_load(void) {
                                                     .executor = executor,
                                                     .outcome = &outcome,
                                                     .path = view_of("/no/such/uform/checkpoint.safetensors"),
-                                                    .quantization = uform_scalar_bf16_k});
+                                                    .quantization = quantization});
     expect_(outcome.status == uform_status_io_k);
     expect_(refused == NULL);
     char const nul_path[] = "tiny.safetensors\0.missing";
@@ -713,7 +711,7 @@ static void test_model_load(void) {
                                                     .executor = executor,
                                                     .outcome = &outcome,
                                                     .path = {(uint8_t const*)nul_path, sizeof(nul_path) - 1},
-                                                    .quantization = uform_scalar_bf16_k});
+                                                    .quantization = quantization});
     expect_(outcome.status == uform_status_invalid_argument_k);
     expect_(refused == NULL);
 
@@ -725,11 +723,11 @@ static void test_model_load(void) {
 /** Text in every output scalar: one embedding per item, one state per byte up to the context, and
  *  an item past the context cut there and counted; a scalar no output takes, and a batch past a RAM
  *  executor's scratch limit, are refused with every output left null. */
-static void test_text_shapes(void) {
+static void test_text_shapes(uform_scalar_t quantization) {
     uform_executor_t const executor = create_executor();
     uform_arena_t const arena = create_arena(executor);
     uform_model_description_t model_description = {0};
-    uform_model_t const model = load_model(executor, &model_description);
+    uform_model_t const model = load_model(executor, quantization, &model_description);
     size_t const context = model_description.context;
     expect_(context < text_bytes_capacity - 16);
     size_t const lengths[] = {1, 5, context + 7};
@@ -799,11 +797,11 @@ static void test_text_shapes(void) {
 /** Token vectors and choices: with the heads, unit-length vectors on the states' offsets and
  *  probabilities summing to one over each item's choices, a group past the model's refused; without
  *  them, @c unsupported_k. */
-static void test_heads(void) {
+static void test_heads(uform_scalar_t quantization) {
     uform_executor_t const executor = create_executor();
     uform_arena_t const arena = create_arena(executor);
     uform_model_description_t description = {0};
-    uform_model_t const model = load_model(executor, &description);
+    uform_model_t const model = load_model(executor, quantization, &description);
     size_t const lengths[] = {3, 9, description.context + 4};
     texts_t texts;
     fill_texts(&texts, 3, lengths);
@@ -974,11 +972,11 @@ static bool refused_whole(media_outputs_t const* outputs) {
 /** Every media verb lands one embedding per item and states whose offsets agree with its stats. A
  *  file the engine cannot decode fails whole as malformed, leaving its outputs null; the stand-in
  *  decodes nothing, so it encodes any bytes. */
-static void test_media_shapes(void) {
+static void test_media_shapes(uform_scalar_t quantization) {
     uform_executor_t const executor = create_executor();
     uform_arena_t const arena = create_arena(executor);
     uform_model_description_t model = {0};
-    uform_model_t const handle = load_model(executor, &model);
+    uform_model_t const handle = load_model(executor, quantization, &model);
 
     uint8_t files[2 * png_capacity];
     size_t const png_length = write_png(files);
@@ -1180,10 +1178,10 @@ static void drain(uform_executor_t executor) {
 
 /** Every successful call naming an arena advances its generation once, on an executor or without,
  *  deferred or blocking; a call refused over an open export leaves it, and @c NULL answers 0. */
-static void test_arena_generation(void) {
+static void test_arena_generation(uform_scalar_t quantization) {
     uform_executor_t const executor = create_executor();
     uform_model_description_t description = {0};
-    uform_model_t const model = load_model(executor, &description);
+    uform_model_t const model = load_model(executor, quantization, &description);
     size_t const lengths[] = {5, 9};
     texts_t texts;
     fill_texts(&texts, 2, lengths);
@@ -1211,10 +1209,10 @@ static void test_arena_generation(void) {
 /** A deferred call finishes on the executor's own thread while its caller only polls, lands what a
  *  blocking one does though its descriptor died at submission, and refuses every other call on its
  *  executor meanwhile; without an executor a call is final when it returns. */
-static void test_blocking_and_deferred(void) {
+static void test_blocking_and_deferred(uform_scalar_t quantization) {
     uform_executor_t const executor = create_executor();
     uform_model_description_t description = {0};
-    uform_model_t const model = load_model(executor, &description);
+    uform_model_t const model = load_model(executor, quantization, &description);
     size_t const lengths[] = {3, 40, 17, 1};
     texts_t texts;
     fill_texts(&texts, 4, lengths);
@@ -1299,10 +1297,10 @@ static uform_continuation_t linger_at_gate(size_t completed, size_t total, void*
 /** While a deferred call runs on the executor's own thread, its executor and its arena refuse
  *  every other call; once the gate opens, polling alone sees the call land what a blocking one
  *  does, and both serve again. */
-static void test_held_calls(void) {
+static void test_held_calls(uform_scalar_t quantization) {
     uform_executor_t const executor = create_executor();
     uform_model_description_t description = {0};
-    uform_model_t const model = load_model(executor, &description);
+    uform_model_t const model = load_model(executor, quantization, &description);
     size_t const lengths[] = {3, 40, 17, 1};
     texts_t texts;
     fill_texts(&texts, 4, lengths);
@@ -1351,10 +1349,10 @@ static void test_held_calls(void) {
  *  later call without advancing the open arena it names; a second close, a null model and a null
  *  trainer do nothing, and a free follows. A closed arena and a closed executor refuse likewise,
  *  and an arena made before its executor's close is freed after it. */
-static void test_closes(void) {
+static void test_closes(uform_scalar_t quantization) {
     uform_executor_t const executor = create_executor();
     uform_model_description_t description = {0};
-    uform_model_t const model = load_model(executor, &description);
+    uform_model_t const model = load_model(executor, quantization, &description);
     size_t const lengths[] = {5, 9};
     texts_t texts;
     fill_texts(&texts, 2, lengths);
@@ -1390,7 +1388,7 @@ static void test_closes(void) {
 
     // A closed arena and a closed executor refuse the calls naming them, and an arena made before
     // its executor's close is freed after it
-    uform_model_t const reloaded = load_model(executor, &description);
+    uform_model_t const reloaded = load_model(executor, quantization, &description);
     uform_arena_close(outputs.arena);
     uform_arena_close(outputs.arena);
     uform_arena_close(NULL);
@@ -1428,7 +1426,7 @@ static bool copy_file(char const* from, char const* to) {
 /** A close releases the model at once, the checkpoint it loaded from included: that file is then
  *  removed and rewritten under the same path, which loads again while the closed shell still
  *  refuses its own calls. */
-static void test_close_releases(void) {
+static void test_close_releases(uform_scalar_t quantization) {
     char path[1024];
     char const* directory = getenv("TMPDIR");
     if (!directory || !*directory) directory = getenv("TEMP");
@@ -1440,7 +1438,7 @@ static void test_close_releases(void) {
     uform_model_load_ram_t load = {.model = &closed,
                                    .outcome = &outcome,
                                    .path = view_of(path),
-                                   .quantization = uform_scalar_bf16_k};
+                                   .quantization = quantization};
     uform_model_load_ram(&load);
     expect_at(!outcome.message, __FILE__, __LINE__, outcome.message);
     uform_model_close(closed);
@@ -1462,10 +1460,10 @@ static void test_close_releases(void) {
 /** An arena keeps its high-water mark, so a repeated call lands where the last did; inputs inside
  *  it are refused; a running call holds it, refusing another call meanwhile, until final; and it
  *  describes the host pages a RAM executor gave it. */
-static void test_arenas(void) {
+static void test_arenas(uform_scalar_t quantization) {
     uform_executor_t const executor = create_executor();
     uform_model_description_t description = {0};
-    uform_model_t const model = load_model(executor, &description);
+    uform_model_t const model = load_model(executor, quantization, &description);
     size_t const lengths[] = {30, 12, 64};
     texts_t texts;
     fill_texts(&texts, 3, lengths);
@@ -1556,10 +1554,10 @@ static uform_continuation_t record_progress(size_t completed, size_t total, void
 /** A handler asking for four reports hears four, in order, the last covering the batch, and cannot
  *  drain the executor running it; zero steps derive ten; a handler stopping the call at its first
  *  report cancels it with every output left null, blocking or deferred. */
-static void test_progress(void) {
+static void test_progress(uform_scalar_t quantization) {
     uform_executor_t const executor = create_executor();
     uform_model_description_t description = {0};
-    uform_model_t const model = load_model(executor, &description);
+    uform_model_t const model = load_model(executor, quantization, &description);
     size_t lengths[texts_capacity];
     for (size_t item = 0; item != texts_capacity; ++item) lengths[item] = 3 + item;
     texts_t texts;
@@ -1605,7 +1603,8 @@ static void test_progress(void) {
 #if !UFORM_TEST_STUB
 
 /** Loads @p header as a safetensors file over @p payload_bytes zeros, answering the outcome. */
-static uform_outcome_t load_forged(uform_executor_t executor, char const* header, size_t payload_bytes) {
+static uform_outcome_t load_forged(uform_executor_t executor, uform_scalar_t quantization, char const* header,
+                                   size_t payload_bytes) {
     size_t const header_bytes = strlen(header), header_length = (header_bytes + 7) / 8 * 8;
     size_t const length = 8 + header_length + payload_bytes;
     uint8_t* const buffer = (uint8_t*)calloc(length, 1);
@@ -1619,7 +1618,7 @@ static uform_outcome_t load_forged(uform_executor_t executor, char const* header
                                                                   .executor = executor,
                                                                   .outcome = &outcome,
                                                                   .buffer = {buffer, length},
-                                                                  .quantization = uform_scalar_bf16_k});
+                                                                  .quantization = quantization});
     uform_model_free(model);
     free(buffer);
     return outcome;
@@ -1629,11 +1628,11 @@ static uform_outcome_t load_forged(uform_executor_t executor, char const* header
 /** Every refusal a caller can provoke: a null arena, a null model, no output named, a tape without
  *  storage, and GPU-only verbs given a RAM executor; against the engine also forged checkpoints and
  *  pixel counts that wrap. */
-static void test_refusals(void) {
+static void test_refusals(uform_scalar_t quantization) {
     uform_executor_t const executor = create_executor();
     uform_arena_t const arena = create_arena(executor);
     uform_model_description_t description = {0};
-    uform_model_t const model = load_model(executor, &description);
+    uform_model_t const model = load_model(executor, quantization, &description);
     size_t const lengths[] = {4, 4};
     texts_t texts;
     fill_texts(&texts, 2, lengths);
@@ -1656,7 +1655,7 @@ static void test_refusals(void) {
 
     // An enum field outside its enumeration is refused before any work, its outputs left null; a
     // declared scalar no output lands as is unsupported; and a drain checks its mood first
-    encode.arena = arena, encode.completion = (uform_completion_t)7;
+    encode.arena = arena, encode.completion = (uform_completion_t)-1;
     embeddings.data = &outcome;
     uform_text_encode(&encode);
     expect_(outcome.status == uform_status_invalid_argument_k && embeddings.data == NULL);
@@ -1667,7 +1666,25 @@ static void test_refusals(void) {
     uform_text_encode(&encode);
     expect_(outcome.status == uform_status_unsupported_k);
     encode.outputs_scalar = uform_scalar_f32_k;
-    uform_executor_drain(&(uform_executor_drain_t) {.executor = NULL, .outcome = &outcome, .mood = (uform_mood_t)7});
+    uform_executor_drain(&(uform_executor_drain_t) {.executor = NULL, .outcome = &outcome, .mood = (uform_mood_t)-1});
+    expect_(outcome.status == uform_status_invalid_argument_k);
+    uform_model_t unloaded = NULL;
+    uform_model_load_ram_t load = {.model = &unloaded,
+                                   .executor = executor,
+                                   .outcome = &outcome,
+                                   .completion = (uform_completion_t)-1,
+                                   .path = view_of(checkpoint_path),
+                                   .quantization = quantization};
+    uform_model_load_ram(&load);
+    expect_(outcome.status == uform_status_invalid_argument_k && unloaded == NULL);
+    load.completion = uform_completion_blocking_k, load.cpu_class_ceiling = (uform_cpu_class_t)-1;
+    uform_model_load_ram(&load);
+    expect_(outcome.status == uform_status_invalid_argument_k && unloaded == NULL);
+    uform_model_describe(&(uform_model_describe_t) {.model = model,
+                                                    .executor = executor,
+                                                    .outcome = &outcome,
+                                                    .completion = (uform_completion_t)-1,
+                                                    .description = &description});
     expect_(outcome.status == uform_status_invalid_argument_k);
 
     encode.arena = arena, encode.embeddings = NULL, encode.states = NULL;
@@ -1705,7 +1722,7 @@ static void test_refusals(void) {
                                         .outputs_scalar = uform_scalar_f32_k});
     expect_(outcome.status == uform_status_shape_mismatch_k);
 
-    expect_(load_forged(executor,
+    expect_(load_forged(executor, quantization,
                         "{\"model.embedding\":{\"dtype\":\"BF16\",\"shape\":[1152921504606846976,8]," //
                         "\"data_offsets\":[0,0]}}",
                         0)
@@ -1725,11 +1742,12 @@ static void test_refusals(void) {
     size_t const short_vocabulary = 200, full_vocabulary = 258;
     snprintf(header, sizeof(header), geometry, "1", short_vocabulary, short_vocabulary * 16, short_vocabulary * 16,
              short_vocabulary * 16 + 256, short_vocabulary * 16 + 256, short_vocabulary * 16 + 288);
-    expect_(load_forged(executor, header, short_vocabulary * 16 + 288).status == uform_status_malformed_k);
+    expect_(load_forged(executor, quantization, header, short_vocabulary * 16 + 288).status ==
+            uform_status_malformed_k);
     // Two-channel tubes of 2^31+1 frames take 2^32+2 scalars, which 32 bits wrap to 2.
     snprintf(header, sizeof(header), geometry, "2147483649", full_vocabulary, full_vocabulary * 16,
              full_vocabulary * 16, full_vocabulary * 16 + 256, full_vocabulary * 16 + 256, full_vocabulary * 16 + 288);
-    expect_(load_forged(executor, header, full_vocabulary * 16 + 288).status == uform_status_malformed_k);
+    expect_(load_forged(executor, quantization, header, full_vocabulary * 16 + 288).status == uform_status_malformed_k);
 #endif
 
     uform_status_t const training_refusal = uform_training_compiled() ? uform_status_device_k
@@ -1761,7 +1779,7 @@ static void test_refusals(void) {
                                                       .executor = executor,
                                                       .outcome = &outcome,
                                                       .path = view_of(checkpoint_path),
-                                                      .quantization = uform_scalar_bf16_k});
+                                                      .quantization = quantization});
     expect_(outcome.status == uform_status_device_k);
     expect_(gpu_model == NULL);
 
@@ -1785,7 +1803,7 @@ static double row_relative_error(float const* actual, float const* expected, siz
 /** On a GPU whose arena the host reads, an Apple one, a text encode lands what the host tower
  *  lands, deferred and blocking alike, its stream finishing the call, and a drain waits for the
  *  device; the other vendors' runs live in @c test/vram.c . */
-static void test_vram_encodes(void) {
+static void test_vram_encodes(uform_scalar_t quantization) {
     uform_outcome_t outcome = {0};
     uform_executor_t gpu = NULL;
     uform_executor_for_vram(&(uform_executor_for_vram_t) {.executor = &gpu, .outcome = &outcome, .threads = 2});
@@ -1808,12 +1826,12 @@ static void test_vram_encodes(void) {
                                                       .executor = gpu,
                                                       .outcome = &outcome,
                                                       .path = view_of(checkpoint_path),
-                                                      .quantization = uform_scalar_bf16_k});
+                                                      .quantization = quantization});
     expect_at(!outcome.message, __FILE__, __LINE__, outcome.message);
 
     uform_executor_t const executor = create_executor();
     uform_model_description_t description = {0};
-    uform_model_t const model = load_model(executor, &description);
+    uform_model_t const model = load_model(executor, quantization, &description);
     size_t const lengths[] = {3, 40, 17, 1, 64};
     texts_t texts;
     fill_texts(&texts, 5, lengths);
@@ -1822,6 +1840,8 @@ static void test_vram_encodes(void) {
     encode_texts(model, executor, uform_completion_blocking_k, &texts, &host, silent);
     expect_at(!host.outcome.message, __FILE__, __LINE__, host.outcome.message);
 
+    // The parity suite's bounds, as products in E4M3 round coarser than in BFloat16
+    double const tolerance = description.quantization == uform_scalar_e4m3_k ? 0.1 : 0.05;
     uform_completion_t const completions[] = {uform_completion_deferred_k, uform_completion_blocking_k};
     for (size_t round = 0; round != 2; ++round) {
         encode_texts(gpu_model, gpu, completions[round], &texts, &device, silent);
@@ -1835,14 +1855,14 @@ static void test_vram_encodes(void) {
                                                          row * host.states.rows.stride);
             float const* const landed = (float const*)((uint8_t const*)device.states.rows.data +
                                                        row * device.states.rows.stride);
-            expect_(row_relative_error(landed, expected, description.dimensions) <= 0.05);
+            expect_(row_relative_error(landed, expected, description.dimensions) <= tolerance);
         }
         for (size_t item = 0; item != texts.count; ++item) {
             float const* const expected = (float const*)((uint8_t const*)host.embeddings.data +
                                                          item * host.embeddings.stride);
             float const* const landed = (float const*)((uint8_t const*)device.embeddings.data +
                                                        item * device.embeddings.stride);
-            expect_(row_relative_error(landed, expected, description.dimensions) <= 0.05);
+            expect_(row_relative_error(landed, expected, description.dimensions) <= tolerance);
         }
     }
     // A drain waits for the device after a deferred call its stream finishes
@@ -1889,7 +1909,7 @@ static float quickstart_cosine(uform_rows_view_t texts, size_t i, uform_rows_vie
 /** The Quickstart of @c c/README.md , line for line, but loading the suite's checkpoint in place
  *  of @c model.safetensors , taking the photo from @ref write_png in place of reading @c cat.png ,
  *  and expecting each status where the README chains them. */
-static void test_quickstart(void) {
+static void test_quickstart(uform_scalar_t quantization) {
     uform_outcome_t outcome = {0};
     uform_executor_t executor = NULL;
     uform_model_t model = NULL;
@@ -1901,7 +1921,7 @@ static void test_quickstart(void) {
                                                         .executor = executor,
                                                         .outcome = &outcome,
                                                         .path = {(uint8_t const*)path, strlen(path)},
-                                                        .quantization = uform_scalar_bf16_k});
+                                                        .quantization = quantization});
     if (!outcome.status)
         uform_arena_init(&(uform_arena_init_t) {.arena = &texts_arena, .executor = executor, .outcome = &outcome});
     if (!outcome.status)
@@ -1946,6 +1966,21 @@ static void test_quickstart(void) {
     uform_executor_free(executor);
 }
 
+/** Why the cases loading a model in @p dtype cannot run, or NULL when they can: some CPU classes
+ *  have no E4M3 products. */
+static char const* dtype_skip_reason(uform_scalar_t dtype) {
+    uform_outcome_t outcome = {0};
+    uform_model_t model = NULL;
+    uform_model_load_ram(&(uform_model_load_ram_t) {.model = &model,
+                                                    .outcome = &outcome,
+                                                    .path = view_of(checkpoint_path),
+                                                    .quantization = dtype});
+    uform_model_free(model);
+    return dtype == uform_scalar_e4m3_k && outcome.status == uform_status_unsupported_k
+               ? "needs e4m3 products in the class"
+               : NULL;
+}
+
 /** Prints the version line, then the capabilities as "- Compiled for:" and "- This machine:". */
 static void print_machine(FILE* stream) {
     fprintf(stream, "UForm %s\n- Compiled for: %s\n- This machine: %s\n", uform_version_name(),
@@ -1965,31 +2000,51 @@ int main(int argc, char* argv[]) {
     if (!checkpoint_path) checkpoint_path = scratch = write_scratch_checkpoint();
     printf("- Checkpoint: %s\n", checkpoint_path);
 
-    uint64_t const compiled = uform_encoder_dtypes_compiled();
-    uint64_t const block_dtypes = (UINT64_C(1) << uform_scalar_bf16_k) | (UINT64_C(1) << uform_scalar_e4m3_k);
-    char const* const keeps_all = (compiled & block_dtypes) == block_dtypes ? "needs a left-out dtype" : NULL;
-    // Every case below that loads a model loads it in BFloat16
-    char const* const needs_bf16 = (compiled >> uform_scalar_bf16_k) & 1 ? NULL : "needs bf16 in UFORM_ENCODER_DTYPES";
+    bool keeps_all = true, keeps_none = true;
+    for (size_t index = 0; index != block_dtypes_count; ++index)
+        if (is_compiled(block_dtypes[index])) keeps_none = false;
+        else keeps_all = false;
     run_test_case("test_library_probes", test_library_probes, NULL);
     run_test_case("test_executors", test_executors, NULL);
     run_test_case("test_executor_streams", test_executor_streams, NULL);
-    run_test_case("test_left_out_dtypes", test_left_out_dtypes, keeps_all);
-    run_test_case("test_model_load", test_model_load, needs_bf16);
-    run_test_case("test_text_shapes", test_text_shapes, needs_bf16);
-    run_test_case("test_heads", test_heads, needs_bf16);
-    run_test_case("test_media_shapes", test_media_shapes, needs_bf16);
-    run_test_case("test_arena_generation", test_arena_generation, needs_bf16);
-    run_test_case("test_blocking_and_deferred", test_blocking_and_deferred, needs_bf16);
+    run_test_case("test_left_out_dtypes", test_left_out_dtypes, keeps_all ? "needs a left-out dtype" : NULL);
+
+    struct {
+        char const* name;
+        void (*body)(uform_scalar_t quantization);
+    } const model_cases[] = {
+        {"test_model_load", test_model_load},
+        {"test_text_shapes", test_text_shapes},
+        {"test_heads", test_heads},
+        {"test_media_shapes", test_media_shapes},
+        {"test_arena_generation", test_arena_generation},
+        {"test_blocking_and_deferred", test_blocking_and_deferred},
 #if !UFORM_TEST_STUB
-    run_test_case("test_held_calls", test_held_calls, needs_bf16);
+        {"test_held_calls", test_held_calls},
 #endif
-    run_test_case("test_closes", test_closes, needs_bf16);
-    run_test_case("test_close_releases", test_close_releases, needs_bf16);
-    run_test_case("test_arenas", test_arenas, needs_bf16);
-    run_test_case("test_progress", test_progress, needs_bf16);
-    run_test_case("test_refusals", test_refusals, needs_bf16);
-    run_test_case("test_vram_encodes", test_vram_encodes, needs_bf16);
-    run_test_case("test_quickstart", test_quickstart, needs_bf16);
+        {"test_closes", test_closes},
+        {"test_close_releases", test_close_releases},
+        {"test_arenas", test_arenas},
+        {"test_progress", test_progress},
+        {"test_refusals", test_refusals},
+        {"test_vram_encodes", test_vram_encodes},
+        {"test_quickstart", test_quickstart},
+    };
+    size_t const model_cases_count = sizeof(model_cases) / sizeof(model_cases[0]);
+    for (size_t index = 0; index != block_dtypes_count; ++index) {
+        uform_scalar_t const dtype = block_dtypes[index];
+        if (!is_compiled(dtype)) continue;
+        char const* const skip_reason = dtype_skip_reason(dtype);
+        for (size_t position = 0; position != model_cases_count; ++position) {
+            char label[128];
+            snprintf(label, sizeof(label), "%s(%s)", model_cases[position].name, uform_scalar_name(dtype));
+            start_test_case(label);
+            if (!skip_reason) model_cases[position].body(dtype);
+            finish_test_case(skip_reason);
+        }
+    }
+    for (size_t position = 0; keeps_none && position != model_cases_count; ++position)
+        start_test_case(model_cases[position].name), finish_test_case("needs a dtype in UFORM_ENCODER_DTYPES");
 
     if (scratch) remove(scratch);
     return finish_test_run();

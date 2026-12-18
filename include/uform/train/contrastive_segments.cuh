@@ -446,11 +446,9 @@ struct contrastive_segments_t {
      *  writes the channels past the last one. */
     f32r2_tensor_arena_t from_vertices_grad_f32_ {}, from_vertices_grad_products_ {};
 
-    /** @b [hidden,rows] , @b [hidden,neighbors] and @b [neighbors,rows] BFloat16 transposes of
-     *  the owned vertices, a subgraph's vertices and one segment's gradient, their rows padded
-     *  to 8 — the products' B operands come from the first two, the to-vertex force's A operand
-     *  is the third. */
-    bf16r1_tensor_arena_t vertices_transposed_ {}, to_vertices_transposed_ {}, gradient_transposed_ {};
+    /** @b [neighbors,rows] BFloat16 transpose of one segment's gradient, its rows padded to 8: the
+     *  to-vertex force's A operand. */
+    bf16r1_tensor_arena_t gradient_transposed_ {};
 
     /** The one NumKong pack every product's B operand passes through, sized for the largest. */
     b8r1_tensor_arena_t packed_ {};

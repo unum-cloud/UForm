@@ -184,8 +184,8 @@ util::expected<rope_angles_t> rope_angles_t::make(util::gpu_arena_t& arena, util
                                             std::pow(static_cast<util::f64_t>(base),
                                                      -2.0 * pair / static_cast<util::f64_t>(denominators[axis])));
     }
-    if (CUresult result = cuMemcpyHtoD(util::device_address(angles.angles_.data()), host_angles.data(),
-                                       total * sizeof(util::f32_t));
+    if (CUresult result = util::upload_to_device(util::device_address(angles.angles_.data()), host_angles.data(),
+                                                 total * sizeof(util::f32_t));
         result != CUDA_SUCCESS)
         return util::cuda_failure<rope_angles_t>(result, "angle grid upload failed");
     return result_t {std::move(angles)};
@@ -482,8 +482,6 @@ util::expected<transformer_scratch_t> transformer_scratch_t::make(
         util::allocate_uninitialized(scratch.residual_grad, {tokens, hidden}, f32_alloc) &&
         util::allocate_uninitialized(scratch.narrowed_grad, {tokens * widest}, bf16_alloc) &&
         util::allocate_uninitialized(scratch.transposed_grad, {widest * padded_tokens}, bf16_alloc) &&
-        util::allocate_uninitialized(scratch.transposed_input, {inputs * padded_tokens}, bf16_alloc) &&
-        util::allocate_uninitialized(scratch.transposed_weight, {widest * hidden}, bf16_alloc) &&
         util::allocate_uninitialized(scratch.packed_qkv, {tokens, 3 * hidden}, bf16_alloc) &&
         util::allocate_uninitialized(scratch.qkv_grad, {tokens, 3 * hidden}, f32_alloc) &&
         util::allocate_uninitialized(scratch.packed_keys_values, {static_cast<std::size_t>(packed_keys_values_bytes)},
@@ -776,9 +774,8 @@ util::expected_t transformer_block_bf16_t::backward(util::f32r2_view_t output_gr
     auto weight_gradient = [&](util::bf16r2_view_t product_grad, util::bf16r2_view_t product_input,
                                util::bf16r2_span_t weight_grad) noexcept {
         return util::weight_gradient_bf16(product_grad, product_input, weight_grad, scratch.transposed_grad.span(),
-                                          scratch.transposed_input.span(), scratch.packed_input.span(),
-                                          scratch.weight_grad_products.span(), scratch.weight_gradient_workspace.span(),
-                                          numerics_, stream);
+                                          scratch.packed_input.span(), scratch.weight_grad_products.span(),
+                                          scratch.weight_gradient_workspace.span(), numerics_, stream);
     };
 
     // MLP backward: the output gradient narrows into the A operand of
@@ -880,9 +877,9 @@ util::expected_t transformer_block_bf16_t::backward(util::f32r2_view_t output_gr
 util::expected_t transformer_block_bf16_t::pack_weights(util::executor_stream_t& stream) noexcept {
     util::bf16r2_tensor_arena_t const* const weights[] = {&qkv_weight_, &out_weight_, &gate_up_weight_, &down_weight_};
     for (std::size_t product = 0; product != 4; ++product)
-        if (util::expected_t packed = util::pack_weight_bf16(
-                weights[product]->view(), scratch_->transposed_weight.span(), packed_weights_[product].span(),
-                packed_weights_transposed_[product].span(), numerics_, stream);
+        if (util::expected_t packed = util::pack_weight_bf16(weights[product]->view(), packed_weights_[product].span(),
+                                                             packed_weights_transposed_[product].span(), numerics_,
+                                                             stream);
             !packed)
             return packed;
     return {};

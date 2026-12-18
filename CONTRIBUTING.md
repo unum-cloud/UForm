@@ -456,7 +456,8 @@ After a crash, `p test_run` in a core dump names the case in progress and the la
 ### Running
 
 Every preset that sets `UFORM_BUILD_TEST` builds the suites, and CTest labels sort them by what they need: `host` runs anywhere, `gpu` wants a GPU, and `cluster` marks `uform_test_env`, the preflight every multi-node `sbatch` runs first.
-`uform_tiny_checkpoint` writes `tiny.safetensors` into the build tree once per run, the fixture `uform_test_inference` and the C tests `uform_test_c` and `uform_test_vram` load.
+`uform_tiny_checkpoint` writes `tiny.safetensors` into the build tree once per run, the fixture `uform_test_inference`, `uform_test_cpp` and the C tests `uform_test_c` and `uform_test_vram` load.
+Building any of them builds it too, so one named target is enough for its test to run.
 
 ```sh
 cmake --preset debug

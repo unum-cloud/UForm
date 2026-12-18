@@ -56,10 +56,7 @@ static bool reject_call(arguments_ const& arguments, uform_tape_view_t tape, ufo
                         uform_outcome_t* outcome) {
     if (reject_if(missing(arguments.model), uform_status_uninitialized_k, "The model is null or closed", outcome))
         return true;
-    if (reject_if(
-            arguments.completion != uform_completion_blocking_k && arguments.completion != uform_completion_deferred_k,
-            uform_status_invalid_argument_k, "The completion names no value", outcome))
-        return true;
+    if (reject_completion(arguments.completion, outcome)) return true;
     if (reject_if(!names_scalar(arguments.outputs_scalar), uform_status_invalid_argument_k,
                   "The outputs scalar names no value", outcome))
         return true;
@@ -101,6 +98,11 @@ static void encode(arguments_& arguments, std::initializer_list<void const*> inp
         truncated += spanned > context_k;
         tokens += fu::min_of(spanned, context_k);
     }
+    // The engine's towers hold activations per token, for which one Float32 row per token stands in
+    std::size_t const scratch_limit = scratch_limit_of(arguments.outcome);
+    if (reject_if(scratch_limit && tokens * dimensions_k * sizeof(float) > scratch_limit, uform_status_out_of_memory_k,
+                  "The executor's scratch limit is too low", outcome))
+        return;
 
     uform_scalar_t const scalar = arguments.outputs_scalar;
     std::size_t const row_bytes = dimensions_k * output_scalar_bytes(scalar);

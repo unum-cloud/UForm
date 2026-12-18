@@ -19,8 +19,6 @@
 
 #include <unistd.h> // `::write`, `STDERR_FILENO`
 
-#include <memory> // `std::unique_ptr` — the session's pimpl (`nvdec_state_t`)
-
 #include <cuda.h> // vendor-boundary: the Driver API types (`CUstream`, `CUresult`) the NVDEC headers build on
 
 #include <ffnvcodec/dynlink_nvcuvid.h> // vendor-boundary: NVDEC parser / decoder structs + typedefs
@@ -624,7 +622,8 @@ extern "C" int CUDAAPI on_picture_display(void* user_data, CUVIDPARSERDISPINFO* 
 inline constexpr std::size_t nvdec_feed_chunk_bytes_k = 64u * 1024u;
 
 nvdec_session_t::nvdec_session_t() noexcept = default;
-nvdec_session_t::nvdec_session_t(std::unique_ptr<nvdec_state_t> state) noexcept : state_(std::move(state)) {}
+nvdec_session_t::nvdec_session_t(util::allocated_pointer<nvdec_state_t, st::default_allocator_t> state) noexcept
+    : state_(std::move(state)) {}
 nvdec_session_t::nvdec_session_t(nvdec_session_t&&) noexcept = default;
 nvdec_session_t& nvdec_session_t::operator=(nvdec_session_t&&) noexcept = default;
 nvdec_session_t::~nvdec_session_t() noexcept = default;
@@ -641,7 +640,8 @@ util::expected<nvdec_session_t> nvdec_session_t::make(nvdec_config_t config) noe
                               "NVDEC engine count (no runtime query for it exists)");
     util::u32_t const engine_count = config.engine_count;
 
-    auto state = std::unique_ptr<nvdec_state_t> {new (std::nothrow) nvdec_state_t {}};
+    util::allocated_pointer<nvdec_state_t, st::default_allocator_t> state = util::allocate_unique<nvdec_state_t>(
+        st::default_allocator_t {});
     if (state == nullptr)
         return result_t::fail(util::status_code_t::out_of_memory_k, "No room for the NVDEC session state");
 

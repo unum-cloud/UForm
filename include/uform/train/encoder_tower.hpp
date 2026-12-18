@@ -57,8 +57,6 @@
 #include <cstddef> // `std::size_t`
 #include <cmath>   // `sqrtf`, `expf`
 
-#include <memory> // `std::unique_ptr` — the blocks' shared scratch
-
 #include <cuda.h> // `cuMemsetD8Async`, `cuMemcpyDtoDAsync`
 
 #include <numkong/tensor.hpp> // `nk::tensor_view`, `nk::tensor_span`, `nk::tensor`
@@ -243,7 +241,7 @@ struct tower_token_head_t {
     [[nodiscard]] expected_t fill(st::basic_vector<differentiable_weights_t>& weights) noexcept;
 
     /** Pack the projection for its forward and data-gradient products, once per optimizer step. */
-    [[nodiscard]] expected_t pack_weights(bf16r1_span_t transposed, executor_stream_t& stream) noexcept;
+    [[nodiscard]] expected_t pack_weights(executor_stream_t& stream) noexcept;
 
     /** A copy of this head off @p arena for @p block 's capacities, its projection packed once for
      *  the forward of a twin whose weights never change. */
@@ -390,7 +388,7 @@ struct encoder_tower_bf16_t {
 
     /** The transients every block shares; heap-held so the blocks' pointers survive the tower's
      *  moves. */
-    std::unique_ptr<transformer_scratch_t> scratch_ {};
+    util::allocated_pointer<transformer_scratch_t, st::default_allocator_t> scratch_ {};
 
     /** The @c depth transformer blocks, owned in order. */
     st::basic_vector<transformer_block_bf16_t> blocks_ {};

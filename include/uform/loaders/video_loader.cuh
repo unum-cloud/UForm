@@ -67,8 +67,7 @@
 
 #include <cstddef> // `std::size_t`
 
-#include <memory> // `std::unique_ptr` — the pimpl owning the NVDEC engine state
-#include <span>   // `std::span`
+#include <span> // `std::span`
 
 #include "uform/utilities/vram_nvidia_memory.hpp"   // `pinned_alloc`
 #include "uform/encoder/multimodal_batch.cuh"       // `multimodal_batch_on_gpu_t`
@@ -160,8 +159,8 @@ struct nvdec_session_t {
                                          modality_span_t segment_modality, executor_stream_t& stream) noexcept;
 
   private:
-    explicit nvdec_session_t(std::unique_ptr<nvdec_state_t> state) noexcept;
-    std::unique_ptr<nvdec_state_t> state_;
+    explicit nvdec_session_t(util::allocated_pointer<nvdec_state_t, st::default_allocator_t> state) noexcept;
+    util::allocated_pointer<nvdec_state_t, st::default_allocator_t> state_;
 };
 
 /**

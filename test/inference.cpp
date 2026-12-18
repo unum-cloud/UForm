@@ -524,23 +524,32 @@ static case_result_t test_token_vectors_unit_length(encoded_t const& reference, 
 }
 
 /** The checkup @c uform_eval runs without a task keeps every invariant on the checkpoint at
- *  @p path , loaded through the C interface onto the calling thread. */
+ *  @p path , loaded through the C interface onto the calling thread in each compiled dtype. */
 static case_result_t test_checkup(char const* path) {
-    if (!precision_compiled(precision_t::bf16_k)) return case_result_t::skipped(left_out_k);
-    uform_outcome_t outcome {};
-    tools::checkup_model_t host;
-    uform_model_load_ram_t load {.model = &host.model,
-                                 .outcome = &outcome,
-                                 .path = {reinterpret_cast<std::uint8_t const*>(path), std::strlen(path)},
-                                 .quantization = uform_scalar_bf16_k};
-    uform_model_load_ram(&load);
-    uform_arena_init_t init {.arena = &host.arena, .outcome = &outcome};
-    if (outcome.status == uform_status_success_k) uform_arena_init(&init);
-    if (expect_true(outcome.status == uform_status_success_k, "load: {}", outcome.message))
-        expect_true(tools::checkup(host, nullptr, 16, {}), "the checkup keeps every invariant");
-    uform_arena_free(host.arena);
-    uform_model_free(host.model);
-    return {};
+    bool checked = false;
+    for (precision_t const precision : {precision_t::bf16_k, precision_t::e4m3_k}) {
+        if (!precision_compiled(precision)) continue;
+        bool const e4m3 = precision == precision_t::e4m3_k;
+        uform_scalar_t const quantization = e4m3 ? uform_scalar_e4m3_k : uform_scalar_bf16_k;
+        char const* const name = e4m3 ? "e4m3" : "bf16";
+        uform_outcome_t outcome {};
+        tools::checkup_model_t host;
+        uform_model_load_ram_t load {.model = &host.model,
+                                     .outcome = &outcome,
+                                     .path = {reinterpret_cast<std::uint8_t const*>(path), std::strlen(path)},
+                                     .quantization = quantization};
+        uform_model_load_ram(&load);
+        // Some CPU classes have no E4M3 products
+        if (e4m3 && outcome.status == uform_status_unsupported_k) continue;
+        checked = true;
+        uform_arena_init_t init {.arena = &host.arena, .outcome = &outcome};
+        if (outcome.status == uform_status_success_k) uform_arena_init(&init);
+        if (expect_true(outcome.status == uform_status_success_k, "load {}: {}", name, outcome.message))
+            expect_true(tools::checkup(host, nullptr, 16, {}), "the checkup keeps every invariant in {}", name);
+        uform_arena_free(host.arena);
+        uform_model_free(host.model);
+    }
+    return checked ? case_result_t {} : case_result_t::skipped(left_out_k);
 }
 
 /** Saves every tensor and metadata pair of @p checkpoint to @p path twice, the second save

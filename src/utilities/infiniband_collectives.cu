@@ -12,7 +12,7 @@
 
 #include <charconv> // `std::from_chars` — coordinate payload parsing
 
-#include <cuda.h> // `cuMemGetHandleForAddressRange`, `cuMemsetD8`, `cuMemcpyHtoD`
+#include <cuda.h> // `cuMemGetHandleForAddressRange`, `cuMemsetD8`
 
 #include <stringzilla/find.hpp> // `sz::split_characters`, `sz::partition`, `sz::strip`
 
@@ -711,13 +711,10 @@ util::expected<util::infiniband_reach_t> util::infiniband_reach_t::make_(
         link.fault = fault;
         host_links[round] = link;
     }
-    if (CUresult result = cuMemcpyHtoD(util::device_address(member.links_.data()), host_links.data(),
-                                       layout.rounds * sizeof(util::infiniband_link_t));
+    if (CUresult result = util::upload_to_device(util::device_address(member.links_.data()), host_links.data(),
+                                                 layout.rounds * sizeof(util::infiniband_link_t));
         result != CUDA_SUCCESS)
         return util::cuda_failure<util::infiniband_reach_t>(result, "link table upload failed");
-    // The upload ran on the legacy stream, which the member's non-blocking streams never wait on.
-    if (CUresult result = cuStreamSynchronize(CU_STREAM_LEGACY); result != CUDA_SUCCESS)
-        return util::cuda_failure<util::infiniband_reach_t>(result, "link table upload drain failed");
     return result_t {std::move(member)};
 }
 

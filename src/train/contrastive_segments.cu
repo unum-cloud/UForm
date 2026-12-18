@@ -872,8 +872,6 @@ util::expected<contrastive_segments_t> contrastive_segments_t::make(util::gpu_ar
                                      f32_alloc) &&
         util::allocate_uninitialized(loss.from_vertices_grad_f32_, {rows, hidden}, f32_alloc) &&
         util::allocate_uninitialized(loss.from_vertices_grad_products_, {rows, hidden}, f32_alloc) &&
-        util::allocate_uninitialized(loss.vertices_transposed_, {hidden * padded_rows}, bf16_alloc) &&
-        util::allocate_uninitialized(loss.to_vertices_transposed_, {hidden * padded_neighbors}, bf16_alloc) &&
         util::allocate_uninitialized(loss.gradient_transposed_, {to_vertices_per_gpu * padded_rows}, bf16_alloc);
     if (!scratch_allocated)
         return util::expected<contrastive_segments_t>::fail(util::status_code_t::out_of_memory_k,
@@ -958,10 +956,6 @@ util::expected_t contrastive_segments_t::score_(util::bf16r2_view_t vertices,
     dim3 const vertex_grid {config_.from_vertices_per_gpu, 1u, 1u};
     dim3 const neighbor_grid {config_.to_vertices_per_gpu, 1u, 1u};
     util::f32r2_view_t const from_vertex_norms_view = from_vertex_norms_.view();
-    std::size_t const rows = config_.from_vertices_per_gpu, hidden = config_.hidden;
-    util::bf16r2_span_t const vertices_padded {vertices_transposed_.data(), hidden,
-                                               util::round_up_to_multiple(rows, std::size_t {8})};
-    util::bf16r2_span_t const vertices_transposed = vertices_padded[nk::all, nk::range(0, rows), nk::slice];
     auto multiply = [&](util::bf16r2_view_t a, util::bf16r2_view_t b, util::f32r2_span_t c) noexcept {
         util::expected_t multiplied = util::pack_bf16(b, packed_.span(), numerics_, stream);
         if (multiplied) multiplied = util::multiply_bf16(a, packed_.view(), c, numerics_, stream);
@@ -975,22 +969,16 @@ util::expected_t contrastive_segments_t::score_(util::bf16r2_view_t vertices,
     if (launched)
         launched = util::launch_kernel(&contrastive_prefix_norms_kernel_, vertex_grid, block_shape, stream, vertices,
                                        from_vertex_norms_.span(), prefixes_);
-    if (launched) launched = util::transpose_bf16(vertices, vertices_transposed, stream);
     if (!launched) return launched;
 
     // Score: every subgraph's raw dots per segment over the column slices of the full `[·,hidden]`
     // tiles in that segment's prefix band; each plane adds the previous one, so plane p IS prefix
     // p's raw dot.
-    // NumKong reads only its stream's device, so a peer's tower stages in backward-only scratch.
-    util::bf16r2_span_t const to_vertices_local {to_vertices_transposed_.data(), config_.to_vertices_per_gpu, hidden};
     for (std::size_t subgraph_index = 0; subgraph_index != gpu_subgraphs.extent(0); ++subgraph_index) {
         gpu_subgraph_t const subgraph = gpu_subgraphs[subgraph_index];
         launched = util::launch_kernel(&contrastive_prefix_norms_kernel_, neighbor_grid, block_shape, stream,
                                        subgraph.to_vertices,
                                        util::f32r2_span_t {to_vertex_norms_[subgraph_index, nk::slice]}, prefixes_);
-        if (launched)
-            launched = util::copy_device_to_device(subgraph.to_vertices.flatten<1>(), to_vertices_local.flatten<1>(),
-                                                   stream);
         if (!launched) return launched;
         for (util::u32_t segment = 0; segment != prefix_count; ++segment) {
             util::u32_t const segment_begin = prefixes_.segment_begin(segment);
@@ -998,7 +986,7 @@ util::expected_t contrastive_segments_t::score_(util::bf16r2_view_t vertices,
             auto const band = nk::range(segment_begin, segment_begin + segment_width);
             util::f32r2_span_t const raw_dot_plane = raw_dot_[segment, subgraph_index, nk::slice];
             util::expected_t product = multiply(vertices[nk::all, band, nk::slice],
-                                                to_vertices_local[nk::all, band, nk::slice], raw_dot_plane);
+                                                subgraph.to_vertices[nk::all, band, nk::slice], raw_dot_plane);
             if (product && segment != 0) {
                 util::f32r2_view_t const previous_plane = raw_dot_[segment - 1u, subgraph_index, nk::slice];
                 product = util::numkong_result(
@@ -1109,20 +1097,16 @@ util::expected_t contrastive_segments_t::operator()(util::bf16r2_view_t vertices
     std::size_t const rows = config_.from_vertices_per_gpu, hidden = config_.hidden;
     std::size_t const padded_rows = util::round_up_to_multiple(rows, std::size_t {8});
     std::size_t const padded_neighbors = util::round_up_to_multiple(num_neighbors, std::size_t {8});
-    util::bf16r2_span_t const vertices_padded {vertices_transposed_.data(), hidden, padded_rows};
-    util::bf16r2_span_t const to_vertices_padded {to_vertices_transposed_.data(), hidden, padded_neighbors};
     util::bf16r2_span_t const gradient_padded {gradient_transposed_.data(), num_neighbors, padded_rows};
     util::bf16r2_span_t const raw_dot_grad_padded = raw_dot_grad_bf16_.reshape<2>(
         {prefix_count * rows, padded_neighbors});
-    util::bf16r2_span_t const vertices_transposed = vertices_padded[nk::all, nk::range(0, rows), nk::slice];
-    util::bf16r2_span_t const to_vertices_transposed =
-        to_vertices_padded[nk::all, nk::range(0, num_neighbors), nk::slice];
     util::bf16r2_span_t const gradient_transposed = gradient_padded[nk::all, nk::range(0, rows), nk::slice];
     util::bf16r2_span_t const raw_dot_grad_bf16 = raw_dot_grad_padded[nk::all, nk::range(0, num_neighbors), nk::slice];
     util::bf16r3_span_t const raw_dot_grad_planes =
         raw_dot_grad_bf16_[nk::all, nk::all, nk::range(0, num_neighbors), nk::slice];
-    auto multiply = [&](util::bf16r2_view_t a, util::bf16r2_view_t b, util::f32r2_span_t c) noexcept {
-        util::expected_t multiplied = util::pack_bf16(b, packed_.span(), numerics_, stream);
+    auto multiply_transposed = [&](util::bf16r2_view_t a, util::bf16r2_view_t b_transposed,
+                                   util::f32r2_span_t c) noexcept {
+        util::expected_t multiplied = util::pack_transposed_bf16(b_transposed, packed_.span(), numerics_, stream);
         if (multiplied) multiplied = util::multiply_bf16(a, packed_.view(), c, numerics_, stream);
         return multiplied;
     };
@@ -1140,11 +1124,9 @@ util::expected_t contrastive_segments_t::operator()(util::bf16r2_view_t vertices
         util::f32r3_view_t const logit_grad_view = logits_[nk::all, subgraph_index, nk::slice];
         util::f32r2_view_t const to_vertex_norms_view = to_vertex_norms_[subgraph_index, nk::slice];
 
-        launched = util::transpose_bf16(subgraph.to_vertices, to_vertices_transposed, stream);
-        if (launched)
-            launched = util::launch_kernel(&contrastive_raw_dot_grad_kernel_, block_grid, block_shape, stream,
-                                           logit_grad_view, from_vertex_norms_view, to_vertex_norms_view, recipe,
-                                           relations, subgraph.global_offset, raw_dot_grad_.span());
+        launched = util::launch_kernel(&contrastive_raw_dot_grad_kernel_, block_grid, block_shape, stream,
+                                       logit_grad_view, from_vertex_norms_view, to_vertex_norms_view, recipe, relations,
+                                       subgraph.global_offset, raw_dot_grad_.span());
         if (launched)
             launched = util::launch_kernel(&contrastive_from_vertex_self_coefficients_kernel_,
                                            dim3 {config_.from_vertices_per_gpu, prefix_count, 1u}, block_shape, stream,
@@ -1182,11 +1164,11 @@ util::expected_t contrastive_segments_t::operator()(util::bf16r2_view_t vertices
             util::bf16r2_view_t const gradient = raw_dot_grad_planes[segment, nk::slice];
             util::expected_t product = util::transpose_bf16(gradient, gradient_transposed, stream);
             if (product)
-                product = multiply(gradient, to_vertices_transposed[band, nk::slice],
-                                   from_vertices_grad_products[nk::all, band, nk::slice]);
+                product = multiply_transposed(gradient, subgraph.to_vertices[nk::all, band, nk::slice],
+                                              from_vertices_grad_products[nk::all, band, nk::slice]);
             if (product)
-                product = multiply(gradient_transposed, vertices_transposed[band, nk::slice],
-                                   subgraph.to_vertices_grad[nk::all, band, nk::slice]);
+                product = multiply_transposed(gradient_transposed, vertices[nk::all, band, nk::slice],
+                                              subgraph.to_vertices_grad[nk::all, band, nk::slice]);
             if (!product) return product;
         }
         launched = util::numkong_result(

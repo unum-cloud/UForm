@@ -12,9 +12,6 @@
  */
 #include <cstring> // `std::memchr` - a NUL inside a checkpoint path
 
-#include <memory> // `std::unique_ptr` - a model under construction
-#include <new>    // `std::nothrow`
-
 #include "encoder_punned.hpp" // `encoder_verbs`, `pick_cpu_variant`, `pick_gpu_variant`
 
 using namespace unum::uform;
@@ -106,12 +103,14 @@ static std::size_t tower_bytes(ue::geometry_t const& geometry, ue::precision_t p
 
 /** Parses the checkpoint @p loaded holds into a model handle in @p precision , its towers still to
  *  be packed; null once @p outcome records why not. */
-static std::unique_ptr<uform_model_handle_t> start_model(util::expected<util::checkpoint_to_load_t> const& loaded,
-                                                         ue::precision_t precision, uform_outcome_t* outcome) noexcept {
+static util::allocated_pointer<uform_model_handle_t, st::default_allocator_t> start_model(
+    util::expected<util::checkpoint_to_load_t> const& loaded, ue::precision_t precision,
+    uform_outcome_t* outcome) noexcept {
     if (!loaded) return propagate_load_failure(loaded.status_, load_stage_t::reading_k, outcome), nullptr;
     auto [geometry, status] = ue::geometry_t::from(*loaded);
     if (!status) return propagate_load_failure(status.status_, load_stage_t::measuring_k, outcome), nullptr;
-    std::unique_ptr<uform_model_handle_t> model {new (std::nothrow) uform_model_handle_t {}};
+    util::allocated_pointer<uform_model_handle_t, st::default_allocator_t> model =
+        util::allocate_unique<uform_model_handle_t>(st::default_allocator_t {});
     if (!model) return propagate_error(uform_status_out_of_memory_k, outcome, "Failed to allocate the model"), nullptr;
     model->geometry = geometry;
     model->precision = precision;
@@ -140,11 +139,12 @@ static void* pack_tower(uform_model_handle_t& model, util::checkpoint_to_load_t 
 
 /** The ceiling a RAM load picks its class under: the machine's masks intersected with the class
  *  @p ceiling_class names and with the executor's ceiling, so a load never runs above either. */
-static bool host_ceiling(uform_executor_t executor, uform_cpu_class_t ceiling_class, cpu_ceiling_t& ceiling,
+static bool host_ceiling(uform_executor_t executor, uform_cpu_class_t const& ceiling_class, cpu_ceiling_t& ceiling,
                          uform_outcome_t* outcome) noexcept {
     if (executor && !std::holds_alternative<std::monostate>(executor->device))
         return propagate_error(uform_status_device_k, outcome, "A RAM load needs a RAM executor or none");
-    if (executor && ceiling_class == uform_cpu_class_unknown_k) return ceiling = executor->cpu_ceiling, true;
+    if (executor && util::stored_enum_value(ceiling_class) == uform_cpu_class_unknown_k)
+        return ceiling = executor->cpu_ceiling, true;
     auto [class_ceiling, status] = pick_cpu_ceiling(ceiling_class);
     if (!status) return propagate_error(status.status_, outcome, "No compiled class fits the ceiling");
     ceiling = class_ceiling;
@@ -157,7 +157,7 @@ static bool host_ceiling(uform_executor_t executor, uform_cpu_class_t ceiling_cl
 
 /** Packs a RAM model from @p loaded for the newest class under @p cpu_class_ceiling , and
  *  publishes it into @p output once the handler lets the load finish. */
-static void load_ram(uform_model_t* output, uform_executor_t executor, uform_cpu_class_t cpu_class_ceiling,
+static void load_ram(uform_model_t* output, uform_executor_t executor, uform_cpu_class_t const& cpu_class_ceiling,
                      util::expected<util::checkpoint_to_load_t> loaded, ue::precision_t precision,
                      uform_progress_t progress, uform_outcome_t* outcome) noexcept {
     cpu_ceiling_t ceiling;
@@ -165,7 +165,8 @@ static void load_ram(uform_model_t* output, uform_executor_t executor, uform_cpu
     encoder_verbs<vendored_residency_t::ram_k> const* const verbs = pick_cpu_variant(cpu_ladder_t {}, ceiling);
     if (!verbs)
         return propagate_error(uform_status_unsupported_k, outcome, "No compiled class fits both ceilings"), void();
-    std::unique_ptr<uform_model_handle_t> model = start_model(loaded, precision, outcome);
+    util::allocated_pointer<uform_model_handle_t, st::default_allocator_t> model = start_model(loaded, precision,
+                                                                                               outcome);
     if (!model) return;
     model->tables = verbs;
     fu::pool_t caller; // a host tower packs on the calling thread
@@ -226,12 +227,15 @@ static bool load_replicas(uform_model_handle_t& model, util::checkpoint_to_load_
 /** Packs a VRAM model from @p loaded on every device of @p executor that @p options names, all
  *  of them when it names none, under @p gpu_class_ceiling , and publishes it into @p output . */
 static void load_vram(uform_model_t* output, uform_executor_t executor, uform_vram_options_t const& options,
-                      uform_gpu_class_t gpu_class_ceiling, util::expected<util::checkpoint_to_load_t> loaded,
+                      uform_gpu_class_t const& gpu_class_ceiling, util::expected<util::checkpoint_to_load_t> loaded,
                       ue::precision_t precision, uform_progress_t progress, uform_outcome_t* outcome) noexcept {
     if (!executor || std::holds_alternative<std::monostate>(executor->device))
         return propagate_error(uform_status_device_k, outcome, "A VRAM load needs a VRAM executor"), void();
     if (options.devices_count && !options.devices)
         return propagate_error(uform_status_invalid_argument_k, outcome, "The devices must not be null"), void();
+    if (util::stored_enum_value(gpu_class_ceiling) != uform_gpu_class_unknown_k &&
+        !listed_in(gpu_classes_k, gpu_class_ceiling))
+        return propagate_error(uform_status_invalid_argument_k, outcome, "No GPU class has that value"), void();
     std::size_t streams = 0;
     bool const named = std::visit(
         [&]<typename executor_type_>(executor_type_ const& gpus) noexcept {
@@ -250,7 +254,8 @@ static void load_vram(uform_model_t* output, uform_executor_t executor, uform_vr
         executor->device);
     if (!named)
         return propagate_error(uform_status_device_k, outcome, "A device the load names is not the executor's"), void();
-    std::unique_ptr<uform_model_handle_t> model = start_model(loaded, precision, outcome);
+    util::allocated_pointer<uform_model_handle_t, st::default_allocator_t> model = start_model(loaded, precision,
+                                                                                               outcome);
     if (!model) return;
     progress_ticks_t ticks {progress, streams};
     bool const packed = visit_vram_residency(
@@ -287,6 +292,8 @@ static bool rejects_load(arguments_type_ const& arguments, uform_bytes_view_t so
     if (!arguments.model)
         return !propagate_error(uform_status_invalid_argument_k, outcome, "The model output must not be null");
     *arguments.model = nullptr;
+    if (util::past_last_enumerator(arguments.completion, uform_completion_deferred_k))
+        return !propagate_error(uform_status_invalid_argument_k, outcome, "The completion names no value");
     if (!source.data || !source.length)
         return !propagate_error(uform_status_invalid_argument_k, outcome, "The checkpoint must not be empty");
     if constexpr (a_path_naming_load<arguments_type_>) // a NUL inside the path names another file
@@ -336,6 +343,8 @@ static prepared_call_t serve_model_load_vram_buffer(uform_model_load_vram_buffer
 
 static prepared_call_t serve_model_describe(uform_model_describe_t& arguments) noexcept {
     if (!arguments.model) return {{uform_status_uninitialized_k, "The model is null or closed"}};
+    if (util::past_last_enumerator(arguments.completion, uform_completion_deferred_k))
+        return {{uform_status_invalid_argument_k, "The completion names no value"}};
     if (!arguments.description) return {{uform_status_invalid_argument_k, "The description must not be null"}};
     uform_model_handle_t const& model = *arguments.model;
     cpu_class_t picked_cpu = cpu_class_t::unknown_k;
@@ -377,15 +386,15 @@ UFORM_EXPORT void uform_model_load_vram_buffer(uform_model_load_vram_buffer_t* a
 UFORM_EXPORT void uform_model_describe(uform_model_describe_t* arguments) { route<&serve_model_describe>(arguments); }
 
 UFORM_EXPORT void uform_model_close(uform_model_t model) {
-    if (!model || !model->lifetime.close()) return;
+    if (!model || !model->lifetime.close<floor_waiter_t, floor_atomic_ref>()) return;
     model->release();
-    model->lifetime.settle();
+    model->lifetime.settle<floor_waiter_t, floor_atomic_ref>();
 }
 
 UFORM_EXPORT void uform_model_free(uform_model_t model) {
     if (!model) return;
-    if (model->lifetime.close()) model->release();
-    delete model;
+    if (model->lifetime.close<floor_waiter_t, floor_atomic_ref>()) model->release();
+    util::allocated_pointer<uform_model_handle_t, st::default_allocator_t> {model}.reset();
 }
 
 } // extern "C"

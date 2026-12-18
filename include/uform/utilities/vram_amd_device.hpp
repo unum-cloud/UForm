@@ -16,7 +16,6 @@
 #include <cstddef> // `std::size_t`
 #include <cstdint> // `std::uintptr_t` - the runtime's default stream handles
 
-#include <memory>  // `std::unique_ptr` - an executor's stream records
 #include <span>    // `std::span` - the devices an executor opens over, a code object's bytes
 #include <utility> // `std::exchange`, `std::swap`, `std::move`
 
@@ -836,8 +835,9 @@ struct hip_executor_t {
                 return {{}, {status_code_t::device_k, "Device selection failed"}};
             auto [opened, open_status] = open(api);
             if (open_status.failed()) return {{}, open_status};
-            std::unique_ptr<stream_t>& record = executor.streams_[executor.streams_count_];
-            record.reset(new (std::nothrow) stream_t {static_cast<std::size_t>(device), std::move(opened)});
+            allocated_pointer<stream_t, st::default_allocator_t>& record = executor.streams_[executor.streams_count_];
+            record = allocate_unique<stream_t>(st::default_allocator_t {}, static_cast<std::size_t>(device),
+                                               std::move(opened));
             if (!record) return {{}, {status_code_t::out_of_memory_k, "No room for a stream record"}};
             ++executor.streams_count_;
             if (!record->event) return {{}, {status_code_t::device_k, "Runtime refused a stream event"}};
@@ -850,7 +850,7 @@ struct hip_executor_t {
 
   private:
     /** One record per named entry, in the caller's order, each on the heap so it never moves. */
-    std::unique_ptr<stream_t> streams_[gpu_devices_capacity_k];
+    allocated_pointer<stream_t, st::default_allocator_t> streams_[gpu_devices_capacity_k];
     std::size_t streams_count_ = 0;
 
     /** One while a caller drives the streams, set and cleared through the class's atomic

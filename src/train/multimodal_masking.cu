@@ -305,14 +305,15 @@ static __global__ void choices_scatter_kernel_(util::f32r2_view_t gathered_grad,
 }
 
 /** Allocate off @p arena one linear head's NumKong packs and transients: its @b [outputs,hidden]
- *  weight packed both ways, the weight gradient's transposes over @p rows states (the input one
- *  wide enough to stage the weight's padded transpose too), the @c normalizedᵀ pack, and the
- *  Float32 products of all three products. */
-static util::expected_t allocate_head_products_(
-    util::gpu_arena_t& arena, util::gpu_numerics_t const& numerics, std::size_t outputs, std::size_t hidden,
-    std::size_t rows, util::b8r1_tensor_arena_t& packed_weight, util::b8r1_tensor_arena_t& packed_weight_transposed,
-    util::bf16r1_tensor_arena_t& transposed_grad, util::bf16r1_tensor_arena_t& transposed_input,
-    util::b8r1_tensor_arena_t& packed_input, util::f32r1_tensor_arena_t& products) noexcept {
+ *  weight packed both ways, the weight gradient's @c dYᵀ over @p rows states, the @c normalizedᵀ
+ *  pack, and the Float32 products of all three products. */
+static util::expected_t allocate_head_products_(util::gpu_arena_t& arena, util::gpu_numerics_t const& numerics,
+                                                std::size_t outputs, std::size_t hidden, std::size_t rows,
+                                                util::b8r1_tensor_arena_t& packed_weight,
+                                                util::b8r1_tensor_arena_t& packed_weight_transposed,
+                                                util::bf16r1_tensor_arena_t& transposed_grad,
+                                                util::b8r1_tensor_arena_t& packed_input,
+                                                util::f32r1_tensor_arena_t& products) noexcept {
     auto [forward, allocate_forward_status] = util::allocate_pack_bf16(outputs, hidden, numerics, arena);
     if (!allocate_forward_status) return util::expected_t::fail(std::move(allocate_forward_status));
     auto [backward, allocate_backward_status] = util::allocate_pack_bf16(hidden, outputs, numerics, arena);
@@ -323,14 +324,11 @@ static util::expected_t allocate_head_products_(
     packed_weight_transposed = std::move(backward);
     packed_input = std::move(input);
     std::size_t const padded_rows = util::round_up_to_multiple(rows, std::size_t {8});
-    std::size_t const padded_outputs = util::round_up_to_multiple(outputs, std::size_t {8});
     util::gpu_arena_alloc<util::bf16_t> bf16_alloc {arena};
-    bool const scratch_allocated =
-        util::allocate_uninitialized(transposed_grad, {outputs * padded_rows}, bf16_alloc) &&
-        util::allocate_uninitialized(transposed_input, {hidden * fu::max_of(padded_rows, padded_outputs)},
-                                     bf16_alloc) &&
-        util::allocate_uninitialized(products, {fu::max_of(rows, outputs) * fu::max_of(outputs, hidden)},
-                                     util::gpu_arena_alloc<util::f32_t> {arena});
+    bool const scratch_allocated = util::allocate_uninitialized(transposed_grad, {outputs * padded_rows}, bf16_alloc) &&
+                                   util::allocate_uninitialized(
+                                       products, {fu::max_of(rows, outputs) * fu::max_of(outputs, hidden)},
+                                       util::gpu_arena_alloc<util::f32_t> {arena});
     if (!scratch_allocated)
         return util::expected_t::fail(util::status_code_t::out_of_memory_k,
                                       "head product scratch allocation failed (arena_used={})", arena.used());
@@ -363,8 +361,7 @@ util::expected<masked_tokens_t> masked_tokens_t::make(util::gpu_arena_t& arena, 
                               arena.used());
     if (util::expected_t allocated = allocate_head_products_(
             arena, head.numerics_, config.vocabulary, config.hidden, config.max_tokens, head.packed_decoder_,
-            head.packed_decoder_transposed_, head.transposed_grad_, head.transposed_input_, head.packed_input_,
-            head.products_);
+            head.packed_decoder_transposed_, head.transposed_grad_, head.packed_input_, head.products_);
         !allocated)
         return result_t::fail(std::move(allocated));
     if (config.max_segments == 0) return result_t {std::move(head)};
@@ -381,8 +378,8 @@ util::expected<masked_tokens_t> masked_tokens_t::make(util::gpu_arena_t& arena, 
 }
 
 util::expected_t masked_tokens_t::pack_weights(util::executor_stream_t& stream) noexcept {
-    return util::pack_weight_bf16(decoder_weight_.view(), transposed_input_.span(), packed_decoder_.span(),
-                                  packed_decoder_transposed_.span(), numerics_, stream);
+    return util::pack_weight_bf16(decoder_weight_.view(), packed_decoder_.span(), packed_decoder_transposed_.span(),
+                                  numerics_, stream);
 }
 
 util::expected_t masked_tokens_t::corrupt(util::tokens_view_t clean, util::tokens_span_t distorted,
@@ -454,8 +451,8 @@ util::expected_t masked_tokens_t::operator()(util::bf16r2_view_t normalized, uti
                                       "masked token gradient narrowing");
     if (staged)
         staged = util::weight_gradient_bf16(logit_grad, normalized, decoder_weight_grad_.span(),
-                                            transposed_grad_.span(), transposed_input_.span(), packed_input_.span(),
-                                            products_.span(), util::b8r1_span_t {}, numerics_, stream);
+                                            transposed_grad_.span(), packed_input_.span(), products_.span(),
+                                            util::b8r1_span_t {}, numerics_, stream);
     return staged;
 }
 
@@ -509,8 +506,8 @@ util::expected_t masked_tokens_t::choose(util::bf16r2_view_t normalized, multimo
                                       "decoder gradient widening");
     if (staged)
         staged = util::weight_gradient_bf16(logit_grad, gathered_.view(), decoder_weight_grad_.span(),
-                                            transposed_grad_.span(), transposed_input_.span(), packed_input_.span(),
-                                            weight_products, util::b8r1_span_t {}, numerics_, stream);
+                                            transposed_grad_.span(), packed_input_.span(), weight_products,
+                                            util::b8r1_span_t {}, numerics_, stream);
     if (staged)
         staged = util::numkong_result(
             numerics_.sum_f32(widened_weight_grad.data(), weight_products.data(), vocabulary * hidden,
@@ -686,16 +683,15 @@ util::expected<masked_patches_t> masked_patches_t::make(util::gpu_arena_t& arena
                               arena.used());
     if (util::expected_t allocated = allocate_head_products_(
             arena, head.numerics_, config.patch_pixels, config.hidden, config.max_patches, head.packed_recon_,
-            head.packed_recon_transposed_, head.transposed_grad_, head.transposed_input_, head.packed_input_,
-            head.products_);
+            head.packed_recon_transposed_, head.transposed_grad_, head.packed_input_, head.products_);
         !allocated)
         return result_t::fail(std::move(allocated));
     return result_t {std::move(head)};
 }
 
 util::expected_t masked_patches_t::pack_weights(util::executor_stream_t& stream) noexcept {
-    return util::pack_weight_bf16(recon_weight_.view(), transposed_input_.span(), packed_recon_.span(),
-                                  packed_recon_transposed_.span(), numerics_, stream);
+    return util::pack_weight_bf16(recon_weight_.view(), packed_recon_.span(), packed_recon_transposed_.span(),
+                                  numerics_, stream);
 }
 
 util::expected_t masked_patches_t::sample_mask(masking_recipe_t recipe, util::data_epoch_t data_epoch,
@@ -770,8 +766,8 @@ util::expected_t masked_patches_t::operator()(util::bf16r2_view_t normalized, ut
                                       "normalized gradient narrowing");
     if (staged)
         staged = util::weight_gradient_bf16(predicted_grad_.view(), normalized, recon_weight_grad_.span(),
-                                            transposed_grad_.span(), transposed_input_.span(), packed_input_.span(),
-                                            products_.span(), util::b8r1_span_t {}, numerics_, stream);
+                                            transposed_grad_.span(), packed_input_.span(), products_.span(),
+                                            util::b8r1_span_t {}, numerics_, stream);
     return staged;
 }
 
@@ -894,16 +890,15 @@ util::expected<masked_frames_t> masked_frames_t::make(util::gpu_arena_t& arena, 
                               arena.used());
     if (util::expected_t allocated = allocate_head_products_(
             arena, head.numerics_, config.chunk_samples, config.hidden, config.max_frames, head.packed_recon_,
-            head.packed_recon_transposed_, head.transposed_grad_, head.transposed_input_, head.packed_input_,
-            head.products_);
+            head.packed_recon_transposed_, head.transposed_grad_, head.packed_input_, head.products_);
         !allocated)
         return result_t::fail(std::move(allocated));
     return result_t {std::move(head)};
 }
 
 util::expected_t masked_frames_t::pack_weights(util::executor_stream_t& stream) noexcept {
-    return util::pack_weight_bf16(recon_weight_.view(), transposed_input_.span(), packed_recon_.span(),
-                                  packed_recon_transposed_.span(), numerics_, stream);
+    return util::pack_weight_bf16(recon_weight_.view(), packed_recon_.span(), packed_recon_transposed_.span(),
+                                  numerics_, stream);
 }
 
 util::expected_t masked_frames_t::sample_mask(masking_recipe_t recipe, util::data_epoch_t data_epoch,
@@ -977,8 +972,8 @@ util::expected_t masked_frames_t::operator()(util::bf16r2_view_t normalized, uti
                                       "normalized gradient narrowing");
     if (staged)
         staged = util::weight_gradient_bf16(predicted_grad_.view(), normalized, recon_weight_grad_.span(),
-                                            transposed_grad_.span(), transposed_input_.span(), packed_input_.span(),
-                                            products_.span(), util::b8r1_span_t {}, numerics_, stream);
+                                            transposed_grad_.span(), packed_input_.span(), products_.span(),
+                                            util::b8r1_span_t {}, numerics_, stream);
     return staged;
 }
 

@@ -273,11 +273,12 @@ static util::expected_t upload_pixel_constants(util::f32r1_tensor_arena_t& mean_
         mean[channel] = mean_source[channel];
         inverse_std[channel] = 1.0f / std_source[channel];
     }
-    if (CUresult result = cuMemcpyHtoD(util::device_address(mean_arena.data()), mean, channels * sizeof(util::f32_t));
+    if (CUresult result = util::upload_to_device(util::device_address(mean_arena.data()), mean,
+                                                 channels * sizeof(util::f32_t));
         result != CUDA_SUCCESS)
         return util::cuda_failure(result, "pixel mean upload failed");
-    if (CUresult result = cuMemcpyHtoD(util::device_address(inverse_std_arena.data()), inverse_std,
-                                       channels * sizeof(util::f32_t));
+    if (CUresult result = util::upload_to_device(util::device_address(inverse_std_arena.data()), inverse_std,
+                                                 channels * sizeof(util::f32_t));
         result != CUDA_SUCCESS)
         return util::cuda_failure(result, "pixel inverse-std upload failed");
     return {};
@@ -409,9 +410,8 @@ static util::expected_t project_media_weight_grads(
 
     auto weight_gradient = [&](util::bf16r2_view_t patches, util::bf16r2_span_t projection_grad) noexcept {
         return util::weight_gradient_bf16(entry_grad, patches, projection_grad, scratch.transposed_grad.span(),
-                                          scratch.transposed_input.span(), scratch.packed_input.span(),
-                                          scratch.weight_grad_products.span(), scratch.weight_gradient_workspace.span(),
-                                          numerics, stream);
+                                          scratch.packed_input.span(), scratch.weight_grad_products.span(),
+                                          scratch.weight_gradient_workspace.span(), numerics, stream);
     };
     // One pixel modality's weight grad: re-stage its cells, then fold the whole entry
     // gradient against them.
@@ -656,7 +656,8 @@ util::expected<encoder_tower_bf16_t> encoder_tower_bf16_t::make(util::gpu_arena_
     auto [scratch, make_scratch_status] = transformer_scratch_t::make(arena, config.block, entry_scalars,
                                                                       config.token_width, numerics, stream);
     if (!make_scratch_status) return result_t::fail(std::move(make_scratch_status));
-    tower.scratch_ = std::make_unique<transformer_scratch_t>(std::move(scratch));
+    tower.scratch_ = util::allocate_unique<transformer_scratch_t>(st::default_allocator_t {}, std::move(scratch));
+    if (!tower.scratch_) return result_t::fail(util::status_code_t::out_of_memory_k, "block scratch allocation failed");
     for (util::u32_t layer_index = 0; layer_index != config.depth; ++layer_index) {
         auto [block, make_block_status] = transformer_block_bf16_t::make(arena, *tower.scratch_, config.block,
                                                                          numerics);
@@ -699,8 +700,8 @@ util::expected<tower_pool_t> tower_pool_t::make(util::gpu_arena_t& arena, transf
     if (!allocated)
         return result_t::fail(util::status_code_t::out_of_memory_k, "pool allocation failed (arena_used={})",
                               arena.used());
-    if (CUresult result = cuMemcpyHtoD(util::device_address(pool.query_offsets_.data()), host.data(),
-                                       (segments + 1u) * sizeof(util::u32_t));
+    if (CUresult result = util::upload_to_device(util::device_address(pool.query_offsets_.data()), host.data(),
+                                                 (segments + 1u) * sizeof(util::u32_t));
         result != CUDA_SUCCESS)
         return util::cuda_failure<tower_pool_t>(result, "pool query-offset upload failed");
     return result_t {std::move(pool)};
@@ -971,8 +972,8 @@ util::expected_t tower_token_head_t::backward(util::bf16r2_view_t vectors_grad, 
                                                   projected_grad_.span());
     if (staged)
         staged = util::weight_gradient_bf16(projected_grad_.view(), normalized_.view(), projection_grad_.span(),
-                                            scratch.transposed_grad.span(), scratch.transposed_input.span(),
-                                            scratch.packed_input.span(), scratch.weight_grad_products.span(),
+                                            scratch.transposed_grad.span(), scratch.packed_input.span(),
+                                            scratch.weight_grad_products.span(),
                                             scratch.weight_gradient_workspace.span(), numerics_, stream);
     if (staged)
         staged = util::multiply_bf16(projected_grad_.view(), packed_projection_transposed_.view(), products, numerics_,
@@ -1011,10 +1012,9 @@ util::expected_t tower_token_head_t::fill(st::basic_vector<util::differentiable_
     return {};
 }
 
-util::expected_t tower_token_head_t::pack_weights(util::bf16r1_span_t transposed,
-                                                  util::executor_stream_t& stream) noexcept {
-    return util::pack_weight_bf16(projection_.view(), transposed, packed_projection_.span(),
-                                  packed_projection_transposed_.span(), numerics_, stream);
+util::expected_t tower_token_head_t::pack_weights(util::executor_stream_t& stream) noexcept {
+    return util::pack_weight_bf16(projection_.view(), packed_projection_.span(), packed_projection_transposed_.span(),
+                                  numerics_, stream);
 }
 
 util::expected<tower_token_head_t> tower_token_head_t::snapshot(util::gpu_arena_t& arena,
@@ -1073,8 +1073,7 @@ util::expected_t encoder_tower_bf16_t::forward(multimodal_batch_on_gpu_t const& 
     // Coordinates: one segment-driven fill dispatching on modality replaces the
     // three per-modality adapters.
     util::expected_t staged = fill_coords(segment_offsets, segment_lengths, segment_modality, batch.image_shapes.view(),
-                                          batch.video_shapes.view(), config_.video_tube_frames, coords_.span(),
-                                          stream);
+                                          batch.video_shapes.view(), config_.video_tube_frames, coords_.span(), stream);
     if (!staged) return staged;
 
     // Entry, per-segment gather: text segments look up the embedding table into their cells,
@@ -1241,8 +1240,7 @@ util::expected_t encoder_tower_bf16_t::backward(util::bf16r2_view_t vertices_gra
         auto weight_gradient = [&](util::bf16r2_view_t product_grad, util::bf16r2_view_t product_input,
                                    util::bf16r2_span_t weight_grad) noexcept {
             return util::weight_gradient_bf16(product_grad, product_input, weight_grad, scratch.transposed_grad.span(),
-                                              scratch.transposed_input.span(), scratch.packed_input.span(),
-                                              scratch.weight_grad_products.span(),
+                                              scratch.packed_input.span(), scratch.weight_grad_products.span(),
                                               scratch.weight_gradient_workspace.span(), numerics_, stream);
         };
         auto data_gradient = [&](util::bf16r2_view_t product_grad,
@@ -1389,12 +1387,11 @@ util::expected_t encoder_tower_bf16_t::backward(util::bf16r2_view_t vertices_gra
 util::expected_t encoder_tower_bf16_t::pack_weights(util::executor_stream_t& stream) noexcept {
     for (transformer_block_bf16_t& layer : blocks_)
         if (util::expected_t packed = layer.pack_weights(stream); !packed) return packed;
-    util::bf16r1_span_t const transposed = scratch_->transposed_weight.span();
-    util::expected_t packed = util::pack_weight_bf16(head_fc1_.view(), transposed, packed_head_fc1_.span(),
+    util::expected_t packed = util::pack_weight_bf16(head_fc1_.view(), packed_head_fc1_.span(),
                                                      packed_head_fc1_transposed_.span(), numerics_, stream);
     if (packed)
-        packed = util::pack_weight_bf16(head_fc2_.view(), transposed, packed_head_fc2_.span(),
-                                        packed_head_fc2_transposed_.span(), numerics_, stream);
+        packed = util::pack_weight_bf16(head_fc2_.view(), packed_head_fc2_.span(), packed_head_fc2_transposed_.span(),
+                                        numerics_, stream);
     util::bf16r2_tensor_arena_t const* const projections[] = {&image_projection_, &video_projection_,
                                                               &audio_projection_};
     util::b8r1_tensor_arena_t* const packs[] = {&packed_image_projection_, &packed_video_projection_,
@@ -1402,7 +1399,7 @@ util::expected_t encoder_tower_bf16_t::pack_weights(util::executor_stream_t& str
     for (std::size_t modality = 0; packed && modality != 3; ++modality)
         if (projections[modality]->data() != nullptr)
             packed = util::pack_bf16(projections[modality]->view(), packs[modality]->span(), numerics_, stream);
-    if (packed && config_.token_width != 0) packed = token_head_.pack_weights(transposed, stream);
+    if (packed && config_.token_width != 0) packed = token_head_.pack_weights(stream);
     return packed;
 }
 
@@ -1665,8 +1662,7 @@ util::expected_t encoder_tower_e4m3_t::forward(multimodal_batch_on_gpu_t const& 
     // text-only embedding gather, and a projection added per present media modality (zero
     // non-modality rows compose).
     util::expected_t staged = fill_coords(segment_offsets, segment_lengths, segment_modality, batch.image_shapes.view(),
-                                          batch.video_shapes.view(), config_.video_tube_frames, coords_.span(),
-                                          stream);
+                                          batch.video_shapes.view(), config_.video_tube_frames, coords_.span(), stream);
     if (!staged) return staged;
 
     util::tokens_view_t const token_ids = batch.tokens.flatten<1>();

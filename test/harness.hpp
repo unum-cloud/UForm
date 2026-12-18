@@ -126,15 +126,8 @@ inline util::expected<util::cuda_executor_t> spawn_test_executor(std::span<int c
     return util::cuda_executor_t::spawn(harness.cuda, devices, {}, harness, harness.scratch_limit);
 }
 
-#if defined(CUDA_VERSION)
-
-/** Stage @p bytes from pageable @p source at @p target for a test's streams: @c cuMemcpyHtoD
- *  returns before its DMA lands, on the legacy stream those non-blocking streams never wait on. */
-inline CUresult upload_to_device(CUdeviceptr target, void const* source, std::size_t bytes) noexcept {
-    CUresult const copied = cuMemcpyHtoD(target, source, bytes);
-    return copied == CUDA_SUCCESS ? cuStreamSynchronize(CU_STREAM_LEGACY) : copied;
-}
-
+#if defined(__CUDACC__)
+using util::upload_to_device;
 #endif
 
 /** Stops in an attached debugger, or dumps core without one; crash handlers leave SIGTRAP alone. */
@@ -756,13 +749,18 @@ template <typename tensor_type_>
 /** Narrow @p values onto the BFloat16 grid in place, leaving their bit patterns in @p staging for
  *  a device upload. */
 [[nodiscard]] inline bool narrow_to_bf16(std::span<util::f64_t> values, std::span<nk_bf16_t> staging) noexcept {
-    return nk::cast<nk::f64_t, nk::bf16_t>(values, staging) == nk::status_t::success_k &&
-           nk::cast<nk::bf16_t, nk::f64_t>(std::span<nk_bf16_t const> {staging}, values) == nk::status_t::success_k;
+    // Typed spans, as naming both dtypes of `nk::cast` also instantiates its block-scaled overload.
+    auto [wide, wide_status] = nk::span_of<nk::f64_t>(values);
+    auto [narrow, narrow_status] = nk::span_of<nk::bf16_t>(staging);
+    return nk::succeeded(wide_status) && nk::succeeded(narrow_status) && nk::succeeded(nk::cast(wide, narrow)) &&
+           nk::succeeded(nk::cast(narrow, wide));
 }
 
 /** Widen the BFloat16 bit patterns of a device download in @p staging into @p values . */
 [[nodiscard]] inline bool widen_from_bf16(std::span<nk_bf16_t const> staging, std::span<util::f64_t> values) noexcept {
-    return nk::cast<nk::bf16_t, nk::f64_t>(staging, values) == nk::status_t::success_k;
+    auto const [narrow, narrow_status] = nk::view_of<nk::bf16_t>(staging);
+    auto [wide, wide_status] = nk::span_of<nk::f64_t>(values);
+    return nk::succeeded(narrow_status) && nk::succeeded(wide_status) && nk::succeeded(nk::cast(narrow, wide));
 }
 
 } // namespace unum::uform::test

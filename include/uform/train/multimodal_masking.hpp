@@ -300,9 +300,9 @@ struct masked_tokens_t {
     /** @b [2] @c {λ/max(count,1), count} — device-computed, so the count never visits the host. */
     f32r1_tensor_arena_t gradient_scale_ {};
 
-    /** The weight gradient's transposes, the latter also staging the decoder's for @ref pack_weights ,
-     *  the pack of @c normalizedᵀ , and the Float32 products before their casts. */
-    bf16r1_tensor_arena_t transposed_grad_ {}, transposed_input_ {};
+    /** The weight gradient's @c dYᵀ , the pack of @c normalizedᵀ , and the Float32 products before
+     *  their casts. */
+    bf16r1_tensor_arena_t transposed_grad_ {};
     b8r1_tensor_arena_t packed_input_ {};
     f32r1_tensor_arena_t products_ {};
 
@@ -408,10 +408,9 @@ struct masked_patches_t {
     /** The recon head packed as the prediction's B operand and, transposed, as @c d(normalized) 's. */
     b8r1_tensor_arena_t packed_recon_ {}, packed_recon_transposed_ {};
 
-    /** The weight gradient's transposes, the latter also staging the head's for @ref pack_weights , the
-     *  pack of @c normalizedᵀ , the Float32 products before their casts, and the widened @c d(normalized)
-     *  this head adds onto. */
-    bf16r1_tensor_arena_t transposed_grad_ {}, transposed_input_ {};
+    /** The weight gradient's @c dYᵀ , the pack of @c normalizedᵀ , the Float32 products before
+     *  their casts, and the widened @c d(normalized) this head adds onto. */
+    bf16r1_tensor_arena_t transposed_grad_ {};
     b8r1_tensor_arena_t packed_input_ {};
     f32r1_tensor_arena_t products_ {}, widened_grad_ {};
 };
@@ -510,10 +509,9 @@ struct masked_frames_t {
     /** The recon head packed as the prediction's B operand and, transposed, as @c d(normalized) 's. */
     b8r1_tensor_arena_t packed_recon_ {}, packed_recon_transposed_ {};
 
-    /** The weight gradient's transposes, the latter also staging the head's for @ref pack_weights , the
-     *  pack of @c normalizedᵀ , the Float32 products before their casts, and the widened @c d(normalized)
-     *  this head adds onto. */
-    bf16r1_tensor_arena_t transposed_grad_ {}, transposed_input_ {};
+    /** The weight gradient's @c dYᵀ , the pack of @c normalizedᵀ , the Float32 products before
+     *  their casts, and the widened @c d(normalized) this head adds onto. */
+    bf16r1_tensor_arena_t transposed_grad_ {};
     b8r1_tensor_arena_t packed_input_ {};
     f32r1_tensor_arena_t products_ {}, widened_grad_ {};
 };

@@ -24,7 +24,7 @@
 #include <memory>           // `std::unique_ptr`
 #include <new>              // `std::nothrow`
 #include <string_view>      // `std::string_view`
-#include <type_traits>      // `std::is_pointer_v`, `std::remove_pointer_t`
+#include <type_traits>      // `std::is_pointer_v`, `std::remove_pointer_t`, `std::underlying_type_t`
 #include <utility>          // `std::move`
 #include <variant>          // `std::variant`
 #include <vector>           // `std::vector`
@@ -35,11 +35,14 @@
 
 #include "uform/uform.h" // every argument structure a call copies
 
-/** What @c uform_executor_t owns: nothing, as each call runs on its caller. */
+/** What @c uform_executor_t owns: no threads, as each call runs on its caller. */
 struct uform_executor_handle_t {
 
     /** Closed by @c uform_executor_close , after which its calls and new arenas refuse. */
     ashvardanian::forkunion::lifetime_t lifetime;
+
+    /** The ceiling on the scratch of one call, zero for none. */
+    std::size_t scratch_limit = 0;
 };
 
 /** What @c uform_arena_t owns: one host buffer, rewound by every call and grown to
@@ -181,6 +184,13 @@ inline bool reject_if(bool is_wrong, uform_status_t status, char const* message,
     return true;
 }
 
+/** Refuses a @p completion the enum never names, read as its C caller stored it. */
+inline bool reject_completion(uform_completion_t const& completion, uform_outcome_t* outcome) {
+    auto const stored = std::bit_cast<std::underlying_type_t<uform_completion_t>>(completion);
+    return reject_if(stored != uform_completion_blocking_k && stored != uform_completion_deferred_k,
+                     uform_status_invalid_argument_k, "The completion names no value", outcome);
+}
+
 /** The copied arguments of every verb that names an executor and a completion. */
 using call_arguments_t = std::variant<                                                            //
     uform_model_load_ram_t, uform_model_load_ram_buffer_t, uform_model_load_vram_t,               //
@@ -208,6 +218,9 @@ struct call_t {
 /** Runs @p call on the calling thread, listed while it runs so a free of a handle it names waits,
  *  or finishes @p outcome contended while another call holds its executor. */
 void run_holding(call_t call, uform_outcome_t* outcome);
+
+/** The scratch ceiling of the executor the call whose outcome is @p call holds, zero for none. */
+std::size_t scratch_limit_of(uform_outcome_t const* call);
 
 /** Returns once no running call names @p handle. */
 void wait_for_calls_using(void const* handle);

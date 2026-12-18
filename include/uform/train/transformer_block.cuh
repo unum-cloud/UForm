@@ -263,13 +263,6 @@ struct transformer_scratch_t {
      *  NumKong's 16-byte stride rule for any token count. */
     bf16r1_tensor_arena_t transposed_grad {};
 
-    /** BFloat16 @b [max(hidden,ffn),tokens] @c Xᵀ with token rows padded to 8. */
-    bf16r1_tensor_arena_t transposed_input {};
-
-    /** BFloat16 @b [max(3·hidden,2·ffn)·hidden] the one weight @c pack_weights transposes
-     *  at a time. */
-    bf16r1_tensor_arena_t transposed_weight {};
-
     /** @b [tokens,3·hidden] the backward's Q|K|V gradient, narrowed from @ref qkv_grad . */
     bf16r2_tensor_arena_t packed_qkv {};
 

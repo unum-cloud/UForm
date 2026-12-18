@@ -67,6 +67,7 @@ static util::gpu_numerics_t gpu_numerics_of() noexcept {
     util::gpu_numerics_t numerics;
     numerics.pack_size_bf16 = products_kit_t::pack_size_bf16;
     numerics.pack_bf16 = products_kit_t::pack_bf16;
+    numerics.pack_transposed_bf16 = products_kit_t::pack_transposed_bf16;
     numerics.multiply_bf16 = products_kit_t::multiply_bf16;
     numerics.multiply_workspace_bf16 = products_kit_t::multiply_workspace_bf16;
     numerics.symmetric_bf16 = products_kit_t::symmetric_bf16;

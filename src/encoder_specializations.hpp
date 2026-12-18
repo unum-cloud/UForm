@@ -12,7 +12,6 @@
  */
 #pragma once
 
-#include <new>         // `std::nothrow`
 #include <type_traits> // `std::is_same_v`
 
 #include "uform/encoder/ram_kits.hpp"   // `products_ladder`, `attention_ladder`, `elementwise_ladder`
@@ -72,12 +71,15 @@ struct ram_bodies {
                                         fu::pool_t&) noexcept {
         auto [tower, status] = tower_type_::make(checkpoint, geometry, precision);
         if (!status) return util::expected<void*>::fail(std::move(status));
-        tower_type_* const handle = new (std::nothrow) tower_type_(std::move(tower));
+        util::allocated_pointer<tower_type_, st::default_allocator_t> handle = util::allocate_unique<tower_type_>(
+            st::default_allocator_t {}, std::move(tower));
         if (!handle) return util::expected<void*>::fail(util::status_code_t::out_of_memory_k, "No room for the tower");
-        return util::expected<void*> {handle};
+        return util::expected<void*> {handle.release()};
     }
 
-    static void destroy(void* tower) noexcept { delete static_cast<tower_type_*>(tower); }
+    static void destroy(void* tower) noexcept {
+        util::allocated_pointer<tower_type_, st::default_allocator_t> {static_cast<tower_type_*>(tower)}.reset();
+    }
 
     static util::expected<std::size_t> scratch_bytes(void const* tower, std::size_t tokens, std::size_t segments,
                                                      fu::pool_t& pool) noexcept {
@@ -106,12 +108,15 @@ struct vram_bodies {
                                                "Tower memory setup failed: no device allocator");
         auto [tower, status] = tower_type_::make(checkpoint, geometry, precision, policy, stream);
         if (!status) return util::expected<void*>::fail(std::move(status));
-        tower_type_* const handle = new (std::nothrow) tower_type_(std::move(tower));
+        util::allocated_pointer<tower_type_, st::default_allocator_t> handle = util::allocate_unique<tower_type_>(
+            st::default_allocator_t {}, std::move(tower));
         if (!handle) return util::expected<void*>::fail(util::status_code_t::out_of_memory_k, "No room for the tower");
-        return util::expected<void*> {handle};
+        return util::expected<void*> {handle.release()};
     }
 
-    static void destroy(void* tower) noexcept { delete static_cast<tower_type_*>(tower); }
+    static void destroy(void* tower) noexcept {
+        util::allocated_pointer<tower_type_, st::default_allocator_t> {static_cast<tower_type_*>(tower)}.reset();
+    }
 
     static util::expected<std::size_t> scratch_bytes(void const* tower, std::size_t tokens, std::size_t segments,
                                                      stream_t&) noexcept {

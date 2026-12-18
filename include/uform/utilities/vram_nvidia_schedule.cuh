@@ -182,6 +182,14 @@ template <typename value_type_>
     return {};
 }
 
+/** Stage @p bytes from pageable @p source at @p target for non-blocking streams to read: the
+ *  synchronous @c cuMemcpyHtoD runs on the legacy stream, which those streams never wait on, and
+ *  may return before its DMA lands, so this drains the legacy stream too. */
+inline CUresult upload_to_device(CUdeviceptr target, void const* source, std::size_t bytes) noexcept {
+    CUresult const copied = cuMemcpyHtoD(target, source, bytes);
+    return copied == CUDA_SUCCESS ? cuStreamSynchronize(CU_STREAM_LEGACY) : copied;
+}
+
 /** Enqueue zeroing every scalar of the contiguous device @p destination on @p stream — the typed
  *  spelling of @c cuMemsetD8Async . A strided @p destination is a loud failure. */
 template <typename value_type_, std::size_t rank_>
@@ -277,6 +285,7 @@ using each_swiglu_bf16_kernel_t = nk_status_t (*)(nk_bf16_t const* gate, nk_bf16
 struct gpu_numerics_t {
     nk_dots_pack_size_punned_t pack_size_bf16 = nullptr;
     dots_pack_bf16_kernel_t pack_bf16 = nullptr;
+    dots_pack_bf16_kernel_t pack_transposed_bf16 = nullptr;
     dots_packed_bf16_kernel_t multiply_bf16 = nullptr;
     nk_dots_packed_workspace_punned_t multiply_workspace_bf16 = nullptr;
     dots_symmetric_bf16_kernel_t symmetric_bf16 = nullptr;
@@ -426,21 +435,23 @@ __global__ void transpose_bf16_kernel(bf16r2_view_t source, bf16r2_span_t destin
 [[nodiscard]] expected_t pack_bf16(bf16r2_view_t b, b8r1_span_t packed, gpu_numerics_t const& numerics,
                                    executor_stream_t& stream) noexcept;
 
+/** Enqueue NumKong's pack of the @b [columns,depth] B operand whose transpose @p b_transposed
+ *  holds, read row-major as @b [depth,columns] , into @p packed : the bytes @ref pack_bf16 writes
+ *  for B itself, without staging B. */
+[[nodiscard]] expected_t pack_transposed_bf16(bf16r2_view_t b_transposed, b8r1_span_t packed,
+                                              gpu_numerics_t const& numerics, executor_stream_t& stream) noexcept;
+
 /** Enqueue the Float32 product @c c=a · Bᵀ against @p packed_b , the pack of a
  *  @b [columns,depth] B with @c columns=c.extent(1) and @c depth=a.extent(1) . NumKong
  *  products replay bit-identically. */
 [[nodiscard]] expected_t multiply_bf16(bf16r2_view_t a, b8r1_view_t packed_b, f32r2_span_t c,
                                        gpu_numerics_t const& numerics, executor_stream_t& stream) noexcept;
 
-/**
- *  @brief Pack @p weight @b [outputs,inputs] as the B operand of its forward product into @p packed , and its
- *      transpose, staged in @p transposed with rows padded to 8 for NumKong's 16-byte stride rule, as that of its
- *      data gradient into @p packed_transposed . Call once per optimizer step, after the weights change.
- *  @param[in] transposed At least @c inputs · round_up(outputs,8) scalars of scratch.
- */
-[[nodiscard]] expected_t pack_weight_bf16(bf16r2_view_t weight, bf16r1_span_t transposed, b8r1_span_t packed,
-                                          b8r1_span_t packed_transposed, gpu_numerics_t const& numerics,
-                                          executor_stream_t& stream) noexcept;
+/** Pack @p weight @b [outputs,inputs] as the B operand of its forward product into @p packed , and
+ *  its transpose as that of its data gradient into @p packed_transposed . Call once per optimizer
+ *  step, after the weights change. */
+[[nodiscard]] expected_t pack_weight_bf16(bf16r2_view_t weight, b8r1_span_t packed, b8r1_span_t packed_transposed,
+                                          gpu_numerics_t const& numerics, executor_stream_t& stream) noexcept;
 
 /** The workspace bytes @ref weight_gradient_bf16 runs fastest with for a @b [outputs,inputs] weight
  *  over @p tokens under @p numerics on @p stream 's device, where NumKong splits the token depth
@@ -451,14 +462,13 @@ __global__ void transpose_bf16_kernel(bf16r2_view_t source, bf16r2_span_t destin
                                                                          executor_stream_t const& stream) noexcept;
 
 /**
- *  @brief One weight gradient @c dW=dYᵀ · X : transposes @p output_grad and @p input with token
- *      rows padded to 8, since NumKong reads A row-major and packs B row-major, multiplies @c dYᵀ
- *      by the packed @c Xᵀ , and narrows the Float32 product into @p weight_grad .
+ *  @brief One weight gradient @c dW=dYᵀ · X : transposes @p output_grad with token rows padded
+ *      to 8, since NumKong reads A row-major, packs @c Xᵀ straight from @p input , multiplies
+ *      @c dYᵀ by it, and narrows the Float32 product into @p weight_grad .
  *  @param[in] output_grad @b [tokens,outputs] the product's BFloat16 output gradient.
  *  @param[in] input @b [tokens,inputs] the product's forward A operand.
  *  @param[out] weight_grad @b [outputs,inputs] the contiguous BFloat16 weight gradient.
- *  @param[in] transposed_grad,transposed_input At least @c outputs·round_up(tokens,8) and
- *      @c inputs·round_up(tokens,8) scalars of scratch.
+ *  @param[in] transposed_grad At least <tt>outputs × round_up(tokens,8)</tt> scalars of scratch.
  *  @param[in] packed_input At least @ref pack_bytes_bf16 of @c [inputs,tokens] .
  *  @param[in] product At least @c outputs · inputs Float32 scalars of scratch.
  *  @param[in] workspace At least @ref weight_gradient_workspace_bytes_bf16 , or empty for
@@ -466,8 +476,8 @@ __global__ void transpose_bf16_kernel(bf16r2_view_t source, bf16r2_span_t destin
  *  @param[in,out] stream The stream every launch enqueues on.
  */
 [[nodiscard]] expected_t weight_gradient_bf16(bf16r2_view_t output_grad, bf16r2_view_t input, bf16r2_span_t weight_grad,
-                                              bf16r1_span_t transposed_grad, bf16r1_span_t transposed_input,
-                                              b8r1_span_t packed_input, f32r1_span_t product, b8r1_span_t workspace,
+                                              bf16r1_span_t transposed_grad, b8r1_span_t packed_input,
+                                              f32r1_span_t product, b8r1_span_t workspace,
                                               gpu_numerics_t const& numerics, executor_stream_t& stream) noexcept;
 
 /**

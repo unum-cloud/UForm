@@ -17,6 +17,7 @@ if (UFORM_BUILD_TEST)
     target_link_libraries(uform_test_cpp PRIVATE uform::cpp uform_static fmt::fmt uform_warnings uform_sanitizers)
     add_test(NAME uform_test_cpp COMMAND uform_test_cpp --checkpoint "${PROJECT_BINARY_DIR}/tiny.safetensors")
     set_tests_properties(uform_test_cpp PROPERTIES FIXTURES_REQUIRED uform_tiny_checkpoint)
+    add_dependencies(uform_test_cpp uform_tiny_checkpoint)
 endif ()
 
 # The same test against the stand-in, which builds without the engine, so an SDK header reaching past `c/` fails to

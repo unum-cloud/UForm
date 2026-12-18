@@ -804,7 +804,7 @@ static void test_adafactor_small_steps(device_t& device) {
     if (!expect_true(download_widened_({matrix.weights.data(), rows * columns}, staging, matrix.host_weights),
                      "weights readback failed"))
         return;
-    auto const [moments, reduce_status] = nk::reduce_moments<nk::f64_t>(matrix.host_weights);
+    auto const [moments, reduce_status] = nk::moments<nk::f64_t>(matrix.host_weights);
     if (!expect_true(nk::succeeded(reduce_status), "weights moments: {}", nk::status_name(reduce_status))) return;
     util::f64_t const mean_step = 1.0 - moments.sum.raw() / static_cast<util::f64_t>(rows * columns);
     // Each scalar moves by 2^-8 with probability 1/4, so the mean of 16384 has a
@@ -1126,7 +1126,10 @@ static void test_block_host_replay(device_t& device) {
         token_coordinates[token, 1] = static_cast<util::i16_t>(position / 7 % 5);
         token_coordinates[token, 2] = static_cast<util::i16_t>(position % 3);
     }
-    if (!expect_true(nk::cast<nk::f32_t, nk::f64_t>(input, widened_input) == nk::status_t::success_k,
+    auto const [narrow_input, narrow_status] = nk::view_of<nk::f32_t>(input);
+    auto [wide_input, wide_status] = nk::span_of<nk::f64_t>(widened_input);
+    if (!expect_true(nk::succeeded(narrow_status) && nk::succeeded(wide_status) &&
+                         nk::succeeded(nk::cast(narrow_input, wide_input)),
                      "input widening failed"))
         return;
     util::f32_t* const device_input = arena.allocate_object<util::f32_t>(tokens * hidden);

@@ -517,8 +517,7 @@ util::expected<contrastive_tokens_t> contrastive_tokens_t::make(util::gpu_arena_
         util::allocate_uninitialized(loss.document_of_segment_, {segments}, u32_alloc) &&
         util::allocate_uninitialized(loss.live_queries_, {1}, f32_alloc) &&
         util::allocate_uninitialized(loss.overflow_, {1}, u32_alloc) &&
-        util::allocate_uninitialized(loss.query_tile_transposed_, {width, queries}, bf16_alloc) &&
-        util::allocate_uninitialized(loss.document_tile_transposed_, {width, document_rows}, bf16_alloc) &&
+        util::allocate_uninitialized(loss.query_tile_staged_, {queries, width}, bf16_alloc) &&
         util::allocate_uninitialized(loss.maxima_, {config.gpu_subgraphs_per_step, queries, documents}, f32_alloc) &&
         util::allocate_uninitialized(loss.band_products_, {queries, band}, f32_alloc) &&
         util::allocate_uninitialized(loss.band_grad_, {queries, band}, bf16_alloc) &&
@@ -580,15 +579,14 @@ util::expected_t contrastive_tokens_t::stage(util::bf16r2_view_t token_vectors, 
                                      dim3 {config_.document_tokens_per_gpu, 1u, 1u}, block_shape, stream, token_vectors,
                                      token_offsets, document_offsets_.view(), document_segments_.view(),
                                      document_tile_.span(), document_of_row_.span());
-    if (staged) staged = util::transpose_bf16(document_tile_.view(), document_tile_transposed_.span(), stream);
-    for (std::size_t band_index = 0; staged && band_index != bands_(); ++band_index) {
-        auto const rows = nk::range(band_index * band, (band_index + 1u) * band);
-        staged = util::pack_bf16(document_tile_[rows, nk::slice],
-                                 packed_band_(packed_documents_, band_pack_bytes_, band_index), numerics_, stream);
+    for (std::size_t band_index = 0, first = 0; staged && band_index != bands_(); ++band_index, first += band) {
+        util::bf16r2_view_t const band_tile = document_tile_[nk::range(first, first + band), nk::slice];
+        staged = util::pack_bf16(band_tile, packed_band_(packed_documents_, band_pack_bytes_, band_index), numerics_,
+                                 stream);
         if (staged)
-            staged = util::pack_bf16(
-                document_tile_transposed_[nk::all, rows, nk::slice],
-                packed_band_(packed_documents_transposed_, band_pack_transposed_bytes_, band_index), numerics_, stream);
+            staged = util::pack_transposed_bf16(
+                band_tile, packed_band_(packed_documents_transposed_, band_pack_transposed_bytes_, band_index),
+                numerics_, stream);
     }
     if (staged) staged = util::zero_async(document_grad_.span(), stream);
     return staged;
@@ -607,9 +605,8 @@ util::expected_t contrastive_tokens_t::score(std::size_t subgraph_index, gpu_que
                                    std::size_t {config_.query_tokens_per_gpu},
                                    std::size_t {util::kernel_block_size_default_k / util::warp_size_k})),
                                1u, 1u};
-    // NumKong reads only its stream's device, so a peer's query tile stages in local scratch.
-    util::bf16r2_span_t const query_vectors {query_tile_transposed_.data(), config_.query_tokens_per_gpu,
-                                             config_.width};
+    // The tile is every band's A operand, so a peer's tile crosses the link once, not per band.
+    util::bf16r2_span_t const query_vectors = query_tile_staged_.span();
     util::expected_t staged = util::copy_device_to_device(subgraph.query_vectors.flatten<1>(),
                                                           query_vectors.flatten<1>(), stream);
     if (staged) staged = util::zero_async(raw_scores, stream);
@@ -637,13 +634,12 @@ util::expected_t contrastive_tokens_t::force(std::size_t subgraph_index, gpu_que
     dim3 const row_warps_grid {static_cast<util::u32_t>(util::divide_round_up(
                                    queries, std::size_t {util::kernel_block_size_default_k / util::warp_size_k})),
                                1u, 1u};
-    util::bf16r2_span_t const query_vectors {query_tile_transposed_.data(), queries, width};
-    util::expected_t staged = util::transpose_bf16(subgraph.query_vectors, query_tile_transposed_.span(), stream);
+    // The tile is every band's A operand, so a peer's tile crosses the link once, not per band.
+    util::bf16r2_span_t const query_vectors = query_tile_staged_.span();
+    util::expected_t staged = util::copy_device_to_device(subgraph.query_vectors.flatten<1>(),
+                                                          query_vectors.flatten<1>(), stream);
     if (staged)
-        staged = util::pack_bf16(query_tile_transposed_.view(), packed_queries_transposed_.span(), numerics_, stream);
-    // Once packed, the transpose scratch holds the local copy of a peer's query tile.
-    if (staged)
-        staged = util::copy_device_to_device(subgraph.query_vectors.flatten<1>(), query_vectors.flatten<1>(), stream);
+        staged = util::pack_transposed_bf16(query_vectors, packed_queries_transposed_.span(), numerics_, stream);
     if (staged) staged = util::zero_async(query_grad, stream);
     for (std::size_t band_index = 0; staged && band_index != bands_(); ++band_index) {
         staged = util::multiply_bf16(query_vectors, packed_band_(packed_documents_, band_pack_bytes_, band_index),

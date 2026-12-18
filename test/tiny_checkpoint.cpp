@@ -28,6 +28,9 @@
 
 /** The tower's geometry, every value spelled as the metadata spells it. */
 static constexpr std::size_t hidden_k = 256, depth_k = 2, ffn_expansion_k = 2, patch_side_k = 8, tube_frames_k = 2;
+
+/** A row narrower than the rotary grid, which spans the last tube's frame as training writes it. */
+static constexpr std::size_t columns_k = 256, context_k = (columns_k - 1) * tube_frames_k + 1;
 static constexpr std::size_t image_channels_k = 4, video_channels_k = 3, chunk_samples_k = 256, token_width_k = 32;
 
 /** The byte vocabulary of the text entry: 256 byte values, then the mask and padding tokens. */
@@ -80,19 +83,20 @@ static std::vector<tensor_plan_t> plan_tensors() {
 /** The geometry keys training writes at save, in the order the reader documents them. */
 static std::string metadata_json() {
     return fmt::format(
-        "\"__metadata__\":{{\"step\":\"0\",\"depth\":\"{depth}\",\"hidden\":\"{hidden}\","                   //
-        "\"ffn_expansion\":\"{ffn_expansion}\",\"head_width\":\"128\",\"rms_epsilon\":\"1e-06\","            //
-        "\"rope_temporal\":\"64\",\"rope_height\":\"32\",\"rope_width\":\"32\",\"rope_base\":\"10000\","     //
-        "\"context\":\"512\",\"image_patch_side\":\"{patch_side}\",\"image_channels\":\"{image_channels}\"," //
-        "\"image_pixel_mean\":\"0.485,0.456,0.406,0\",\"image_pixel_std\":\"0.229,0.224,0.225,1\","          //
-        "\"video_patch_side\":\"{patch_side}\",\"video_tube_frames\":\"{tube_frames}\","                     //
-        "\"video_frame_stride\":\"1\",\"video_channels\":\"{video_channels}\","                              //
-        "\"video_pixel_mean\":\"0.485,0.456,0.406\",\"video_pixel_std\":\"0.229,0.224,0.225\","              //
+        "\"__metadata__\":{{\"step\":\"0\",\"depth\":\"{depth}\",\"hidden\":\"{hidden}\","               //
+        "\"ffn_expansion\":\"{ffn_expansion}\",\"head_width\":\"128\",\"rms_epsilon\":\"1e-06\","        //
+        "\"rope_temporal\":\"64\",\"rope_height\":\"32\",\"rope_width\":\"32\",\"rope_base\":\"10000\"," //
+        "\"context\":\"{context}\",\"columns\":\"{columns}\",\"image_patch_side\":\"{patch_side}\","     //
+        "\"image_channels\":\"{image_channels}\","                                                       //
+        "\"image_pixel_mean\":\"0.485,0.456,0.406,0\",\"image_pixel_std\":\"0.229,0.224,0.225,1\","      //
+        "\"video_patch_side\":\"{patch_side}\",\"video_tube_frames\":\"{tube_frames}\","                 //
+        "\"video_frame_stride\":\"0\",\"video_channels\":\"{video_channels}\","                          //
+        "\"video_pixel_mean\":\"0.485,0.456,0.406\",\"video_pixel_std\":\"0.229,0.224,0.225\","          //
         "\"audio_chunk_samples\":\"{chunk_samples}\",\"audio_sample_rate\":\"16000\"}}",
-        fmt::arg("depth", depth_k), fmt::arg("hidden", hidden_k), fmt::arg("ffn_expansion", ffn_expansion_k),
-        fmt::arg("patch_side", patch_side_k), fmt::arg("image_channels", image_channels_k),
-        fmt::arg("tube_frames", tube_frames_k), fmt::arg("video_channels", video_channels_k),
-        fmt::arg("chunk_samples", chunk_samples_k));
+        fmt::arg("context", context_k), fmt::arg("columns", columns_k), fmt::arg("depth", depth_k),
+        fmt::arg("hidden", hidden_k), fmt::arg("ffn_expansion", ffn_expansion_k), fmt::arg("patch_side", patch_side_k),
+        fmt::arg("image_channels", image_channels_k), fmt::arg("tube_frames", tube_frames_k),
+        fmt::arg("video_channels", video_channels_k), fmt::arg("chunk_samples", chunk_samples_k));
 }
 
 int main(int argc, char** argv) {
