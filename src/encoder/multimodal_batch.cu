@@ -10,6 +10,8 @@
  *  re-derives its routes in-register from the keyed bijection, so the mixer owns no memory at all;
  *  the coordinate adapter is equally a pure enqueue.
  */
+#include <cuda/atomic> // `cuda::atomic_ref` — the bag cells and first segments every thread folds into
+
 #include "uform/encoder/multimodal_batch.cuh"
 
 namespace ue = unum::uform::encoder;
@@ -183,6 +185,38 @@ enum class run_side_t : bool { outside_k, inside_k };
     return end;
 }
 
+/** What a mix dropped: segments, the bags they formed, and the cells those bags would take. */
+struct routing_drops_t_ {
+    util::u32_t segments = 0, bags = 0, cells = 0;
+};
+
+/**
+ *  @brief Every source bag's cells, its media at their row-aligned cells and its texts at their
+ *      length, and its first segment, from one pass over each source's segments.
+ *
+ *  __grid_size__ @c [sources,1,1] ; CTA @c g reads source @c g ; no dynamic shared memory.
+ */
+template <typename sources_type_>
+static __global__ void batch_bag_cells_kernel_(__grid_constant__ sources_type_ const sources,
+                                               util::u32r2_span_t bag_cells, util::u32r2_span_t bag_first,
+                                               util::u32_t segments_per_gpu, util::u32_t columns_per_row) {
+    util::u32_t const gpu = blockIdx.x;
+    if (gpu >= sources.count) return;
+    batch_source_t_ const peer = sources[gpu];
+    for (util::u32_t bag = threadIdx.x; bag < bag_cells.extent(1); bag += blockDim.x)
+        bag_cells[gpu, bag] = 0u, bag_first[gpu, bag] = segments_per_gpu;
+    __syncthreads();
+    for (util::u32_t segment = threadIdx.x; segment < segments_per_gpu; segment += blockDim.x) {
+        util::u32_t const length = peer.segment_lengths[segment], bag = peer.segment_bag[segment];
+        if (length == 0u || bag >= bag_cells.extent(1)) continue;
+        util::u32_t const media = media_cells(peer.segment_modality[segment], columns_per_row);
+        cuda::atomic_ref<util::u32_t, cuda::thread_scope_device> {bag_cells[gpu, bag]}.fetch_add(
+            media != 0u ? media : length, cuda::std::memory_order_relaxed);
+        cuda::atomic_ref<util::u32_t, cuda::thread_scope_device> {bag_first[gpu, bag]}.fetch_min(
+            segment, cuda::std::memory_order_relaxed);
+    }
+}
+
 /**
  *  @brief Write the mixed batch's geometry: one warp walks the destinations serially, as the repack
  *      cursor is a strict scan, and searches each source bag's run 32 segments at a time.
@@ -192,28 +226,30 @@ enum class run_side_t : bool { outside_k, inside_k };
  *  permutation, and identical on every GPU so routing needs no exchange), records every mixed
  *  segment's world source into @p mixed_sources for the gather pass, and jumps the cursor past any
  *  row boundary a segment would cross. The routing granularity is the segment when
- *  @p max_bags_per_gpu is zero and the @b bag otherwise, over a world axis of @c max_bags · world
- *  bags: a source bag's live segments (the contiguous run tagged with its index) land together,
- *  its anchors in a trailing band after every other role's segments, and @p mixed_bags renumbers
- *  them to the destination-local bag. A bag that would overflow the destination rectangle or the
- *  segment table is dropped @b whole — never split — so a surviving bag is always intact; the
- *  packer's budgets make any drop a bug, not a case. Answers how many live segments found no room,
- *  every lane alike.
+ *  @p max_bags_per_gpu is zero and the @b bag otherwise, over a world axis of every source's bags,
+ *  of whose cells every destination takes an even share from @p bag_cells : a source bag's live
+ *  segments (the run, or in a mixed batch the two runs, tagged with its index and starting at its
+ *  @p bag_first ) land together, its texts in a trailing band after every media segment, and
+ *  @p mixed_bags renumbers the landed bags densely in walk order. A bag that would overflow the
+ *  destination rectangle or the segment table is dropped @b whole — never split — so a surviving
+ *  bag is always intact. Answers what found no room, every lane alike.
  *
  *  Empty @p mixed_offsets and @p mixed_bags route a destination for its lengths and sources
  *  alone, the way @ref batch_world_geometry_kernel_ derives every other GPU's mix, which lands
  *  nowhere and reports no drop.
  */
 template <typename sources_type_>
-static __device__ __forceinline__ util::u32_t route_destination_(
-    sources_type_ const& sources, util::u32r1_span_t mixed_offsets, util::u32r1_span_t mixed_lengths,
-    util::u32r1_span_t mixed_sources, util::u32r1_span_t mixed_bags, util::u32_t member_index,
-    util::data_epoch_t data_epoch, util::u64_t seed, util::u32_t segments_per_gpu, util::u32_t rows_per_gpu,
-    util::u32_t columns_per_row, util::u32_t max_bags_per_gpu) noexcept {
+static __device__ __forceinline__ routing_drops_t_ route_destination_( //
+    sources_type_ const& sources, util::u32r2_view_t bag_cells, util::u32r2_view_t bag_first,
+    util::u32r1_span_t mixed_offsets, util::u32r1_span_t mixed_lengths, util::u32r1_span_t mixed_sources,
+    util::u32r1_span_t mixed_bags, util::u32_t member_index, util::data_epoch_t data_epoch, util::u64_t seed,
+    util::u32_t segments_per_gpu, util::u32_t rows_per_gpu, util::u32_t columns_per_row,
+    util::u32_t max_bags_per_gpu) noexcept {
     bool const lands = !mixed_offsets.empty();
     bool const leader = threadIdx.x % util::warp_size_k == 0u; // every lane walks the same cursor, one stores it
     util::u32_t const capacity = rows_per_gpu * columns_per_row;
-    util::u32_t cursor = 0, dropped = 0;
+    util::u32_t cursor = 0;
+    routing_drops_t_ dropped;
 
     if (max_bags_per_gpu == 0u) {
         // Per-segment routing — the masked pipeline's degenerate case: one segment per bag, the
@@ -227,7 +263,7 @@ static __device__ __forceinline__ util::u32_t route_destination_(
             cursor = row_aligned_cursor_(cursor, columns, peer.segment_modality[source % segments_per_gpu],
                                          columns_per_row);
             if (!lands && cursor + columns > capacity) columns = 0; // the world pass drops silently
-            if (cursor + columns > capacity) ++dropped, columns = 0;
+            if (cursor + columns > capacity) ++dropped.segments, ++dropped.bags, dropped.cells += columns, columns = 0;
             if (leader) {
                 if (lands) mixed_offsets[segment] = cursor;
                 mixed_lengths[segment] = columns;
@@ -239,41 +275,65 @@ static __device__ __forceinline__ util::u32_t route_destination_(
         return dropped;
     }
 
-    // Bag-cohesive routing: the destination walks its bag budget, each drawing one world bag;
-    // the source bag's live segments are the contiguous run tagged with its index in the peer's bag
-    // column, so the walk finds the run's start once and consumes it to its boundary — a tag that
-    // breaks contiguity simply ends the run instead of being gathered from afar. The anchors land
-    // in a trailing band after every other role, the loader's own layout, so a caption never
-    // strands a row beside full-row media. The walk runs twice with the same decisions: the first
-    // sizes the leading band, the second writes both, each band ascending.
-    std::size_t const world_bags = static_cast<std::size_t>(max_bags_per_gpu) * sources.count;
+    // Bag-cohesive routing: the destination walks its bag budget, each drawing one world bag; the
+    // source bag's live segments are the contiguous run tagged with its index in the peer's bag
+    // column, or two runs in a mixed batch, its media and then its texts, so a mixed batch mixes
+    // again. The walk finds each run's start once and consumes it to its boundary. Texts land in a
+    // trailing band after the media, so no caption or text pair strands a row between media items.
+    // The walk runs twice with the same decisions: the first sizes the leading band, the second
+    // writes both, each band ascending. Each destination takes an even share of the world's cells,
+    // so empty bags and whole-row media move no window.
+    util::u64_t total_cells = 0;
+    for (util::u32_t gpu = 0; gpu != sources.count; ++gpu) {
+        util::u64_t lane_cells = 0;
+        for (util::u32_t bag = threadIdx.x % util::warp_size_k; bag < max_bags_per_gpu; bag += util::warp_size_k)
+            lane_cells += bag_cells[gpu, bag];
+        for (util::u32_t offset = util::warp_size_k / 2u; offset != 0u; offset /= 2u)
+            lane_cells += __shfl_xor_sync(0xFFFFFFFFu, lane_cells, offset);
+        total_cells += lane_cells;
+    }
+    std::size_t const world_bags = std::size_t {max_bags_per_gpu} * sources.count;
+    util::u64_t const window_begin = total_cells * member_index / sources.count;
+    util::u64_t const window_end = total_cells * (member_index + 1u) / sources.count;
     util::u32_t lead_cursor = 0, trail_cursor = 0, lead_segments = 0, trail_segments = 0, trail_begin = 0;
-    for (util::u32_t pass = 0; pass != 2u; ++pass) {
+    auto const walk = [&](util::u32_t pass) {
         bool const writes = pass == 1u;
-        trail_begin = writes ? static_cast<util::u32_t>(util::divide_round_up(lead_cursor, columns_per_row)) *
-                                   columns_per_row
-                             : 0u;
         util::u32_t const lead_total = lead_segments;
+        util::u32_t landed_bags = 0;
+        util::u64_t walked_cells = 0;
         lead_cursor = trail_cursor = lead_segments = trail_segments = 0;
-        for (util::u32_t bag = 0; bag != max_bags_per_gpu; ++bag) {
-            std::size_t const destination_bag = static_cast<std::size_t>(member_index) * max_bags_per_gpu + bag;
-            std::size_t const source_bag_world = util::epoch_permutation(seed, data_epoch, destination_bag, world_bags);
-            batch_source_t_ const peer = sources[static_cast<util::u32_t>(source_bag_world / max_bags_per_gpu)];
+        for (std::size_t world_rank = 0; world_rank != world_bags && walked_cells < window_end; ++world_rank) {
+            std::size_t const source_bag_world = util::epoch_permutation(seed, data_epoch, world_rank, world_bags);
+            util::u32_t const source_gpu = static_cast<util::u32_t>(source_bag_world / max_bags_per_gpu);
             util::u32_t const source_bag = static_cast<util::u32_t>(source_bag_world % max_bags_per_gpu);
-            util::u32_t const source_gpu_base = static_cast<util::u32_t>(source_bag_world / max_bags_per_gpu) *
-                                                segments_per_gpu;
+            batch_source_t_ const peer = sources[source_gpu];
+            util::u32_t const source_gpu_base = source_gpu * segments_per_gpu;
+            util::u32_t const cells = bag_cells[source_gpu, source_bag];
+            util::u64_t const bag_begin = walked_cells;
+            walked_cells += cells;
+            if (bag_begin < window_begin || cells == 0u) continue;
 
-            util::u32_t const run_begin = find_run_edge_(peer, source_bag, 0u, segments_per_gpu, run_side_t::inside_k);
-            util::u32_t const run_end = find_run_edge_(peer, source_bag, run_begin, segments_per_gpu,
-                                                       run_side_t::outside_k);
+            util::u32_t const first_begin = bag_first[source_gpu, source_bag];
+            util::u32_t const first_end = find_run_edge_(peer, source_bag, first_begin, segments_per_gpu,
+                                                         run_side_t::outside_k);
+            util::u32_t const second_begin = find_run_edge_(peer, source_bag, first_end, segments_per_gpu,
+                                                            run_side_t::inside_k);
+            util::u32_t const second_end = find_run_edge_(peer, source_bag, second_begin, segments_per_gpu,
+                                                          run_side_t::outside_k);
+            util::u32_t const first_segments = first_end - first_begin;
+            util::u32_t const run_segments = first_segments + second_end - second_begin;
+            auto const segment_at = [&](util::u32_t step) {
+                return step < first_segments ? first_begin + step : second_begin + (step - first_segments);
+            };
             auto const trails = [&](util::u32_t source_segment) {
-                return !peer.segment_role.empty() && peer.segment_role[source_segment] == segment_role_t::anchor_k;
+                return peer.segment_modality[source_segment] == modality_t::text_k;
             };
 
             // Trial placement first, then commit — a bag that cannot land whole lands not at all.
             util::u32_t lead_trial = lead_cursor, trail_trial = trail_cursor;
-            bool fits = lead_segments + trail_segments + (run_end - run_begin) <= segments_per_gpu;
-            for (util::u32_t source_segment = run_begin; source_segment != run_end && fits; ++source_segment) {
+            bool fits = lead_segments + trail_segments + run_segments <= segments_per_gpu;
+            for (util::u32_t step = 0; step != run_segments && fits; ++step) {
+                util::u32_t const source_segment = segment_at(step);
                 util::u32_t const columns = peer.segment_lengths[source_segment];
                 util::u32_t& trial = trails(source_segment) ? trail_trial : lead_trial;
                 trial = row_aligned_cursor_(trial, columns, peer.segment_modality[source_segment], columns_per_row) +
@@ -283,27 +343,31 @@ static __device__ __forceinline__ util::u32_t route_destination_(
                        rows_per_gpu;
             }
             if (!fits) {
-                if (writes && lands) dropped += run_end - run_begin;
+                if (writes && lands) dropped.segments += run_segments, ++dropped.bags, dropped.cells += cells;
                 continue;
             }
-            for (util::u32_t source_segment = run_begin; source_segment != run_end; ++source_segment) {
+            for (util::u32_t step = 0; step != run_segments; ++step) {
+                util::u32_t const source_segment = segment_at(step);
                 bool const trailing = trails(source_segment);
                 util::u32_t const columns = peer.segment_lengths[source_segment];
                 util::u32_t& cursor = trailing ? trail_cursor : lead_cursor;
                 cursor = row_aligned_cursor_(cursor, columns, peer.segment_modality[source_segment], columns_per_row);
                 util::u32_t const destination_segment = trailing ? lead_total + trail_segments : lead_segments;
-                if (writes && leader) {
-                    if (lands)
-                        mixed_offsets[destination_segment] = (trailing ? trail_begin : 0u) + cursor,
-                        mixed_bags[destination_segment] = bag;
-                    mixed_lengths[destination_segment] = columns;
+                if (writes && leader && lands)
+                    mixed_offsets[destination_segment] = (trailing ? trail_begin : 0u) + cursor,
+                    mixed_bags[destination_segment] = landed_bags;
+                if (writes && leader)
+                    mixed_lengths[destination_segment] = columns,
                     mixed_sources[destination_segment] = source_gpu_base + source_segment;
-                }
                 cursor += columns;
                 ++(trailing ? trail_segments : lead_segments);
             }
+            ++landed_bags;
         }
-    }
+    };
+    walk(0u);
+    trail_begin = static_cast<util::u32_t>(util::divide_round_up(lead_cursor, columns_per_row)) * columns_per_row;
+    walk(1u);
     if (!leader) return dropped;
     // The unclaimed tail is PAD: zero length, no source, and the
     // one-past-the-last-bag `end` sentinel.
@@ -326,6 +390,7 @@ static __device__ __forceinline__ util::u32_t route_destination_(
  */
 template <typename sources_type_>
 static __global__ void batch_geometry_kernel_(__grid_constant__ sources_type_ const sources,
+                                              util::u32r2_view_t bag_cells, util::u32r2_view_t bag_first,
                                               util::u32r1_span_t mixed_offsets, util::u32r1_span_t mixed_lengths,
                                               util::u32r1_span_t mixed_sources, util::u32r1_span_t mixed_bags,
                                               util::u32r1_view_t loaded_dropped, util::u32r1_span_t mixed_dropped,
@@ -333,10 +398,13 @@ static __global__ void batch_geometry_kernel_(__grid_constant__ sources_type_ co
                                               util::u32_t segments_per_gpu, util::u32_t rows_per_gpu,
                                               util::u32_t columns_per_row, util::u32_t max_bags_per_gpu) {
     if (blockIdx.x != 0u) return;
-    util::u32_t const dropped = route_destination_(sources, mixed_offsets, mixed_lengths, mixed_sources, mixed_bags,
-                                                   member_index, data_epoch, seed, segments_per_gpu, rows_per_gpu,
-                                                   columns_per_row, max_bags_per_gpu);
-    if (threadIdx.x == 0u) mixed_dropped[0] += loaded_dropped[0] + dropped;
+    routing_drops_t_ const dropped = route_destination_(
+        sources, bag_cells, bag_first, mixed_offsets, mixed_lengths, mixed_sources, mixed_bags, member_index,
+        data_epoch, seed, segments_per_gpu, rows_per_gpu, columns_per_row, max_bags_per_gpu);
+    if (threadIdx.x != 0u) return;
+    mixed_dropped[0] += loaded_dropped[0] + dropped.segments;
+    mixed_dropped[1] += loaded_dropped[1] + dropped.bags;
+    mixed_dropped[2] += loaded_dropped[2] + dropped.cells;
 }
 
 /**
@@ -349,15 +417,16 @@ static __global__ void batch_geometry_kernel_(__grid_constant__ sources_type_ co
  */
 template <typename sources_type_>
 static __global__ void batch_world_geometry_kernel_(__grid_constant__ sources_type_ const sources,
+                                                    util::u32r2_view_t bag_cells, util::u32r2_view_t bag_first,
                                                     util::u32r2_span_t world_lengths, util::u32r2_span_t world_sources,
                                                     util::data_epoch_t data_epoch, util::u64_t seed,
                                                     util::u32_t segments_per_gpu, util::u32_t rows_per_gpu,
                                                     util::u32_t columns_per_row, util::u32_t max_bags_per_gpu) {
     util::u32_t const gpu = blockIdx.x;
     if (gpu >= sources.count) return;
-    route_destination_(sources, util::u32r1_span_t {}, world_lengths[gpu, nk::slice], world_sources[gpu, nk::slice],
-                       util::u32r1_span_t {}, gpu, data_epoch, seed, segments_per_gpu, rows_per_gpu, columns_per_row,
-                       max_bags_per_gpu);
+    route_destination_(sources, bag_cells, bag_first, util::u32r1_span_t {}, world_lengths[gpu, nk::slice],
+                       world_sources[gpu, nk::slice], util::u32r1_span_t {}, gpu, data_epoch, seed, segments_per_gpu,
+                       rows_per_gpu, columns_per_row, max_bags_per_gpu);
 }
 
 /**
@@ -447,25 +516,31 @@ static __global__ void batch_gather_kernel_(__grid_constant__ sources_type_ cons
 }
 
 /**
- *  @brief The key of every world GPU's mixed segment, read from the segment's source batch once the
- *      world pass completed @p world_sources ; a PAD or sourceless segment is keyless.
+ *  @brief The key and modality of every world GPU's mixed segment, read from its source batch once
+ *      the world pass completed @p world_sources ; a PAD or sourceless segment reads as a text
+ *      segment with no key.
  *
  *  __grid_size__ @c [world_gpus,1,1] , threads stripe the segments; no dynamic shared memory.
  */
 template <typename sources_type_>
 static __global__ void batch_world_keys_kernel_(__grid_constant__ sources_type_ const sources,
                                                 util::u32r2_view_t world_lengths, util::u32r2_view_t world_sources,
-                                                util::u64r2_span_t world_keys, util::u32_t segments_per_gpu) {
+                                                util::u64r2_span_t world_keys,
+                                                nk::tensor_span<modality_t, 2> world_modalities,
+                                                util::u32_t segments_per_gpu) {
     util::u32_t const gpu = blockIdx.x;
     if (gpu >= sources.count) return;
     for (util::u32_t segment = threadIdx.x; segment < segments_per_gpu; segment += blockDim.x) {
         util::u32_t const source = world_sources[gpu, segment];
         util::u64_t key = 0u;
+        modality_t modality = modality_t::text_k;
         if (source != mixed_source_absent_k && world_lengths[gpu, segment] != 0u) {
             batch_source_t_ const peer = sources[source / segments_per_gpu];
             if (!peer.segment_key.empty()) key = peer.segment_key[source % segments_per_gpu];
+            if (!peer.segment_modality.empty()) modality = peer.segment_modality[source % segments_per_gpu];
         }
         world_keys[gpu, segment] = key;
+        world_modalities[gpu, segment] = modality;
     }
 }
 
@@ -597,6 +672,26 @@ static batch_source_t_ source_from_loaded_(multimodal_batch_on_gpu_t const& load
     return source;
 }
 
+/** Build the scatter target of a mixed batch; an absent modality leaves an empty span. */
+static batch_dest_t_ dest_from_mixed_(multimodal_batch_on_gpu_t& mixed) noexcept {
+    std::size_t const cells = mixed.tokens.numel();
+    batch_dest_t_ dest;
+    dest.tokens = mixed.tokens.flatten<1>();
+    dest.segment_modality = mixed.segment_modality.span();
+    dest.segment_role = mixed.segment_role.span();
+    dest.segment_prefix_length = mixed.segment_prefix_length.span();
+    dest.segment_key = mixed.segment_key.span();
+    dest.segment_side = mixed.segment_side.span();
+    dest.image_shapes = mixed.image_shapes.span();
+    dest.video_shapes = mixed.video_shapes.span();
+    dest.images = as_rows(mixed.images, cells);
+    dest.videos = as_rows(mixed.videos, cells);
+    dest.audio_samples = as_rows(mixed.audio_samples, cells);
+    dest.segment_choices = mixed.segment_choices.span();
+    dest.segment_choice_targets = mixed.segment_choice_targets.span();
+    return dest;
+}
+
 /** Every world GPU's packed batch in the multimem_domain's symmetric windows: world GPU @c domain ·
  *  members+member is block @c domain of that member's window. Resolved arithmetically in-kernel, so
  *  no table bounds the world; a dead modality's zero-byte region reads as null, exactly as the
@@ -690,55 +785,91 @@ static util::expected_t pack_batch_into_block_(multimodal_batch_on_gpu_t const& 
     return {};
 }
 
-/** Enqueue one member's mix over @p sources : the geometry pass, the gather into @p mixed , and the
- *  world pass into @p world_lengths and @p world_sources , whose own slice the gather reads. The
- *  geometry pass adds @p loaded_dropped , the member's own loaded drops, to the mixed batch's. */
+/** Enqueue one member's mix over @p sources : the bag table into @p bag_cells and @p bag_first ,
+ *  the geometry pass, the gather into @p mixed , and the world pass into @p world_lengths and
+ *  @p world_sources , whose own slice the gather reads. The geometry pass adds @p loaded_dropped ,
+ *  the member's own loaded drops, to the mixed batch's. */
 template <typename sources_type_>
-static util::expected_t mix_(sources_type_ const& sources, util::u32r1_view_t loaded_dropped,
-                             multimodal_batch_on_gpu_t& mixed, util::u32r2_span_t world_lengths,
-                             util::u32r2_span_t world_sources, util::u64r2_span_t world_keys,
+static util::expected_t mix_(sources_type_ const& sources, util::u32r2_span_t bag_cells, util::u32r2_span_t bag_first,
+                             util::u32r1_view_t loaded_dropped, multimodal_batch_on_gpu_t& mixed,
+                             util::u32r2_span_t world_lengths, util::u32r2_span_t world_sources,
+                             util::u64r2_span_t world_keys, nk::tensor_span<modality_t, 2> world_modalities,
                              util::u32_t gpu_index_in_colocated_domain, util::data_epoch_t data_epoch, util::u64_t seed,
                              multimodal_batch_shape_t const& shape, util::executor_stream_t& stream) noexcept {
     util::u32r1_span_t const mixed_sources = world_sources[gpu_index_in_colocated_domain, nk::slice];
-    // This member's mixed batch is the scatter target; an absent modality leaves an empty span.
-    std::size_t const cells = mixed.tokens.numel();
-    batch_dest_t_ dest;
-    dest.tokens = mixed.tokens.flatten<1>();
-    dest.segment_modality = mixed.segment_modality.span();
-    dest.segment_role = mixed.segment_role.span();
-    dest.segment_prefix_length = mixed.segment_prefix_length.span();
-    dest.segment_key = mixed.segment_key.span();
-    dest.segment_side = mixed.segment_side.span();
-    dest.image_shapes = mixed.image_shapes.span();
-    dest.video_shapes = mixed.video_shapes.span();
-    dest.images = as_rows(mixed.images, cells);
-    dest.videos = as_rows(mixed.videos, cells);
-    dest.audio_samples = as_rows(mixed.audio_samples, cells);
-    dest.segment_choices = mixed.segment_choices.span();
-    dest.segment_choice_targets = mixed.segment_choice_targets.span();
+    batch_dest_t_ const dest = dest_from_mixed_(mixed);
 
     util::u32r1_span_t const mixed_offsets = mixed.segment_offsets.span(), mixed_lengths = mixed.segment_lengths.span();
     util::u32r1_span_t const mixed_bags = mixed.segment_bag.span();
     dim3 const one_block {1u, 1u, 1u}, one_warp {util::warp_size_k, 1u, 1u};
     dim3 const block_shape {util::kernel_block_size_default_k, 1u, 1u};
     dim3 const segment_grid {shape.max_segments_per_gpu, 1u, 1u};
-    util::expected_t staged = util::launch_kernel(
-        &batch_geometry_kernel_<sources_type_>, one_block, one_warp, stream, sources, mixed_offsets, mixed_lengths,
-        mixed_sources, mixed_bags, loaded_dropped, mixed.dropped.span(), gpu_index_in_colocated_domain, data_epoch,
-        seed, shape.max_segments_per_gpu, shape.max_rows_per_gpu, shape.max_columns_per_row, shape.max_bags_per_gpu);
+    util::expected_t staged = util::launch_kernel(&batch_bag_cells_kernel_<sources_type_>, dim3 {sources.count, 1u, 1u},
+                                                  block_shape, stream, sources, bag_cells, bag_first,
+                                                  shape.max_segments_per_gpu, shape.max_columns_per_row);
+    if (staged)
+        staged = util::launch_kernel(&batch_geometry_kernel_<sources_type_>, one_block, one_warp, stream, sources,
+                                     util::u32r2_view_t {bag_cells}, util::u32r2_view_t {bag_first}, mixed_offsets,
+                                     mixed_lengths, mixed_sources, mixed_bags, loaded_dropped, mixed.dropped.span(),
+                                     gpu_index_in_colocated_domain, data_epoch, seed, shape.max_segments_per_gpu,
+                                     shape.max_rows_per_gpu, shape.max_columns_per_row, shape.max_bags_per_gpu);
     if (staged)
         staged = util::launch_kernel(&batch_gather_kernel_<sources_type_>, segment_grid, block_shape, stream, sources,
                                      dest, util::u32r1_view_t {mixed_offsets}, util::u32r1_view_t {mixed_lengths},
                                      util::u32r1_view_t {mixed_sources}, shape.max_segments_per_gpu);
     if (staged)
         staged = util::launch_kernel(&batch_world_geometry_kernel_<sources_type_>, dim3 {sources.count, 1u, 1u},
-                                     one_warp, stream, sources, world_lengths, world_sources, data_epoch, seed,
+                                     one_warp, stream, sources, util::u32r2_view_t {bag_cells},
+                                     util::u32r2_view_t {bag_first}, world_lengths, world_sources, data_epoch, seed,
                                      shape.max_segments_per_gpu, shape.max_rows_per_gpu, shape.max_columns_per_row,
                                      shape.max_bags_per_gpu);
     if (staged)
         staged = util::launch_kernel(&batch_world_keys_kernel_<sources_type_>, dim3 {sources.count, 1u, 1u},
                                      block_shape, stream, sources, util::u32r2_view_t {world_lengths},
-                                     util::u32r2_view_t {world_sources}, world_keys, shape.max_segments_per_gpu);
+                                     util::u32r2_view_t {world_sources}, world_keys, world_modalities,
+                                     shape.max_segments_per_gpu);
+    return staged;
+}
+
+util::expected_t ue::mix_batches(std::span<multimodal_batch_on_gpu_t const> filled, std::size_t destination,
+                                 multimodal_batch_shape_t const& shape, util::data_epoch_t data_epoch, util::u64_t seed,
+                                 util::u32r1_span_t routes, util::u32r2_span_t bag_cells, util::u32r2_span_t bag_first,
+                                 multimodal_batch_on_gpu_t& mixed, util::executor_stream_t& stream) noexcept {
+    if (filled.size() > max_gpus_per_host_k || destination >= filled.size() ||
+        routes.extent(0) != shape.max_segments_per_gpu || bag_cells.extent(0) < filled.size() ||
+        bag_first.extent(0) < filled.size() || bag_cells.extent(1) < shape.max_bags_per_gpu ||
+        bag_first.extent(1) < shape.max_bags_per_gpu)
+        return util::expected_t::fail(util::status_code_t::invalid_argument_k,
+                                      "destination {} of {} batches over {} routes and [{}x{}] bag tables, " //
+                                      "at most {} batches",
+                                      destination, filled.size(), routes.extent(0), bag_cells.extent(0),
+                                      bag_cells.extent(1), max_gpus_per_host_k);
+    [[maybe_unused]] util::status_t const gpu_scope = (stream).bind();
+    if (gpu_scope.failed())
+        return util::expected_t::fail(util::status_code_t::device_k, "context entry failed for the batch mix");
+    batch_sources_t_ sources;
+    sources.count = static_cast<util::u32_t>(filled.size());
+    for (util::u32_t batch = 0; batch != sources.count; ++batch)
+        sources.entries[batch] = source_from_loaded_(filled[batch]);
+    util::u32r1_span_t const offsets = mixed.segment_offsets.span(), lengths = mixed.segment_lengths.span();
+    dim3 const one_warp {util::warp_size_k, 1u, 1u}, block_shape {util::kernel_block_size_default_k, 1u, 1u};
+    util::expected_t staged = util::zero_async(mixed.dropped.span(), stream);
+    if (staged)
+        staged = util::launch_kernel(&batch_bag_cells_kernel_<batch_sources_t_>, dim3 {sources.count, 1u, 1u},
+                                     block_shape, stream, sources, bag_cells, bag_first, shape.max_segments_per_gpu,
+                                     shape.max_columns_per_row);
+    if (staged)
+        staged = util::launch_kernel(&batch_geometry_kernel_<batch_sources_t_>, dim3 {1u, 1u, 1u}, one_warp, stream,
+                                     sources, util::u32r2_view_t {bag_cells}, util::u32r2_view_t {bag_first}, offsets,
+                                     lengths, routes, mixed.segment_bag.span(), filled[destination].dropped.view(),
+                                     mixed.dropped.span(), static_cast<util::u32_t>(destination), data_epoch, seed,
+                                     shape.max_segments_per_gpu, shape.max_rows_per_gpu, shape.max_columns_per_row,
+                                     shape.max_bags_per_gpu);
+    if (staged)
+        staged = util::launch_kernel(&batch_gather_kernel_<batch_sources_t_>, dim3 {shape.max_segments_per_gpu, 1u, 1u},
+                                     block_shape, stream, sources, dest_from_mixed_(mixed),
+                                     util::u32r1_view_t {offsets}, util::u32r1_view_t {lengths},
+                                     util::u32r1_view_t {routes}, shape.max_segments_per_gpu);
     return staged;
 }
 
@@ -780,9 +911,13 @@ util::expected<multimodal_batch_mixer_t> multimodal_batch_mixer_t::make(
     // of the sources, the gather pass reads it back, and the world pass fills the rest.
     std::size_t const world_gpus = colocated.topology().shape.gpus_per_colocated_domain;
     std::size_t const segments = shape.max_segments_per_gpu;
+    std::size_t const bags = shape.max_bags_per_gpu != 0u ? shape.max_bags_per_gpu : 1u;
     if (mixer.world_lengths_.resize(members) != util::status_code_t::success_k ||
         mixer.world_sources_.resize(members) != util::status_code_t::success_k ||
-        mixer.world_keys_.resize(members) != util::status_code_t::success_k)
+        mixer.bag_cells_.resize(members) != util::status_code_t::success_k ||
+        mixer.bag_first_.resize(members) != util::status_code_t::success_k ||
+        mixer.world_keys_.resize(members) != util::status_code_t::success_k ||
+        mixer.world_modalities_.resize(members) != util::status_code_t::success_k)
         return result_t::fail(util::status_code_t::out_of_memory_k, "routing table allocation failed ({} members)",
                               members);
     for (std::size_t member = 0; member != members; ++member) {
@@ -794,8 +929,12 @@ util::expected<multimodal_batch_mixer_t> multimodal_batch_mixer_t::make(
         bool const allocated =
             util::allocate_uninitialized(mixer.world_lengths_[member], {world_gpus, segments}, routing_alloc) &&
             util::allocate_uninitialized(mixer.world_sources_[member], {world_gpus, segments}, routing_alloc) &&
+            util::allocate_uninitialized(mixer.bag_cells_[member], {world_gpus, bags}, routing_alloc) &&
+            util::allocate_uninitialized(mixer.bag_first_[member], {world_gpus, bags}, routing_alloc) &&
             util::allocate_uninitialized(mixer.world_keys_[member], {world_gpus, segments},
-                                         util::gpu_arena_alloc<util::u64_t> {arenas[member]});
+                                         util::gpu_arena_alloc<util::u64_t> {arenas[member]}) &&
+            util::allocate_uninitialized(mixer.world_modalities_[member], {world_gpus, segments},
+                                         util::gpu_arena_alloc<modality_t> {arenas[member]});
         if (!allocated)
             return result_t::fail(util::status_code_t::out_of_memory_k,
                                   "member {}'s routing tables allocation failed ({} GPUs of {} segments)", member,
@@ -884,6 +1023,7 @@ util::expected_t multimodal_batch_mixer_t::operator()(std::size_t local, util::d
                                                       static_cast<util::u32_t>(member_index);
     util::u32r2_span_t const world_lengths = world_lengths_[local].span(), world_sources = world_sources_[local].span();
     util::u64r2_span_t const world_keys = world_keys_[local].span();
+    nk::tensor_span<modality_t, 2> const world_modalities = world_modalities_[local].span();
     if (window_.scalars != 0) {
         batch_windows_t_ windows;
         windows.first_window = multimem_->window_bytes(0, window_).data();
@@ -891,11 +1031,13 @@ util::expected_t multimodal_batch_mixer_t::operator()(std::size_t local, util::d
         windows.layout = block_layout;
         windows.members = static_cast<util::u32_t>(multimem_->member_count());
         windows.count = windows.members * domains_;
-        return mix_(windows, loaded[local].dropped.view(), mixed, world_lengths, world_sources, world_keys,
-                    gpu_index_in_colocated_domain, data_epoch, seed_, shape_, stream);
+        return mix_(windows, bag_cells_[local].span(), bag_first_[local].span(), loaded[local].dropped.view(), mixed,
+                    world_lengths, world_sources, world_keys, world_modalities, gpu_index_in_colocated_domain,
+                    data_epoch, seed_, shape_, stream);
     }
-    return mix_(sources, loaded[local].dropped.view(), mixed, world_lengths, world_sources, world_keys,
-                gpu_index_in_colocated_domain, data_epoch, seed_, shape_, stream);
+    return mix_(sources, bag_cells_[local].span(), bag_first_[local].span(), loaded[local].dropped.view(), mixed,
+                world_lengths, world_sources, world_keys, world_modalities, gpu_index_in_colocated_domain, data_epoch,
+                seed_, shape_, stream);
 }
 
 util::expected_t multimodal_batch_mixer_t::operator()(util::data_epoch_t data_epoch,

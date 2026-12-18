@@ -149,8 +149,12 @@ struct telemetry_t {
     concurrency_round_t concurrency_round {};
 
     /** Segments dropped whole because the batch had no room for them, every member's since
-     *  the last read. */
-    std::size_t dropped = 0;
+     *  the last read, the pairs they made up, and the cells those pairs would have taken. */
+    std::size_t dropped = 0, dropped_pairs = 0, dropped_cells = 0;
+
+    /** The cells every member's batches held over the @ref steps since the last read, which the
+     *  dropped cells are a share of. */
+    std::size_t cells = 0, steps = 0;
 
     /** The composite loss — every live term. */
     [[nodiscard]] f32_t composite() const noexcept {
@@ -394,6 +398,9 @@ struct trainer_t {
 
     /** Optimizer steps taken, counted across resumes — the step a checkpoint records. */
     u32_t completed_steps = 0;
+
+    /** The completed steps at the last telemetry read, where the dropped counters restart. */
+    u32_t read_steps = 0;
 
     /**
      *  @brief Build @p placed over @p mesh in wire order.

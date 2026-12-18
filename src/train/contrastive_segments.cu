@@ -637,8 +637,9 @@ static __global__ void contrastive_centre_alignment_kernel_(util::bf16r2_view_t 
 }
 
 /**
- *  @brief One row's retrieval over the full-width scaled cosines: the rank of its best positive
- *      among the scored cells and the mean cosines of its attract and ambient cells.
+ *  @brief One row's retrieval over the full-width scaled cosines: the rank of its best positive, of
+ *      another modality when it has one, among the scored cells of that positive's modality, and
+ *      the mean cosines of its attract and ambient cells of that modality.
  *
  *  It also counts the row's hard negatives above that positive, and forms its products with every
  *  live vertex once each unit vertex has the world's mean unit vector @c m subtracted, @c cos − a_i
@@ -673,8 +674,17 @@ static __global__ void contrastive_retrieval_kernel_(util::f32r4_view_t logits, 
     util::f32_t const centre_norm = util::block_reduce_broadcast<util::kernel_block_size_default_k>(thread_centre) /
                                     (world * world);
     util::f32_t const row_alignment = from_vertex_alignment[row] / world;
-    util::f32_t best_positive = -std::numeric_limits<util::f32_t>::infinity();
-    util::f32_t positives = 0.0f, attract_cosine = 0.0f, centred_products = 0.0f;
+    // A caption ranks its image among images, never among the sibling captions that read alike, so
+    // a row takes its best positive of another modality when it has one.
+    modality_view_t const modalities = relations.to_vertex_modality;
+    util::f32_t const own_modality = modalities.empty() || !live
+                                         ? -1.0f
+                                         : static_cast<util::f32_t>(modalities[relations.self_edge_base + row]);
+    auto const across = [&](std::size_t candidate) noexcept {
+        return !modalities.empty() && static_cast<util::f32_t>(modalities[candidate]) != own_modality;
+    };
+    util::f32_t best_positive = -std::numeric_limits<util::f32_t>::infinity(), best_across = best_positive;
+    util::f32_t centred_products = 0.0f;
     for (std::size_t candidate = threadIdx.x; live && candidate < candidates; candidate += blockDim.x) {
         if (!lengths.empty() && lengths[candidate] == 0u) continue;
         util::f32_t const cosine = score(candidate) / beta;
@@ -685,15 +695,37 @@ static __global__ void contrastive_retrieval_kernel_(util::f32r4_view_t logits, 
         contrastive_pair_relation_t const relation = contrastive_pair_relation(relations, row, util::u32_t(candidate));
         if (relation.target <= 0.0f || relation.weight == 0.0f) continue;
         best_positive = std::fmax(best_positive, score(candidate));
-        positives += 1.0f, attract_cosine += cosine;
+        if (across(candidate)) best_across = std::fmax(best_across, score(candidate));
     }
     best_positive = contrastive_block_max_(best_positive);
-    util::f32_t negatives = 0.0f, above = 0.0f, ambient_cosine = 0.0f, ambients = 0.0f, hard_above = 0.0f, hards = 0.0f;
+    best_across = contrastive_block_max_(best_across);
+    bool const crosses = isfinite(best_across);
+    if (crosses) best_positive = best_across;
+    util::f32_t best_modality = -1.0f;
+    for (std::size_t candidate = threadIdx.x; live && !modalities.empty() && candidate < candidates;
+         candidate += blockDim.x) {
+        contrastive_pair_relation_t const relation = contrastive_pair_relation(relations, row, util::u32_t(candidate));
+        if (relation.target > 0.0f && relation.weight != 0.0f && score(candidate) == best_positive &&
+            (!crosses || across(candidate)))
+            best_modality = std::fmax(best_modality, static_cast<util::f32_t>(modalities[candidate]));
+    }
+    best_modality = contrastive_block_max_(best_modality);
+    auto const ranked_against = [&](std::size_t candidate) noexcept {
+        return modalities.empty() || static_cast<util::f32_t>(modalities[candidate]) == best_modality;
+    };
+    util::f32_t positives = 0.0f, attract_cosine = 0.0f, negatives = 0.0f, above = 0.0f, ambient_cosine = 0.0f,
+                ambients = 0.0f, hard_above = 0.0f, hards = 0.0f;
     for (std::size_t candidate = threadIdx.x; live && candidate < candidates; candidate += blockDim.x) {
         contrastive_pair_relation_t const relation = contrastive_pair_relation(relations, row, util::u32_t(candidate));
-        if (relation.target >= 0.0f || relation.weight == 0.0f) continue;
+        if (relation.weight == 0.0f || !ranked_against(candidate)) continue;
         util::f32_t const scored = score(candidate);
-        bool const outranks = scored > best_positive;
+        if (relation.target > 0.0f) {
+            positives += 1.0f, attract_cosine += scored / beta;
+            continue;
+        }
+        // A tie counts against the row; otherwise a collapsed tower, whose vertices coincide, would
+        // score as perfect.
+        bool const outranks = scored >= best_positive;
         negatives += 1.0f, above += outranks ? 1.0f : 0.0f;
         bool const hard = contrastive_run_find_(relations.repel_ids, repel_begin, repel_end, util::u32_t(candidate)) !=
                           repel_end;

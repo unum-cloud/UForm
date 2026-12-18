@@ -664,8 +664,17 @@ util::expected_t adafactor_temperatures_t::load(util::checkpoint_to_load_t const
                                                 util::executor_stream_t& stream) noexcept {
     util::f32r2_view_t const saved = checkpoint.float32(key_.view());
     if (saved.empty()) return util::zero_async(moments_.span(), stream);
-    if (saved.extent(0) != 1u || saved.extent(1) != moments_.numel())
+    // One group's checkpoint seeds every group of a run that splits them, log-β then bias moments.
+    std::size_t const groups = moments_.numel() / 2u;
+    bool const broadcast = saved.extent(0) == 1u && saved.extent(1) == 2u && groups > 1u;
+    if (saved.extent(0) != 1u || (saved.extent(1) != moments_.numel() && !broadcast))
         return util::expected_t::fail(util::status_code_t::unsupported_k, "{} holds [{},{}], the run [1,{}]",
                                       key_.view(), saved.extent(0), saved.extent(1), moments_.numel());
-    return util::copy_host_to_device(saved.flatten<1>(), moments_.span(), stream);
+    if (!broadcast) return util::copy_host_to_device(saved.flatten<1>(), moments_.span(), stream);
+    st::basic_vector<util::f32_t> staging;
+    if (st::failed(staging.resize(moments_.numel())))
+        return util::expected_t::fail(util::status_code_t::out_of_memory_k, "{} staging failed", key_.view());
+    for (std::size_t group = 0; group != groups; ++group)
+        staging[group] = saved[0, 0], staging[groups + group] = saved[0, 1];
+    return util::copy_host_to_device(std::span<util::f32_t const> {staging}, moments_.span(), stream);
 }

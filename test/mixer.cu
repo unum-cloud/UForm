@@ -312,9 +312,10 @@ using mirrored_geometry_t = util::stack_array<mirrored_segment_t, segments_per_m
  *  @brief Host-mirror the bag-cohesive geometry walk for destination @p member — the same
  *      trial-then-commit cursor scan the kernel runs, over the fabrication's known degrees. A bag
  *      that cannot land whole is skipped whole, exactly as the kernel drops it.
- *  @param[in] member The destination's world coordinate — its bag range's base.
- *  @param[in] world_member_count The world's member count — the bag permutation spans
- *      @c bags_per_member_k·world_member_count .
+ *  @param[in] member The destination's world coordinate — its window of the world's cells.
+ *  @param[in] world_member_count The world's member count — the bag permutation spans the
+ *      @c bags_per_member_k × @p world_member_count live bags, and each member takes an even share
+ *      of their cells.
  *  @param[in] seed The routing seed the mixer was built with.
  *  @param[in] epoch The data epoch the mix ran at.
  *  @param[in] rows The mixed grid's row capacity.
@@ -328,15 +329,22 @@ using mirrored_geometry_t = util::stack_array<mirrored_segment_t, segments_per_m
     util::u32_t const L = tokens_per_segment_k;
     util::u32_t const capacity = rows * columns_per_row;
     std::size_t const world_bags = static_cast<std::size_t>(bags_per_member_k) * world_member_count;
+    util::u64_t const member_cells = static_cast<util::u64_t>(bag_first_segment_(bags_per_member_k)) * L;
+    util::u64_t const total_cells = member_cells * world_member_count;
+    util::u64_t const window_begin = total_cells * member / world_member_count;
+    util::u64_t const window_end = total_cells * (member + 1u) / world_member_count;
     mirrored_geometry_t mirror;
-    util::u32_t cursor = 0;
+    util::u32_t cursor = 0, landed_bags = 0;
+    util::u64_t walked_cells = 0;
     dropped = 0;
-    for (util::u32_t bag = 0; bag != bags_per_member_k; ++bag) {
-        std::size_t const destination_bag = static_cast<std::size_t>(member) * bags_per_member_k + bag;
-        std::size_t const source_bag_world = util::epoch_permutation(seed, epoch, destination_bag, world_bags);
+    for (std::size_t world_rank = 0; world_rank != world_bags && walked_cells < window_end; ++world_rank) {
+        std::size_t const source_bag_world = util::epoch_permutation(seed, epoch, world_rank, world_bags);
         util::u32_t const source_member = static_cast<util::u32_t>(source_bag_world / bags_per_member_k);
         util::u32_t const source_bag = static_cast<util::u32_t>(source_bag_world % bags_per_member_k);
         util::u32_t const degree = bag_degree_(source_bag);
+        util::u64_t const bag_begin = walked_cells;
+        walked_cells += static_cast<util::u64_t>(degree) * L;
+        if (bag_begin < window_begin) continue;
 
         util::u32_t trial_cursor = cursor;
         bool fits = mirror.size() + degree <= segments_per_member_k;
@@ -357,12 +365,13 @@ using mirrored_geometry_t = util::stack_array<mirrored_segment_t, segments_per_m
             mirrored_segment_t placed;
             placed.offset = cursor;
             placed.length = L;
-            placed.bag = bag;
+            placed.bag = landed_bags;
             placed.source_member = source_member;
             placed.source_segment = bag_first_segment_(source_bag) + position;
             [[maybe_unused]] util::status_t const mirrored = mirror.push_back(placed);
             cursor += L;
         }
+        ++landed_bags;
     }
     return mirror;
 }
@@ -398,7 +407,7 @@ using mirrored_geometry_t = util::stack_array<mirrored_segment_t, segments_per_m
     pinned1_t<util::u32_t> offsets = make_uninitialized<pinned1_t<util::u32_t>>({static_cast<std::size_t>(S) + 1u});
     pinned1_t<util::u32_t> lengths = make_uninitialized<pinned1_t<util::u32_t>>({S});
     pinned1_t<util::u32_t> bags = make_uninitialized<pinned1_t<util::u32_t>>({S});
-    pinned1_t<util::u32_t> dropped = make_uninitialized<pinned1_t<util::u32_t>>({1});
+    pinned1_t<util::u32_t> dropped = make_uninitialized<pinned1_t<util::u32_t>>({3});
     pinned1_t<util::token_id_t> tokens = make_uninitialized<pinned1_t<util::token_id_t>>(
         {static_cast<std::size_t>(rows) * columns});
     if (!offsets || !lengths || !bags || !dropped || !tokens)

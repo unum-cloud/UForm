@@ -624,11 +624,11 @@ static void mixture_sweep(world_health_t& health, tier_t wide, tier_t cheap) {
 }
 
 /** @ref batch_capacity keeps a segment per row at least and one per cell at most, and otherwise
- *  gives the rows times the density, rounded up. */
+ *  gives the rows times the density rounded up to whole segments. */
 static void test_segment_budget() {
     multimodal_batch_shape_t const shape {0u, 0u, 64u};
-    expect_true(batch_capacity(shape, 64u, 3.05).max_segments_per_gpu == 196u,
-                "64 rows at 3.05 segments per row hold 196 segments");
+    expect_true(batch_capacity(shape, 64u, 3.05).max_segments_per_gpu == 256u,
+                "64 rows at 3.05 segments per row hold 4 segments each");
     expect_true(batch_capacity(shape, 64u, 0.5).max_segments_per_gpu == 64u, "a row holds one segment at least");
     expect_true(batch_capacity(shape, 2u, 1000.0).max_segments_per_gpu == 128u, "a row holds one per cell at most");
     expect_true(batch_capacity(shape, 7u, 1.0).max_rows_per_gpu == 7u, "the rows stay as given");
@@ -796,7 +796,7 @@ static case_result_t test_late_interaction_resume(world_health_t& health, tier_t
 static case_result_t test_choices_replay(world_health_t& health, tier_t tier) {
     if (!world_still_healthy_(health)) return case_result_t::skipped(world_unhealthy_k);
     trainer_config_t config = test_geometry_(test_mixture_t::tokens_k, test_run.settings.seed);
-    // Rows as wide as the model: the envelope's one-row probe reads choices off its tokens.
+    // Rows as wide as the model: the envelope's smallest probe reads choices off its tokens.
     config.batch = multimodal_batch_shape_t {2u, 4u, 256u};
     config.batch.max_choices_per_segment = 4u;
     config.steps = 8;

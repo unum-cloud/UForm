@@ -36,6 +36,7 @@
 #include <array>       // `std::array` - the flag table
 #include <limits>      // `std::numeric_limits` - the bounds of the 32-bit counts
 #include <string_view> // `std::string_view`
+#include <type_traits> // `std::extent_v` - the modality table's length
 
 #include <cuda.h>       // `cuInit`, `cuDeviceGetCount`
 #include <fmt/format.h> // `fmt::println`
@@ -178,18 +179,30 @@ struct base_gpu_t {
     auto [storage, make_status] = ul::gpu_direct_storage_session_t::make(
         allowed_cores > spawned_threads ? allowed_cores - spawned_threads : 1);
     if (!make_status) return fail_out_(make_status.description_.view());
+    // Each positive modality of the training mixture gets its own bias, which held-out rows share.
+    if (mixture.pairs()) {
+        constexpr std::size_t modalities_k =
+            std::extent_v<decltype(contrastive_config_t::temperature_group_of_modality)>;
+        bool present[modalities_k] = {};
+        for (mixture_entry_t const& entry : mixture.datasets) present[std::size_t(entry.modality)] = true;
+        u32_t groups = 0;
+        for (std::size_t modality = 0; modality != modalities_k; ++modality)
+            config.contrastive.temperature_group_of_modality[modality] = present[modality] ? groups++ : 0u;
+        config.contrastive.temperature_groups = groups;
+    }
     dataset_source_t datasets, held_out;
     if (!config.mixture.empty())
         if (expected_t opened = dataset_source_t::open(datasets, config, storage, std::move(mixture), decoders.get(),
-                                                       config.batches_per_fill);
+                                                       config.batches_per_fill, 1);
             !opened)
             return fail_out_(opened.description_.view());
     if (config.eval_every && !config.eval_mixture.empty()) {
         // Each source charges its own reservoir, so the envelope makes room for both.
         std::size_t const training_fixed = config.reservoir_fixed_bytes, training_row = config.reservoir_row_bytes;
         // Every evaluation refills, so each scores fresh entries rather than a fill 16 evals old.
+        std::size_t const world_gpus = mesh.topology.shape.gpus_per_colocated_domain;
         if (expected_t opened = dataset_source_t::open(held_out, config, storage, std::move(held_out_mixture),
-                                                       decoders.get(), 1);
+                                                       decoders.get(), 1, world_gpus);
             !opened)
             return fail_out_(opened.description_.view());
         config.reservoir_fixed_bytes += training_fixed, config.reservoir_row_bytes += training_row;

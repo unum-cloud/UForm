@@ -83,11 +83,14 @@ struct host_relations_t {
         if (attract_ids.empty() && !keyed)
             return is_self ? resolved_edge_t {1.0, 1.0} : resolved_edge_t {-1.0, util::f64_t(ambient)};
         if (is_self) return {0.0, 0.0};
-        if (keyed && vertex_keys[vertex] != 0 && vertex_keys[vertex] == neighbor_keys[neighbor_global])
-            return {1.0, 1.0};
+        contrastive_key_relation_t const by_key = keyed ? contrastive_key_relation(vertex_keys[vertex],
+                                                                                   neighbor_keys[neighbor_global])
+                                                        : contrastive_key_relation_t::unrelated_k;
+        if (by_key == contrastive_key_relation_t::attract_k) return {1.0, 1.0};
         std::size_t position = 0;
         if (in_run(attract_offsets, attract_ids, &position)) return {1.0, util::f64_t(attract_scores[position])};
         if (in_run(repel_offsets, repel_ids, &position)) return {-1.0, util::f64_t(repel_scores[position])};
+        if (by_key == contrastive_key_relation_t::ignore_k) return {0.0, 0.0};
         return {-1.0, util::f64_t(ambient)};
     }
 
@@ -484,7 +487,7 @@ static case_result_t test_oracle(std::size_t num_vertices, std::size_t hidden, s
                 host_relations_t::resolved_edge_t const resolved = host_relations.resolve(util::u32_t(row),
                                                                                           util::u32_t(other));
                 if (!(resolved.target < 0) || resolved.weight == 0.0) continue;
-                bool const outranks = cosines[other] > best;
+                bool const outranks = cosines[other] >= best;
                 negatives += 1.0, above += outranks;
                 bool hard = false;
                 for (util::u32_t edge = host_relations.repel_offsets[row];

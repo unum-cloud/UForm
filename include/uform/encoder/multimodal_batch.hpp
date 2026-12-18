@@ -378,8 +378,8 @@ struct multimodal_batch {
      *  "query: " prefix. */
     nk::tensor<u32_t, rebound<u32_t>, 1> segment_prefix_length {};
 
-    /** @b [max_segments_per_gpu] each segment's sample identity, such as the media key; equal
-     *  nonzero keys are one item, and zero names none. */
+    /** @b [max_segments_per_gpu] each segment's sample and anchor names, which
+     *  @ref contrastive_key_relation relates; zero names none. */
     nk::tensor<u64_t, rebound<u64_t>, 1> segment_key {};
 
     /** @b [max_segments_per_gpu] each segment's @ref late_interaction_side_t ; PAD and @c none_k
@@ -440,9 +440,10 @@ struct multimodal_batch {
      *  summing to one per segment; zero under the pads. */
     nk::tensor<f32_t, rebound<f32_t>, 2> segment_choice_targets {};
 
-    /** @b [1] segments dropped whole because the batch had no room for them. Its owner zeroes it
-     *  before a fill and reads it after, and every placement walk adds its drops; the mixer adds a
-     *  loaded batch's count and its own drops to the mixed batch's. */
+    /** @b [3] segments dropped whole because the batch had no room for them, the bags they made up,
+     *  and the cells those bags would have taken. Its owner zeroes it before a fill and reads it
+     *  after, and every placement walk adds its dropped segments; the mixer adds a loaded batch's
+     *  counts and its own drops to the mixed batch's. */
     nk::tensor<u32_t, rebound<u32_t>, 1> dropped {};
 
     /** The segment capacity of this batch — @c max_segments_per_gpu , PAD-inclusive, the pooling
@@ -524,10 +525,10 @@ struct multimodal_batch {
         batch.video_shapes = nk::tensor<u16_t, rebound<u16_t>, 2>::uninitialized({shape.max_segments_per_gpu, 3u},
                                                                                  rebound<u16_t> {allocator})
                                  .value;
-        batch.dropped = nk::tensor<u32_t, rebound<u32_t>, 1>::uninitialized({1u}, rebound<u32_t> {allocator}).value;
+        bool const dropped_allocated = allocate_uninitialized(batch.dropped, {3u}, rebound<u32_t> {allocator});
         if (!batch.segment_offsets || !batch.segment_lengths || !batch.segment_modality || !batch.segment_bag ||
             !batch.segment_role || !batch.segment_prefix_length || !batch.segment_key || !batch.segment_side ||
-            !batch.tokens || !batch.image_shapes || !batch.video_shapes || !batch.dropped)
+            !batch.tokens || !batch.image_shapes || !batch.video_shapes || !dropped_allocated)
             return result_t::fail(status_code_t::out_of_memory_k,
                                   "batch allocation failed (rows={} segments={} columns={})", shape.max_rows_per_gpu,
                                   shape.max_segments_per_gpu, shape.max_columns_per_row);

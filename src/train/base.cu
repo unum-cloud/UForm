@@ -213,8 +213,11 @@ struct grid_factor_t {
 
 multimodal_batch_shape_t ut::batch_capacity(multimodal_batch_shape_t shape, std::size_t rows,
                                             util::f64_t segments_per_row) noexcept {
-    util::f64_t const per_row = std::clamp(segments_per_row, 1.0, static_cast<util::f64_t>(shape.max_columns_per_row));
-    util::u32_t const segments = static_cast<util::u32_t>(std::ceil(static_cast<util::f64_t>(rows) * per_row));
+    // Whole segments per row keep every footprint polynomial in rows, so the envelope's small
+    // probes see the segments² curvature instead of a rounding step.
+    util::f64_t const per_row = std::clamp(std::ceil(segments_per_row), 1.0,
+                                           static_cast<util::f64_t>(shape.max_columns_per_row));
+    util::u32_t const segments = static_cast<util::u32_t>(static_cast<util::f64_t>(rows) * per_row);
     if (shape.max_segments_per_gpu) // the bags keep their share of the segments, as each needs one
         shape.max_bags_per_gpu = static_cast<util::u32_t>(util::divide_round_up(
             std::size_t {shape.max_bags_per_gpu} * segments, std::size_t {shape.max_segments_per_gpu}));

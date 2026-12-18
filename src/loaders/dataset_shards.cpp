@@ -553,7 +553,8 @@ util::expected<parquet_length_metadata_t> parquet_file_t::table_metadata(gpu_dir
         parquet_length_metadata_t length {static_cast<std::size_t>(footer.num_rows), 0, {}, {}};
         st::basic_vector<std::size_t> spans;
         if (st::failed(length.group_rows.resize(groups)) || st::failed(length.group_bytes.resize(groups)) ||
-            st::failed(length.group_complete_rows.resize(groups)) || st::failed(spans.resize(groups)))
+            st::failed(length.group_complete_rows.resize(groups)) || st::failed(spans.resize(groups)) ||
+            st::failed(length.column_values.resize(complete_columns.size())))
             return result_t::fail(util::status_code_t::out_of_memory_k, "row-group table allocation failed for {}",
                                   path);
         bool tar_backed = false;
@@ -564,6 +565,14 @@ util::expected<parquet_length_metadata_t> parquet_file_t::table_metadata(gpu_dir
                        std::any_of(footer.schema.begin(), footer.schema.end(),
                                    [&](auto const& element) { return std::string_view {column} == element.name; });
             });
+        // Adds a chunk's values to every complete column it names, answering whether it named any.
+        auto const count_named = [&](std::string_view name, std::size_t values) {
+            bool named = false;
+            for (std::size_t column = 0; column != complete_columns.size(); ++column)
+                if (std::string_view {complete_columns[column]} == name)
+                    named = true, length.column_values[column] += values;
+            return named;
+        };
         for (std::size_t group = 0; group != groups; ++group) {
             cudf::io::parquet::RowGroup const& row_group = footer.row_groups[group];
             length.group_rows[group] = static_cast<std::size_t>(row_group.num_rows);
@@ -578,9 +587,7 @@ util::expected<parquet_length_metadata_t> parquet_file_t::table_metadata(gpu_dir
                 length.group_bytes[group] += static_cast<std::size_t>(chunk_metadata.total_uncompressed_size);
                 if (chunk_metadata.path_in_schema.empty()) continue;
                 std::string const& name = chunk_metadata.path_in_schema.front(); // vendor-boundary
-                bool const named = std::any_of(
-                    complete_columns.begin(), complete_columns.end(),
-                    [&](sz::string_view_t column) { return std::string_view {column} == name; });
+                bool const named = count_named(name, static_cast<std::size_t>(chunk_metadata.num_values));
                 if (named && chunk_metadata.statistics.null_count)
                     incomplete_rows += static_cast<std::size_t>(*chunk_metadata.statistics.null_count);
                 if (chunk_metadata.path_in_schema.size() != 1) continue;

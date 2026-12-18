@@ -73,6 +73,10 @@ struct parquet_length_metadata_t {
     /** @b [groups] each row group's rows that no null leaf of the named columns leaves incomplete,
      *  at least; every row when no column is named. */
     st::basic_vector<std::size_t> group_complete_rows {};
+
+    /** @b [named columns] each named column's leaf values across the groups, such as the captions
+     *  of a list column. */
+    st::basic_vector<std::size_t> column_values {};
 };
 
 /** The device bytes a fill's reservoir can take outside the arena, @c fixed_bytes+rows · row_bytes

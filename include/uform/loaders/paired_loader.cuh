@@ -2,7 +2,7 @@
  *  @file include/uform/loaders/paired_loader.cuh
  *  @author Ash Vardanian
  *  @date October 18, 2026
- *  @brief The Parquet paired loader: an anchor text and its positive, an image, clip, recording
+ *  @brief The Parquet paired loader: anchor texts and their positive, an image, clip, recording
  *      or another text read from the same rows, each pair one bag, so a single fill holds both
  *      halves and the relation between them, and optionally a hard negative per pair.
  *
@@ -11,21 +11,24 @@
  *  every @ref unum::uform::loaders::paired_loader_parquet_t::fill takes the caller's stream,
  *  rank and step. A fill opens at least two shards unless the dataset is one file, decodes the
  *  anchor, positive and negative columns of the same rows into one reservoir, and draws rows by
- *  a keyed bijection over the pool. A row whose anchor or text positive is a list contributes
- *  one of its elements, drawn by a key of its own, so every element of a row recurs across
- *  steps. A row's negatives are a list too: strings for a text positive, and shard-local row
- *  indices into the positive column for media, whose row passes over when the fill drew no row
- *  group holding its negative.
+ *  a keyed bijection over the pool. A row whose text positive is a list contributes one of its
+ *  elements, drawn by a key of its own, and a row whose anchor is a list contributes as many of
+ *  its captions as the shards hold per row on average, from a keyed first one on, so every
+ *  element of a row recurs across steps. A row's negatives are a list too: strings for a text
+ *  positive, and shard-local row indices into the positive column for media, whose row passes
+ *  over when the fill drew no row group holding its negative.
  *
  *  @section paired_layout One bag per pair or triplet
  *
- *  A batch of @c segments segments draws @c segments/2 pairs, or a third of that with negatives,
- *  and admits them whole in keyed order while their rows fit: captions pack back to back, and a
- *  media positive or negative takes at most one row. Pair @c i 's segments are its positive, its
- *  anchor and any negative, all tagged bag @c i , the contiguous run the mixer routes whole; the
- *  segments past the admitted pairs PAD. Every segment spans at most one row. Inside the loaded
- *  batch the positives take the leading rows, the negatives the next, and the anchors the trailing
- *  rows they need, each through the decode its modality already has:
+ *  A batch of @c segments segments draws as many pairs as its bags fit, each bag spending its
+ *  positive, its captions and any negative, and admits them whole in keyed order while their rows
+ *  and segments fit: captions pack back to back, and a media positive or negative takes at most
+ *  one row. Pair @c i 's segments are its positive, its captions and any negative, all tagged bag
+ *  @c i , the contiguous run the mixer routes whole, whose captions attract the positive and each
+ *  other, as one image's captions in several languages do; the segments past the admitted pairs
+ *  PAD. Every segment spans at most one row. Inside the loaded batch the positives take the
+ *  leading rows, the negatives the next, and the anchors the trailing rows they need, each
+ *  through the decode its modality already has:
  *  @ref unum::uform::loaders::decode_images , @ref unum::uform::loaders::decode_audios or
  *  @ref unum::uform::loaders::decode_videos , and @ref unum::uform::loaders::pack_tokens for text.
  */
@@ -107,13 +110,14 @@ struct paired_loader_parquet_t {
      *  @param[in,out] gpu_stream The stream the decode, the packing and the pairing run on.
      *  @param[in,out] decoder This GPU's nvJPEG session.
      *  @param[in] gpu_rank Ensures different GPUs draw different rows from the same dataset.
+     *  @param[in] ranks The ranks sharing one pool by stride, or one for a rank's own draw.
      *  @param[in] training_step Ensures subsequent steps sample different data.
      *  @param[out] batches The batches whose segment table, bags, tokens and images get populated.
      *
      *  @par Statuses:
      *  - @c status_code_t::invalid_argument_k The loader's media are not images.
      */
-    [[nodiscard]] expected_t fill(executor_stream_t& gpu_stream, nvjpeg_session_t& decoder, u32_t gpu_rank,
+    [[nodiscard]] expected_t fill(executor_stream_t& gpu_stream, nvjpeg_session_t& decoder, u32_t gpu_rank, u32_t ranks,
                                   u32_t training_step, std::span<multimodal_batch_on_gpu_t> batches) noexcept;
 
     /**
@@ -121,19 +125,21 @@ struct paired_loader_parquet_t {
      *  @param[in,out] gpu_stream The stream the decode, the packing and the pairing run on.
      *  @param[in,out] decoder This GPU's NVDEC session.
      *  @param[in] gpu_rank Ensures different GPUs draw different rows from the same dataset.
+     *  @param[in] ranks The ranks sharing one pool by stride, or one for a rank's own draw.
      *  @param[in] training_step Ensures subsequent steps sample different data.
      *  @param[out] batches The batches whose segment table, bags, tokens and videos get populated.
      *
      *  @par Statuses:
      *  - @c status_code_t::invalid_argument_k The loader's media are not videos.
      */
-    [[nodiscard]] expected_t fill(executor_stream_t& gpu_stream, nvdec_session_t& decoder, u32_t gpu_rank,
+    [[nodiscard]] expected_t fill(executor_stream_t& gpu_stream, nvdec_session_t& decoder, u32_t gpu_rank, u32_t ranks,
                                   u32_t training_step, std::span<multimodal_batch_on_gpu_t> batches) noexcept;
 
     /**
      *  @brief Fill @p batches with caption-recording or text-text pairs on one GPU rank.
      *  @param[in,out] gpu_stream The stream the decode, the packing and the pairing run on.
      *  @param[in] gpu_rank Ensures different GPUs draw different rows from the same dataset.
+     *  @param[in] ranks The ranks sharing one pool by stride, or one for a rank's own draw.
      *  @param[in] training_step Ensures subsequent steps sample different data.
      *  @param[out] batches The batches whose segment table, bags, tokens and audio
      *      samples get populated.
@@ -141,7 +147,7 @@ struct paired_loader_parquet_t {
      *  @par Statuses:
      *  - @c status_code_t::invalid_argument_k The loader's positives are images or videos.
      */
-    [[nodiscard]] expected_t fill(executor_stream_t& gpu_stream, u32_t gpu_rank, u32_t training_step,
+    [[nodiscard]] expected_t fill(executor_stream_t& gpu_stream, u32_t gpu_rank, u32_t ranks, u32_t training_step,
                                   std::span<multimodal_batch_on_gpu_t> batches) noexcept;
 
     /** The modality of the loader's positives. */
@@ -163,12 +169,20 @@ struct paired_loader_parquet_t {
     /** The rows holding every role column across the shards, the ones a fill draws. */
     [[nodiscard]] std::size_t rows() const noexcept { return groups_.rows(); }
 
+    /** The captions a bag takes from its row's list: the shards' mean per row, at least one. */
+    [[nodiscard]] std::size_t captions_per_bag() const noexcept { return captions_per_bag_; }
+
+    /** The segments one bag spends: its positive, its captions and any negative. */
+    [[nodiscard]] std::size_t bag_segments() const noexcept {
+        return 1u + captions_per_bag_ + (negative_.empty() ? 0u : 1u);
+    }
+
   private:
 
     /** Read and draw the pairs, decode the positives and negatives through @p decode , pack the
      *  anchors, and pair the segments. */
     template <typename decode_type_>
-    [[nodiscard]] expected_t fill_(executor_stream_t& gpu_stream, u32_t gpu_rank, u32_t training_step,
+    [[nodiscard]] expected_t fill_(executor_stream_t& gpu_stream, u32_t gpu_rank, u32_t ranks, u32_t training_step,
                                    std::span<multimodal_batch_on_gpu_t> batches, decode_type_&& decode) noexcept;
 
     /** The configured KvikIO / GDS storage session the reader needs, owned by the composition
@@ -210,6 +224,9 @@ struct paired_loader_parquet_t {
 
     /** The device bytes a fill's reservoir can take, from the footers. */
     reservoir_bound_t reservoir_ {};
+
+    /** The captions a bag takes from its row's list. */
+    std::size_t captions_per_bag_ = 1;
 
     /** The modality of the positive column. */
     modality_t modality_ = modality_t::image_k;

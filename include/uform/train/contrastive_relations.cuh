@@ -19,10 +19,12 @@
  *      1. Either side is PAD (effective length 0) — weight 0, the cell does not exist.
  *      2. @c j is in @c ignore_ids[i] — weight 0: a known false negative to skip.
  *      3. @c j is @c i 's own copy while explicit attract edges or keys exist — weight 0.
- *      4. @c j shares @c i 's nonzero key — target +1, weight 1.
+ *      4. @c j 's key names @c i 's sample — target +1, weight 1.
  *      5. @c j is in @c attract_ids[i] — target +1, weight from @c attract_scores (default 1).
  *      6. @c j is in @c repel_ids[i] — target −1, weight from @c repel_scores (default 1).
- *      7. Every other cell — target −1, weight @c ambient_repulsion_weight .
+ *      7. @c j 's key names @c i 's source or anchor text — weight 0, as
+ *         @c contrastive_key_relation details.
+ *      8. Every other cell — target −1, weight @c ambient_repulsion_weight .
  *
  *  The explicit-vs-ambient balance is @b weights-only — there is no policy flag, and
  *  @c ambient_repulsion_weight==0 removes the background repulsion through the same code path. When
@@ -70,6 +72,7 @@
 
 namespace unum::uform::train {
 using namespace unum::uform::utilities;
+using encoder::modality_view_t;
 using encoder::segment_role_t;
 
 namespace nk = ashvardanian::numkong;
@@ -190,11 +193,15 @@ struct contrastive_relations_view_t {
      *  means all live. */
     u32r1_view_t to_vertex_effective_length {};
 
-    /** Optional @b [from_vertices_per_gpu] keys of the from-vertices; empty attracts no key. */
+    /** Optional @b [from_vertices_per_gpu] keys of the from-vertices; empty relates no key. */
     u64r1_view_t from_vertex_key {};
 
     /** Optional @b [to_vertices_per_mesh] keys of every vertex by global ID, zero for PAD. */
     u64r1_view_t to_vertex_key {};
+
+    /** Optional @b [to_vertices_per_mesh] modality of every vertex by global ID, which the
+     *  retrieval ranks a row's best positive among; empty ranks it among every vertex. */
+    modality_view_t to_vertex_modality {};
 
     /** Global id of local vertex 0's own copy — the base of the implicit self-edges. */
     std::size_t self_edge_base = 0;
@@ -214,6 +221,29 @@ struct contrastive_relations_view_t {
     }
 };
 
+/** What two vertices' keys alone say about the pair. */
+enum class contrastive_key_relation_t : u32_t {
+    unrelated_k = 0,
+    attract_k = 1,
+    ignore_k = 2,
+};
+
+/**
+ *  @brief Relate two keys, each packing two names where zero names none: the low half names the
+ *      sample and the high half the anchor text it was paired with.
+ *
+ *  Equal odd sample names are one item and attract. Equal even ones are clips of one source video,
+ *  and equal anchor names are items one text describes alike, neither a pair nor a negative.
+ */
+[[nodiscard]] constexpr contrastive_key_relation_t contrastive_key_relation(u64_t key, u64_t other_key) noexcept {
+    u64_t const shared = key ^ other_key;
+    u32_t const sample = static_cast<u32_t>(key), anchor = static_cast<u32_t>(key >> 32);
+    bool const same_sample = sample != 0u && static_cast<u32_t>(shared) == 0u;
+    if (same_sample && (sample & 1u) != 0u) return contrastive_key_relation_t::attract_k;
+    if (same_sample || (anchor != 0u && shared >> 32 == 0u)) return contrastive_key_relation_t::ignore_k;
+    return contrastive_key_relation_t::unrelated_k;
+}
+
 #if defined(__CUDACC__)
 
 /** Membership search inside one sorted CSR run — CUB's thread-level lower bound plus the equality
@@ -227,8 +257,8 @@ struct contrastive_relations_view_t {
 
 /**
  *  @brief Resolve one cell of the @b [from_vertices_per_gpu,to_vertices_per_mesh] grid to its
- *      target and weight, in the file-header precedence: PAD > ignore > self > key > attract >
- *      repel > implicit negative.
+ *      target and weight, in the file-header precedence: PAD > ignore > self > key attract >
+ *      attract > repel > key ignore > implicit negative.
  *
  *  Padding is read from the view's own effective-length columns — the label grid holds
  *  its whole state.
@@ -255,10 +285,11 @@ struct contrastive_relations_view_t {
         return is_self_edge ? contrastive_pair_relation_t {1.0f, 1.0f}
                             : contrastive_pair_relation_t {-1.0f, relations.ambient_repulsion_weight};
     if (is_self_edge) return {0.0f, 0.0f}; // a vertex is never its own negative once bags name positives
-    if (!relations.from_vertex_key.empty()) {
-        u64_t const key = relations.from_vertex_key[vertex_index];
-        if (key != 0u && key == relations.to_vertex_key[neighbor_global]) return {1.0f, 1.0f};
-    }
+    contrastive_key_relation_t const by_key = relations.from_vertex_key.empty()
+                                                  ? contrastive_key_relation_t::unrelated_k
+                                                  : contrastive_key_relation(relations.from_vertex_key[vertex_index],
+                                                                             relations.to_vertex_key[neighbor_global]);
+    if (by_key == contrastive_key_relation_t::attract_k) return {1.0f, 1.0f};
     // Attract lookup: an explicit positive edge carrying its own weight.
     {
         u32_t const begin = relations.attract_offsets[vertex_index];
@@ -273,6 +304,7 @@ struct contrastive_relations_view_t {
         u32_t const position = contrastive_run_find_(relations.repel_ids, begin, end, neighbor_global);
         if (position != end) return {-1.0f, relations.repel_scores[position]};
     }
+    if (by_key == contrastive_key_relation_t::ignore_k) return {0.0f, 0.0f};
     return {-1.0f, relations.ambient_repulsion_weight};
 }
 
@@ -391,15 +423,15 @@ using contrastive_edges_pinned_t = contrastive_edges<pinned_alloc_t>;
  *  @brief One GPU's relation graph from its bags, a pure host function over the mixed columns,
  *      which the mixer lands whole on one GPU, as at most one run per band.
  *
- *  The mixer lays every other role out first and the anchors after them, each band ascending by
- *  bag, so the columns descend at most once, where the anchor band starts, and a bag's partners are
- *  its run in each band, named in ascending position as each set keeps a row's IDs sorted.
+ *  The mixer lays the media out first and the texts after them, each band ascending by bag, so the
+ *  columns descend at most once, where the text band starts, and a bag's partners are its run in
+ *  each band, named in ascending position as each set keeps a row's IDs sorted.
  *
  *  Inside a bag, the anchor and its positives attract each other at unit weight, the anchor and a
  *  negative repel each other at the negative's weight, and a positive and a negative, or two
- *  negatives, ignore each other. Equal nonzero keys attract through the resolver, never as edges,
- *  so a row names at most one partner per other segment of its bag. Every other pair stays ambient,
- *  and no vertex names itself.
+ *  negatives, ignore each other. Keys relate across bags through the resolver, never as edges, so a
+ *  row names at most one partner per other segment of its bag. Every other pair stays ambient, and
+ *  no vertex names itself.
  *
  *  @param[in] bags The GPU's @b [segments] mixed bag column.
  *  @param[in] roles The GPU's @b [segments] mixed role column.

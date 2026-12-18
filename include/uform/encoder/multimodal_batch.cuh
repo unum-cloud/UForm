@@ -63,6 +63,27 @@ using multimodal_batch_on_cpu_t = multimodal_batch<pinned_alloc_t>;
 [[nodiscard]] expected_t pad_choices(multimodal_batch_on_gpu_t& batch, executor_stream_t& stream) noexcept;
 
 /**
+ *  @brief Route bags of one GPU's @p filled batches into @p mixed , destination @p destination of
+ *      the mixer's keyed bijection over all their bags, so a call per destination trains each bag
+ *      once and every mixed batch draws from every filled one.
+ *  @param[in] filled The batches one fill packed, at most @ref max_gpus_per_host_k .
+ *  @param[in] destination Which of the @c filled.size() destinations @p mixed is.
+ *  @param[in] shape The batches' shape, whose bag budget the bijection spans.
+ *  @param[in] data_epoch The fill's data epoch the bijection folds with @p seed .
+ *  @param[in] seed The run's routing seed.
+ *  @param[out] routes @b [max_segments_per_gpu] scratch of each mixed segment's source.
+ *  @param[out] bag_cells At least @b [filled.size(),max_bags_per_gpu] scratch of every filled
+ *      bag's cells, which the routing shares out.
+ *  @param[out] bag_first Scratch shaped as @p bag_cells of every filled bag's first segment.
+ *  @param[out] mixed The destination batch, distinct storage from every @p filled .
+ *  @param[in] stream The GPU's stream.
+ */
+[[nodiscard]] expected_t mix_batches(std::span<multimodal_batch_on_gpu_t const> filled, std::size_t destination,
+                                     multimodal_batch_shape_t const& shape, data_epoch_t data_epoch, u64_t seed,
+                                     u32r1_span_t routes, u32r2_span_t bag_cells, u32r2_span_t bag_first,
+                                     multimodal_batch_on_gpu_t& mixed, executor_stream_t& stream) noexcept;
+
+/**
  *  @brief Shuffles the loaded batches between the GPUs of one multimem_domain — and, once wired,
  *      across the colocated_domain via InfiniBand — so every step trains on a fresh cross-GPU mix.
  *      Uses the single @c multimem_domain_t and @c colocated_domain_t the composition root owns.
@@ -148,6 +169,13 @@ struct multimodal_batch_mixer_t {
      *  them as the contrastive relations read them. */
     [[nodiscard]] u64r2_view_t world_keys(std::size_t local) const noexcept { return world_keys_[local].view(); }
 
+    /** Local member @p local 's @b [world_gpus,max_segments_per_gpu] modalities of every world
+     *  GPU's last mix, indexed like @ref world_keys and read from each segment's source, with text
+     *  standing in for PAD. */
+    [[nodiscard]] nk::tensor_view<modality_t, 2> world_modalities(std::size_t local) const noexcept {
+        return world_modalities_[local].view();
+    }
+
   private:
 
     /** The multimem_domain @c main owns, which outlives the mixer; its barrier brackets every
@@ -176,9 +204,14 @@ struct multimodal_batch_mixer_t {
      *  exchanged, never part of a batch. */
     per_gpu_array<u32r2_tensor_arena_t> world_lengths_ {}, world_sources_ {};
 
-    /** Per-member @b [world_gpus,max_segments_per_gpu] keys of every world GPU's mix, read through
-     *  the sources once the world pass completes them. */
+    /** Per-member @b [world_gpus,max_bags_per_gpu] cells and first segment of every source bag,
+     *  which the routing shares out by cells. */
+    per_gpu_array<u32r2_tensor_arena_t> bag_cells_ {}, bag_first_ {};
+
+    /** Per-member @b [world_gpus,max_segments_per_gpu] keys and modalities of every world GPU's
+     *  mix, read through the sources once the world pass completes them. */
     per_gpu_array<u64r2_tensor_arena_t> world_keys_ {};
+    per_gpu_array<nk::tensor<modality_t, gpu_arena_alloc<modality_t>, 2>> world_modalities_ {};
 
     /** How many multimem_domains the world spans; 1 is the single-NVLink-domain fast path. */
     u32_t domains_ = 1;

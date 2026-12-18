@@ -203,8 +203,10 @@ util::expected_t mesh_t::make(mesh_t& placed, mesh_options_t const& options,
 
 /** The three envelopes the measuring pass fits through, in rows per GPU: small enough that any
  *  model that trains at all can be measured, and far enough apart that the driver's allocation
- *  granularity can't flatten the slope, while the middle one exposes the growth by rows². */
-static constexpr util::u32_t smaller_probe_rows_k = 1u, middle_probe_rows_k = 4u, larger_probe_rows_k = 16u;
+ *  granularity can't flatten the slope, while the middle one exposes the growth by rows². The
+ *  smallest skips the first rows, whose workspaces step down by a megabyte and would bend the
+ *  rows² term negative. */
+static constexpr util::u32_t smaller_probe_rows_k = 4u, middle_probe_rows_k = 16u, larger_probe_rows_k = 32u;
 
 /** A footprint @c fixed+rows · row+rows² · pair in bytes. */
 struct footprint_fit_t {
@@ -377,7 +379,9 @@ struct device_budget_t {
             [[maybe_unused]] util::status_t const gpu_scope = (probe.streams->stream(member)).bind();
             if (gpu_scope.failed())
                 return util::expected_t::fail(util::status_code_t::device_k, "Context entry failed");
-            std::size_t const batches = source_index == 0 ? config.batches_per_fill : 1; // held-out refills per eval
+            // A held-out source refills per eval; a fill of several batches mixes into one more.
+            std::size_t const fill = config.batches_per_fill;
+            std::size_t const batches = source_index != 0 ? 1 : fill + (fill > 1 ? 1 : 0);
             if (util::expected_t allocated = allocate_batches_(probe.arenas[member], config.batch, batches, filled);
                 !allocated)
                 return allocated;
@@ -473,9 +477,10 @@ struct device_budget_t {
                               "late interaction costs rows² times the query span times the columns, so its rows " //
                               "are set, never fitted to memory: pass --rows, or the batch's max_rows_per_device");
     std::size_t const gpus = devices.size();
-    // Configured rows bound the probes too, so a run that names its rows never measures past them.
+    // Configured rows bound the larger probe too, past the smallest by two rows at least.
     util::u32_t const configured_rows = config.batch.max_rows_per_gpu;
-    util::u32_t const larger_probe_rows = configured_rows ? std::clamp(configured_rows, 3u, larger_probe_rows_k)
+    util::u32_t const larger_probe_rows = configured_rows ? std::clamp(configured_rows, smaller_probe_rows_k + 2u,
+                                                                       larger_probe_rows_k)
                                                           : larger_probe_rows_k;
     util::u32_t const middle_probe_rows = fu::min_of(middle_probe_rows_k, larger_probe_rows - 1u);
     footprint_t smaller[util::max_gpus_per_host_k] = {}, middle[util::max_gpus_per_host_k] = {},
@@ -799,10 +804,16 @@ util::expected_t trainer_t::make(trainer_t& placed, mesh_t& mesh, util::cuda_exe
                                                       util::executor_stream_t& stream) noexcept {
     util::f32r2_view_t const saved = checkpoint.float32(name);
     if (saved.empty()) return {};
-    if (saved.extent(0) != 1u || saved.extent(1) != destination.extent(0))
+    // A checkpoint of one group seeds every group of a run that splits them.
+    bool const broadcast = saved.extent(0) == 1u && saved.extent(1) == 1u;
+    if (saved.extent(0) != 1u || (saved.extent(1) != destination.extent(0) && !broadcast))
         return util::expected_t::fail(util::status_code_t::unsupported_k, "{} holds [{},{}], the run [1,{}]", name,
                                       saved.extent(0), saved.extent(1), destination.extent(0));
-    return util::copy_host_to_device(saved.flatten<1>(), destination, stream);
+    if (!broadcast) return util::copy_host_to_device(saved.flatten<1>(), destination, stream);
+    st::basic_vector<util::f32_t> staging;
+    if (st::failed(staging.resize(destination.extent(0), saved[0, 0])))
+        return util::expected_t::fail(util::status_code_t::out_of_memory_k, "{} staging failed", name);
+    return util::copy_host_to_device(std::span<util::f32_t const> {staging}, destination, stream);
 }
 
 /** Download the device vector @p values into @p checkpoint as the @b [1,n] Float32 entry
@@ -853,7 +864,7 @@ util::expected_t trainer_t::resume(sz::string_view_t path) noexcept {
     if (util::expected_t restored = optimizer.load(checkpoint, *streams); !restored) return restored;
     if (util::expected_t drained = synchronize(); !drained)
         return drained; // the uploads read the payload `loaded` maps
-    completed_steps = static_cast<util::u32_t>(checkpoint.step());
+    completed_steps = read_steps = static_cast<util::u32_t>(checkpoint.step());
     return {};
 }
 
@@ -1051,6 +1062,8 @@ util::expected_t trainer_t::reseed() noexcept {
 telemetry_t trainer_t::telemetry(util::optimizer_step_t optimizer_step) noexcept {
     telemetry_t telemetry;
     telemetry.optimizer_step = optimizer_step;
+    telemetry.steps = completed_steps - read_steps;
+    read_steps = completed_steps;
     std::size_t const gpus = replicas.size();
     if (gpus == 0) return telemetry;
     // Accumulate every member's summands before the fold — at wide worlds a lead-only
@@ -1069,11 +1082,13 @@ telemetry_t trainer_t::telemetry(util::optimizer_step_t optimizer_step) noexcept
         if (gpu_scope.failed()) continue;
         cuStreamSynchronize(util::native_stream(streams->stream(member)));
         base_replica_t& replica = replicas[member];
-        util::u32_t dropped = 0; // pageable, so the copy has landed once the call returns
-        if (util::copy_device_to_host(replica.batch.dropped.view(), std::span<util::u32_t> {&dropped, 1},
+        util::u32_t dropped[3] = {}; // pageable, so the copy has landed once the call returns
+        if (util::copy_device_to_host(replica.batch.dropped.view(), std::span<util::u32_t> {dropped},
                                       streams->stream(member)) &&
             util::zero_async(replica.batch.dropped.span(), streams->stream(member)))
-            telemetry.dropped += dropped;
+            telemetry.dropped += dropped[0], telemetry.dropped_pairs += dropped[1],
+                telemetry.dropped_cells += dropped[2];
+        telemetry.cells += telemetry.steps * config.batch.max_rows_per_gpu * config.batch.max_columns_per_row;
         accumulate(token, replica.tokens_summands, streams->stream(member));
         accumulate(image, replica.image_summands, streams->stream(member));
         accumulate(video, replica.video_summands, streams->stream(member));
@@ -1177,7 +1192,12 @@ void telemetry_t::report() const noexcept {
     term("late interaction", late_interaction);
     term("choices", choices);
     line.clear();
-    if (dropped != 0 && util::format_into(line, "            dropped {} segments", dropped)) report_line(line.view());
+    if (dropped != 0 &&
+        util::format_into(
+            line, "            dropped {} segments in {} pairs, {} cells, {:.2f}% of the cells of {} steps", dropped,
+            dropped_pairs, dropped_cells,
+            cells ? 100.0 * static_cast<util::f64_t>(dropped_cells) / static_cast<util::f64_t>(cells) : 0.0, steps))
+        report_line(line.view());
 }
 
 void retrieval_t::report() const noexcept {

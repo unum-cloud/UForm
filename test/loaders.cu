@@ -304,7 +304,7 @@ static void test_glob_spans_depths_and_symlinks() {
     expect_true(!expand_glob(path("/**").view()), "a trailing ** is refused");
 }
 
-/** An entry capped at one pass retires once the world's fills drew exactly its rows, its weight
+/** An entry capped at one pass retires within the fill whose batches drew its rows, its weight
  *  moves to its modality's live entry rather than across modalities, and a run resumed at a later
  *  epoch replays the keyed draws to the same live entries. */
 static void test_mixture_sampler_retires_capped_entries() {
@@ -321,13 +321,13 @@ static void test_mixture_sampler_retires_capped_entries() {
                          !st::failed(entries.push_back(entry_of("text", 2.0, 0, modality_t::text_k))),
                      "entry table alloc failed"))
         return;
-    // Two GPUs refilling on alternate epochs, each fill drawing two batches of two pairs.
+    // Two GPUs refilling on alternate epochs, each batch of a fill drawing its entry for two pairs.
     constexpr std::size_t world_gpus = 2, batches_per_fill = 2, segments = 4, epochs = 2000;
-    constexpr std::size_t fill_pairs = batches_per_fill * (segments / 2);
+    constexpr std::size_t batch_pairs = segments / 2;
     constexpr util::u64_t seed = 0xE90C5ull;
-    std::size_t const rows[3] = {12, 1000, 1000};
+    std::size_t const rows[3] = {12, 1000, 1000}, entry_pairs[3] = {batch_pairs, batch_pairs, batch_pairs};
     auto const make = [&]() noexcept -> expected<ut::mixture_sampler_t> {
-        return ut::mixture_sampler_t::make(entries, rows, world_gpus, batches_per_fill, segments);
+        return ut::mixture_sampler_t::make(entries, rows, entry_pairs, world_gpus, batches_per_fill);
     };
     auto const refills = [](std::size_t epoch, std::size_t gpu) {
         return epoch == 0 || (epoch + gpu * batches_per_fill / world_gpus) % batches_per_fill == 0;
@@ -335,28 +335,33 @@ static void test_mixture_sampler_retires_capped_entries() {
 
     auto [sampler, make_sampler_status] = make();
     if (!expect_true(make_sampler_status, "the sampler should make: {}", make_sampler_status.description_)) return;
-    st::basic_vector<std::size_t> drawn; // per world fill, left zero where a GPU does not refill
-    if (!expect_true(!st::failed(drawn.resize(epochs * world_gpus)), "draw table alloc failed")) return;
-    nk::tensor_span<std::size_t, 2> const draws {drawn.data(), epochs, world_gpus};
-    std::size_t capped_fills = 0, retired_epoch = 0;
+    st::basic_vector<std::size_t> drawn; // per world batch, left zero where a GPU does not refill
+    if (!expect_true(!st::failed(drawn.resize(epochs * world_gpus * batches_per_fill)), "draw table alloc failed"))
+        return;
+    nk::tensor_span<std::size_t, 3> const draws {drawn.data(), {epochs, world_gpus, batches_per_fill}};
+    std::size_t capped_batches = 0, retired_epoch = 0;
     for (std::size_t epoch = 0; epoch != epochs; ++epoch)
         for (std::size_t gpu = 0; gpu != world_gpus; ++gpu)
-            if (refills(epoch, gpu)) {
+            for (std::size_t batch = 0; batch != batches_per_fill && refills(epoch, gpu); ++batch) {
                 std::size_t const entry = sampler.draw(seed, util::data_epoch_t {static_cast<util::u32_t>(epoch)},
-                                                       static_cast<util::u32_t>(gpu), nullptr);
-                draws[epoch, gpu] = entry;
-                if (entry == 0) ++capped_fills, retired_epoch = epoch;
+                                                       static_cast<util::u32_t>(gpu), static_cast<util::u32_t>(batch),
+                                                       nullptr);
+                draws[epoch, gpu, batch] = entry;
+                if (entry == 0) ++capped_batches, retired_epoch = epoch;
             }
-    expect_true(capped_fills * fill_pairs == rows[0], "the capped entry retires after exactly its {} rows, drew {}",
-                rows[0], capped_fills * fill_pairs);
+    // One fill's batches draw over the same live entries, so the last fill may overshoot the cap.
+    expect_true(capped_batches * batch_pairs >= rows[0] && (capped_batches - batches_per_fill) * batch_pairs < rows[0],
+                "the capped entry retires within the fill that draws its {} rows, drew {}", rows[0],
+                capped_batches * batch_pairs);
 
-    std::size_t image_fills = 0, later_fills = 0;
+    std::size_t image_batches = 0, later_batches = 0;
     for (std::size_t epoch = retired_epoch + 1; epoch != epochs; ++epoch)
         for (std::size_t gpu = 0; gpu != world_gpus; ++gpu)
-            if (refills(epoch, gpu)) ++later_fills, image_fills += draws[epoch, gpu] == 1;
-    expect_true(image_fills * 10 >= later_fills * 4 && image_fills * 10 <= later_fills * 6,
-                "the image entry takes the image modality's half of the draws, not a third, got {} of {}", image_fills,
-                later_fills);
+            for (std::size_t batch = 0; batch != batches_per_fill && refills(epoch, gpu); ++batch)
+                ++later_batches, image_batches += draws[epoch, gpu, batch] == 1;
+    expect_true(image_batches * 10 >= later_batches * 4 && image_batches * 10 <= later_batches * 6,
+                "the image entry takes the image modality's half of the draws, not a third, got {} of {}",
+                image_batches, later_batches);
 
     for (std::size_t const resumed_at : {retired_epoch, retired_epoch + 1, epochs / 2}) {
         auto [sampler_resumed, make_sampler_resumed_status] = make();
@@ -366,9 +371,10 @@ static void test_mixture_sampler_retires_capped_entries() {
         bool agrees = true;
         for (std::size_t epoch = resumed_at; epoch != epochs; ++epoch)
             for (std::size_t gpu = 0; gpu != world_gpus; ++gpu)
-                if (refills(epoch, gpu))
+                for (std::size_t batch = 0; batch != batches_per_fill && refills(epoch, gpu); ++batch)
                     agrees &= sampler_resumed.draw(seed, util::data_epoch_t {static_cast<util::u32_t>(epoch)},
-                                                   static_cast<util::u32_t>(gpu), nullptr) == draws[epoch, gpu];
+                                                   static_cast<util::u32_t>(gpu), static_cast<util::u32_t>(batch),
+                                                   nullptr) == draws[epoch, gpu, batch];
         expect_true(agrees, "a run resumed at epoch {} draws as the fresh one did", resumed_at);
     }
 }
@@ -1292,11 +1298,11 @@ static void test_paired_fill_replays_after_back_to_back_fills(ut::mixture_entry_
         return cuStreamSynchronize(util::native_stream(stream)) == CUDA_SUCCESS;
     };
 
-    util::expected_t filled = loader.fill(stream, jpeg, 0u, 0u, first);
-    if (filled) filled = loader.fill(stream, jpeg, 0u, 1u, second);
+    util::expected_t filled = loader.fill(stream, jpeg, 0u, 1u, 0u, first);
+    if (filled) filled = loader.fill(stream, jpeg, 0u, 1u, 1u, second);
     if (!expect_true(filled, "[{}] the back-to-back fills should succeed: {}", name, filled.description_)) return;
     if (!expect_true(read_back(filled_pixels, filled_tokens), "[{}] the first readback", name)) return;
-    if (util::expected_t replayed = loader.fill(stream, jpeg, 0u, 0u, first);
+    if (util::expected_t replayed = loader.fill(stream, jpeg, 0u, 1u, 0u, first);
         !expect_true(replayed, "[{}] the replay should succeed: {}", name, replayed.description_))
         return;
     if (!expect_true(read_back(replayed_pixels, replayed_tokens), "[{}] the replay readback", name)) return;

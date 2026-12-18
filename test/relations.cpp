@@ -9,7 +9,8 @@
  *  One case per mesh, @c {1,1,1} , @c {2,8,16} and @c {4,8,16} , each over keyed bags with PAD
  *  rows: a process numbers its vertices from its first GPU, so a partner's ID lands on the GPU
  *  that holds it, inside the world axis the loss reads, and the attract graph stays symmetric.
- *  Two more cases pin the role rules of one bag and the edge capacity those rules derive.
+ *  More cases pin the role rules of one bag, the edge capacity those rules derive, and how keys
+ *  relate items across bags.
  */
 #undef NDEBUG // ! A test's oracle must stay live in every build
 
@@ -239,6 +240,25 @@ static void test_bag_capacity() {
                 "one edge short of the derived capacity is refused");
 }
 
+/** Keys relate two items by their sample and anchor names: one image under two captions attracts,
+ *  two clips of one source or two items under one caption are ignored, and a keyless negative
+ *  stays a negative of a caption its bag shares. */
+static void test_key_relations() {
+    using relation_t = contrastive_key_relation_t;
+    constexpr util::u64_t caption = 0x1234'5677ull << 32, other_caption = 0x89AB'CDEFull << 32;
+    constexpr util::u64_t image = 0x0BAD'CAFEull | 1u, other_image = 0x0FED'CBA8ull | 1u, source = 0x0DEC'0DE0ull;
+    expect_true(contrastive_key_relation(caption | image, other_caption | image) == relation_t::attract_k,
+                "one image under two captions attracts");
+    expect_true(contrastive_key_relation(caption | source, other_caption | source) == relation_t::ignore_k,
+                "two clips of one source video are ignored");
+    expect_true(contrastive_key_relation(caption | image, caption | other_image) == relation_t::ignore_k,
+                "two images under one caption are ignored");
+    expect_true(contrastive_key_relation(caption | image, other_caption | other_image) == relation_t::unrelated_k &&
+                    contrastive_key_relation(caption | image, 0u) == relation_t::unrelated_k &&
+                    contrastive_key_relation(0u, 0u) == relation_t::unrelated_k,
+                "unrelated and keyless items stay negatives");
+}
+
 int main(int argc, char** argv) {
     start_test_run(argc, argv);
     run_test_case("test_slices_match_world(1, 1, 1)", test_slices_match_world, 1u, 1u, 1u);
@@ -247,5 +267,6 @@ int main(int argc, char** argv) {
     run_test_case("test_bag_roles", test_bag_roles);
     run_test_case("test_bag_bands", test_bag_bands);
     run_test_case("test_bag_capacity", test_bag_capacity);
+    run_test_case("test_key_relations", test_key_relations);
     return finish_test_run();
 }

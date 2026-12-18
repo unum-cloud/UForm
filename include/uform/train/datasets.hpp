@@ -16,12 +16,12 @@
  *  entry names its anchor text column in @c anchor and its positive in @c positive : another text,
  *  or media also named in @c media , the column's name telling the modality. A paired entry may
  *  name hard negatives in @c negative , and text prefixes in @c anchor_prefix and
- *  @c positive_prefix . Each GPU draws one entry by weight per fill and packs its next
- *  @c batches_per_fill batches from it, refilling on its own phase of that period, so the mixer's
- *  world-wide shuffle sees datasets rotate a few GPUs at a time. An entry over Parquet shards may
- *  cap its draws at @c epochs passes over its rows, after which
- *  @ref unum::uform::train::mixture_sampler_t retires it. Pairs route as bags, so one mixture never
- *  mixes them with plain text, whose segments route alone.
+ *  @c positive_prefix . Each GPU draws one entry by weight per batch and packs its next
+ *  @c batches_per_fill batches in one fill, refilling on its own phase of that period, so the
+ *  mixer's world-wide shuffle sees datasets rotate a few GPUs at a time. An entry over Parquet
+ *  shards may cap its draws at @c epochs passes over its rows, after which
+ *  @ref unum::uform::train::mixture_sampler_t retires it. Pairs route as bags, so one mixture
+ *  never mixes them with plain text, whose segments route alone.
  *
  *  A choices entry names its columns in a @c choices object: the text @c state an answer
  *  follows, the legal @c choices bytes, their @c targets probabilities, and the @c group of each
@@ -124,31 +124,35 @@ struct mixture_t {
  *  @brief The entry draw of a mixture, keyed by the run seed, the data epoch and the drawing GPU's
  *      world coordinate, which retires an entry once the run has drawn its @c epochs passes.
  *
- *  A retired entry's weight spreads over its modality's live entries, so the modality shares hold;
- *  a modality with none left spreads over every live entry, and with none at all the draw falls
- *  back to the mixture's weights. Retirement follows from the keyed draws alone, counting the pairs
- *  each fill draws rather than those it admits: before a draw, the sampler replays every world
- *  GPU's fills from data epoch 0, a GPU refilling at epoch 0 and wherever its phase wraps the fill
- *  period, so all GPUs and a resumed run agree on the live entries at every fill.
+ *  An entry's weight is its share of the pairs, so a batch draws an entry by its weight over the
+ *  pairs one of its batches holds. A retired entry's weight spreads over its modality's live
+ *  entries, so the modality shares hold; a modality with none left spreads over every live entry,
+ *  and with none at all the draw falls back to the mixture's weights. Retirement follows from the
+ *  keyed draws alone, counting the pairs each batch draws rather than those it admits: before a
+ *  draw, the sampler replays every world GPU's fills from data epoch 0, a GPU refilling at epoch 0
+ *  and wherever its phase wraps the fill period, so all GPUs and a resumed run agree on the live
+ *  entries at every fill.
  */
 struct mixture_sampler_t {
 
     /**
-     *  @brief Size the counters for @p entries , whose shards hold @p rows rows each, for
-     *      @p world_gpus GPUs packing @p batches_per_fill batches of @p segments segments per fill.
-     *      The @p entries must outlive the sampler.
+     *  @brief Size the counters for @p entries , whose shards hold @p rows rows each and whose
+     *      batches draw @p batch_pairs pairs each, for @p world_gpus GPUs packing
+     *      @p batches_per_fill batches per fill. The @p entries must outlive the sampler.
      *
      *  @par Statuses:
      *  - @c status_code_t::invalid_argument_k An entry caps passes over shards that count no rows.
      */
     [[nodiscard]] static expected<mixture_sampler_t> make(std::span<mixture_entry_t const> entries,
-                                                          std::span<std::size_t const> rows, std::size_t world_gpus,
-                                                          std::size_t batches_per_fill, std::size_t segments) noexcept;
+                                                          std::span<std::size_t const> rows,
+                                                          std::span<std::size_t const> batch_pairs,
+                                                          std::size_t world_gpus,
+                                                          std::size_t batches_per_fill) noexcept;
 
-    /** The entry world GPU @p gpu_index draws at @p data_epoch over the entries live after the
-     *  world's fills before it, printing each retirement through @p report unless null; the epochs
-     *  of successive calls never decrease. */
-    [[nodiscard]] std::size_t draw(u64_t seed, data_epoch_t data_epoch, u32_t gpu_index,
+    /** The entry batch @p batch of world GPU @p gpu_index 's fill draws at @p data_epoch over the
+     *  entries live after the world's fills before it, printing each retirement through @p report
+     *  unless null; the epochs of successive calls never decrease. */
+    [[nodiscard]] std::size_t draw(u64_t seed, data_epoch_t data_epoch, u32_t gpu_index, u32_t batch,
                                    void (*report)(sz::string_view_t) noexcept) noexcept;
 
   private:
@@ -156,8 +160,9 @@ struct mixture_sampler_t {
     /** Whether @p entry is uncapped or has passes left. */
     [[nodiscard]] bool live_(std::size_t entry) const noexcept;
 
-    /** The entry world GPU @p gpu_index draws at @p epoch over @c weight_prefix_ . */
-    [[nodiscard]] std::size_t search_(u64_t seed, u32_t epoch, u32_t gpu_index) const noexcept;
+    /** The entry batch @p batch of world GPU @p gpu_index draws at @p epoch over
+     *  @c weight_prefix_ . */
+    [[nodiscard]] std::size_t search_(u64_t seed, u32_t epoch, u32_t gpu_index, u32_t batch) const noexcept;
 
     /** Rebuild @c weight_prefix_ over the live entries after a retirement at @p epoch , or over
      *  the mixture's weights once none is live, noting that through @p report unless null. */
@@ -166,11 +171,11 @@ struct mixture_sampler_t {
     /** The entries the weights, modalities and caps come from. */
     std::span<mixture_entry_t const> entries_ {};
 
-    /** @b [entries] each entry's rows, the pairs or documents one fill draws from it, and those
+    /** @b [entries] each entry's rows, the pairs or documents one batch draws from it, and those
      *  the replay counted. */
-    st::basic_vector<std::size_t> rows_ {}, fill_pairs_ {}, drawn_pairs_ {};
+    st::basic_vector<std::size_t> rows_ {}, batch_pairs_ {}, drawn_pairs_ {};
 
-    /** @b [entries+1] cumulative live weights, the draw's search table. */
+    /** @b [entries+1] cumulative live weights per batch pair, the draw's search table. */
     st::basic_vector<f64_t> weight_prefix_ {};
 
     /** The world's GPUs and the batches each fill packs, which set every GPU's refill phase. */
@@ -192,10 +197,12 @@ struct dataset_source_t {
 
     /** Make one loader per entry of @p mixture over @p storage , its media decoding on @p pool ,
      *  before the trainer, and charge @p config with the device bytes their reservoirs can take
-     *  outside the arena when one fill packs @p batches_per_fill batches. */
+     *  outside the arena when one fill packs @p batches_per_fill batches. Past one of @p ranks ,
+     *  the GPUs split one pool of rows by stride, as held-out sources do, so that no GPU scores a
+     *  row another one scored. */
     [[nodiscard]] static expected_t open(dataset_source_t& placed, trainer_config_t& config,
                                          loaders::gpu_direct_storage_session_t& storage, mixture_t mixture,
-                                         fu_pool_t pool, std::size_t batches_per_fill) noexcept;
+                                         fu_pool_t pool, std::size_t batches_per_fill, std::size_t ranks) noexcept;
 
     /** Make the loaded batches, the decoder sessions and the mixer of an @ref open source from
      *  @p trainer 's arenas, packing @p batches_per_fill batches per GPU per fill. */
@@ -208,9 +215,15 @@ struct dataset_source_t {
 
   private:
 
-    /** GPU @p member draws one entry by weight, keyed by the run seed, @p data_epoch and its world
-     *  coordinate, and packs its @c batches_per_fill batches from one read of it. */
+    /** GPU @p member draws an entry by weight for each of its @c batches_per_fill batches, keyed by
+     *  the run seed, @p data_epoch , its world coordinate and the batch, and packs the batches of
+     *  one entry from one read of it. */
     [[nodiscard]] expected_t fill_member_(trainer_t& trainer, std::size_t member, data_epoch_t data_epoch) noexcept;
+
+    /** GPU @p member packs @p batches from one read of @p entry . */
+    [[nodiscard]] expected_t fill_entry_(trainer_t& trainer, std::size_t member, std::size_t entry,
+                                         std::span<multimodal_batch_on_gpu_t> batches,
+                                         data_epoch_t data_epoch) noexcept;
 
     /** Rebuild every replica's relations over the world's vertices, PAD read off the mixer's world
      *  lengths: the segments of a bag attract each other, and text alone keeps self-edges. */
@@ -233,11 +246,24 @@ struct dataset_source_t {
     per_gpu_array<loaders::nvjpeg_session_t> jpeg_ {};
     per_gpu_array<loaders::nvdec_session_t> nvdec_ {};
 
-    /** Every GPU's @c batches_per_fill filled batches, which one fill packs from one shard read. */
+    /** Every GPU's @c batches_per_fill filled batches, one read per entry they drew. */
     per_gpu_array<st::basic_vector<multimodal_batch_on_gpu_t>> filled_ {};
 
-    /** Every GPU's batch of this step, swapped in from @c filled_ for the mixer and out after. */
+    /** Every GPU's batch of this step, swapped in from @c filled_ or @c mixed_ for the mixer and
+     *  out after. */
     per_gpu_array<multimodal_batch_on_gpu_t> loaded_ {};
+
+    /** Every GPU's step batch mixed from all its filled ones, its @b [segments] routes, its
+     *  @b [batches_per_fill,max_bags] bag tables, whether its last fill drew several entries, and
+     *  that fill's data epoch; empty for one batch per fill. */
+    per_gpu_array<multimodal_batch_on_gpu_t> mixed_ {};
+    per_gpu_array<u32r1_tensor_arena_t> routes_ {};
+    per_gpu_array<u32r2_tensor_arena_t> bag_cells_ {}, bag_first_ {};
+    per_gpu_array<bool> mixes_ {};
+    per_gpu_array<data_epoch_t> fill_epochs_ {};
+
+    /** The shape of every filled batch, whose bag budget a fill's mix spans. */
+    multimodal_batch_shape_t shape_ {};
 
     /** Every GPU's phase in the fill period, its world coordinate's share of it, so the GPUs refill
      *  on different steps. */
@@ -246,12 +272,20 @@ struct dataset_source_t {
     /** The steps this source served since @ref make , counting the period even for a held-out
      *  source called at sparse epochs; the first refills every GPU. */
     std::size_t served_steps_ = 0;
+
+    /** The GPUs whose paired draws split one pool by stride: all of them for a held-out source. */
+    std::size_t ranks_ = 1;
     multimodal_batch_mixer_t mixer_ {};
 
-    /** @b [gpus,segments] every mixed segment's bag, length and role across this process's GPUs,
-     *  landed for the relations. */
+    /** @b [gpus,segments] every mixed segment's bag, length, role and modality across this
+     *  process's GPUs, landed for the relations, and the temperature group each row takes. */
     u32r2_tensor_pinned_t bags_ {}, lengths_ {};
     nk::tensor<segment_role_t, pinned_alloc<segment_role_t>, 2> roles_ {};
+    nk::tensor<modality_t, pinned_alloc<modality_t>, 2> modalities_ {};
+    nk::tensor<temperature_group_t, pinned_alloc<temperature_group_t>, 2> groups_ {};
+
+    /** @b [segments] the temperature group of every bag tag, the relations' host scratch. */
+    st::basic_vector<temperature_group_t> bag_groups_ {};
 
     /** One GPU's attract, repel and ignore sets. */
     contrastive_edges_pinned_t edges_ {};
