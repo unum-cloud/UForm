@@ -949,11 +949,16 @@ util::expected_t contrastive_segments_t::score_(util::bf16r2_view_t vertices,
     // Score: every subgraph's raw dots per segment over the column slices of the full `[·,hidden]`
     // tiles in that segment's prefix band; each plane adds the previous one, so plane p IS prefix
     // p's raw dot.
+    // NumKong reads only its stream's device, so a peer's tower stages in backward-only scratch.
+    util::bf16r2_span_t const to_vertices_local {to_vertices_transposed_.data(), config_.to_vertices_per_gpu, hidden};
     for (std::size_t subgraph_index = 0; subgraph_index != gpu_subgraphs.extent(0); ++subgraph_index) {
         gpu_subgraph_t const subgraph = gpu_subgraphs[subgraph_index];
         launched = util::launch_kernel(&contrastive_prefix_norms_kernel_, neighbor_grid, block_shape, stream,
                                        subgraph.to_vertices,
                                        util::f32r2_span_t {to_vertex_norms_[subgraph_index, nk::slice]}, prefixes_);
+        if (launched)
+            launched = util::copy_device_to_device(subgraph.to_vertices.flatten<1>(), to_vertices_local.flatten<1>(),
+                                                   stream);
         if (!launched) return launched;
         for (util::u32_t segment = 0; segment != prefix_count; ++segment) {
             util::u32_t const segment_begin = prefixes_.segment_begin(segment);
@@ -961,7 +966,7 @@ util::expected_t contrastive_segments_t::score_(util::bf16r2_view_t vertices,
             auto const band = nk::range(segment_begin, segment_begin + segment_width);
             util::f32r2_span_t const raw_dot_plane = raw_dot_[segment, subgraph_index, nk::slice];
             util::expected_t product = multiply(vertices[nk::all, band, nk::slice],
-                                                subgraph.to_vertices[nk::all, band, nk::slice], raw_dot_plane);
+                                                to_vertices_local[nk::all, band, nk::slice], raw_dot_plane);
             if (product && segment != 0) {
                 util::f32r2_view_t const previous_plane = raw_dot_[segment - 1u, subgraph_index, nk::slice];
                 product = util::numkong_result(

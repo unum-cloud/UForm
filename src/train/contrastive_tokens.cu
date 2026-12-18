@@ -607,10 +607,14 @@ util::expected_t contrastive_tokens_t::score(std::size_t subgraph_index, gpu_que
                                    std::size_t {config_.query_tokens_per_gpu},
                                    std::size_t {util::kernel_block_size_default_k / util::warp_size_k})),
                                1u, 1u};
-    util::expected_t staged = util::zero_async(raw_scores, stream);
+    // NumKong reads only its stream's device, so a peer's query tile stages in local scratch.
+    util::bf16r2_span_t const query_vectors {query_tile_transposed_.data(), config_.query_tokens_per_gpu,
+                                             config_.width};
+    util::expected_t staged = util::copy_device_to_device(subgraph.query_vectors.flatten<1>(),
+                                                          query_vectors.flatten<1>(), stream);
+    if (staged) staged = util::zero_async(raw_scores, stream);
     for (std::size_t band_index = 0; staged && band_index != bands_(); ++band_index) {
-        staged = util::multiply_bf16(subgraph.query_vectors,
-                                     packed_band_(packed_documents_, band_pack_bytes_, band_index),
+        staged = util::multiply_bf16(query_vectors, packed_band_(packed_documents_, band_pack_bytes_, band_index),
                                      band_products_.span(), numerics_, stream);
         if (staged)
             staged = util::launch_kernel(&contrastive_tokens_band_max_kernel_, row_warps_grid, block_shape, stream,
@@ -633,13 +637,16 @@ util::expected_t contrastive_tokens_t::force(std::size_t subgraph_index, gpu_que
     dim3 const row_warps_grid {static_cast<util::u32_t>(util::divide_round_up(
                                    queries, std::size_t {util::kernel_block_size_default_k / util::warp_size_k})),
                                1u, 1u};
+    util::bf16r2_span_t const query_vectors {query_tile_transposed_.data(), queries, width};
     util::expected_t staged = util::transpose_bf16(subgraph.query_vectors, query_tile_transposed_.span(), stream);
     if (staged)
         staged = util::pack_bf16(query_tile_transposed_.view(), packed_queries_transposed_.span(), numerics_, stream);
+    // Once packed, the transpose scratch holds the local copy of a peer's query tile.
+    if (staged)
+        staged = util::copy_device_to_device(subgraph.query_vectors.flatten<1>(), query_vectors.flatten<1>(), stream);
     if (staged) staged = util::zero_async(query_grad, stream);
     for (std::size_t band_index = 0; staged && band_index != bands_(); ++band_index) {
-        staged = util::multiply_bf16(subgraph.query_vectors,
-                                     packed_band_(packed_documents_, band_pack_bytes_, band_index),
+        staged = util::multiply_bf16(query_vectors, packed_band_(packed_documents_, band_pack_bytes_, band_index),
                                      band_products_.span(), numerics_, stream);
         if (staged)
             staged = util::launch_kernel(&contrastive_tokens_band_grad_kernel_, row_warps_grid, block_shape, stream,
