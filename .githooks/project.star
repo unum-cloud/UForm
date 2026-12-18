@@ -1,7 +1,7 @@
 # UForm's own checks, behind the settings the shared checks read.
 
 settings(
-    shared_sha256 = "b23b303a32223c54ba5581b2176886a5a52fbed37f68bfd8bdeb9631a6e9402b",
+    shared_sha256 = "49b149dbc5cb20015f78a1854999ee1e2119d5ce622b1e20eb016d4f33cd00ba",
     project_name = "UForm",
     project_namespace = "unum::uform",
     project_include_prefix = "uform",

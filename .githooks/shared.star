@@ -3426,8 +3426,16 @@ def _binding_prose_filled(c):
     held = []
     previous_flowing = False
     previous_marker = ""
+    in_metadata = False
     for record in _binding_scan(c):
         body = record["body"]
+        # A PEP 723 `# /// script` block holds TOML, not prose, up to its closing `# ///`.
+        if re.match(r"///", body) or in_metadata:
+            in_metadata = re.match(r"///\s*\S", body) != None or (in_metadata and body.strip() != "///")
+            reports.extend(paragraph_room(c, held, _characters))
+            held = []
+            previous_flowing = False
+            continue
         note_marker = ""
         note = re.match(r"[?!]\s+", body)
         if note:
@@ -3453,6 +3461,11 @@ def _binding_prose_filled(c):
                             "            fits under the paragraph's widest line, so pull the word up or re-flow:")]
 
 check("binding_prose_filled", _binding_prose_filled, paths = BINDING_SOURCES, view = "raw")
+example(accepts = "binding_prose_filled", path = "python/probe.py", text = source_file("python/probe.py", r"""# /// script
+# requires-python = ">=3.12"
+# dependencies = ["numpy"]
+# ///
+"""))
 example(rejects = "binding_prose_filled", path = "rust/probe.rs", text = source_file("rust/probe.rs", r"""/// Computes the probe over every row of the input, accumulating in f64 so the long rows stay exact,
 /// and writes
 /// one value per row back into the output.
@@ -4110,10 +4123,11 @@ example(accepts = "python_attributes_use_docstrings", path = "golang/probe.go", 
 func Probe() {}
 """))
 check("python_arguments_unaligned", paths = ["*.py", "*.pyi"], view = "raw",
-      patterns = {"aligned": r"^\s+[A-Za-z_][A-Za-z0-9_]*( \([^)]*\))?:  +[^\s#]"},
+      patterns = {"aligned": r"^\s+[A-Za-z_][A-Za-z0-9_]*( \([^)]*\))?:  +[^\s#]", "table": r"\S\s+#\s"}, unless = ["table"],
       message = "{path} aligns docstring arguments into a column by hand; put one space after the colon:")
 example(rejects = "python_arguments_unaligned", path = "python/probe.py", text = source_file("python/probe.py", "\"\"\"Probes a value.\n\nArgs:\n    value:   The value.\n    count:   How many times.\n\"\"\"\n"))
 example(accepts = "python_arguments_unaligned", path = "python/probe.py", text = source_file("python/probe.py", "\"\"\"Probes a value.\n\nArgs:\n    value: The value.\n    count: How many times.\n\"\"\"\n"))
+example(accepts = "python_arguments_unaligned", path = "python/probe.py", text = source_file("python/probe.py", "\"\"\"Writes rows of:\n\n    mp4:       binary        # one clip\n    captions:  list<string>  # its descriptions\n\"\"\"\n"))
 
 # endregion Binding Docs
 
@@ -4350,7 +4364,7 @@ def _proper_names_capitalized(c):
         text = c.lines()[line - 1]
         if not re.search(r"^\s*(//|/\*|\*|#)", text):
             continue
-        if re.search(PROPER_NAMES, re.sub(r"https?://[^\s]*", "", re.sub("`[^`]*`", "", text))):
+        if re.search(PROPER_NAMES, re.sub(r"https?://[^\s]*", "", re.sub("`[^`]*`|\"[^\"]*\"", "", text))):
             miscased.append(line)
     if not miscased:
         return []
