@@ -233,16 +233,18 @@ CSAM is entirely out of scope.
 - ✔ [ToxiGen][toxigen]: safety; parquet; ~260K implicit toxic/benign statements over 13 groups; text+label ¹
 - ✔ [Civil Comments][civilcom]: safety; parquet; ~1.9M real comments with continuous toxicity scores; text+label, CC0 ²
 - 🔜 [Hateful Memes][hmemes]: safety; —; multimodal hate; Meta/DrivenData-gated, non-commercial — not HF-stageable ³
-- 🔜 [XD-Violence][xdv]: safety; —; weakly-labeled violence; HF mirror ships features, not raw media ⁴
-- 🔜 [UCF-Crime][ucfc]: safety; —; 13 real-crime surveillance classes; zip video, license tag needs vetting ⁵
+- ✔ [XD-Violence][xdv]: safety; mp4 → parquet; weakly-labeled violence, listed under Video ⁴
+- ✔ [UCF-Crime][ucfc]: safety; zip → parquet; 13 real-crime surveillance classes, listed under Video ⁵
 
 > ¹ `toxigen`, acquired via `uv run scripts/data/download_toxigen.py` (the `hf_snapshot` source kind; configs annotated+train → flat text/label/toxicity_score/target_group/source).
 > RESEARCH-USE: no SPDX license on HF — vet before commercial.
 > `label==1/0` is the unsafe/safe contrastive split.
 > ² `civil_comments`, acquired via `uv run scripts/data/download_civil_comments.py` (the `hf_snapshot` source kind; same flat schema; label from toxicity ≥ 0.5).
 > ³ Original gated via DrivenData under a Meta research-only / non-commercial agreement; HF mirrors are unlicensed re-uploads — not staged.
-> ⁴ `jherng/xd-violence` (MIT tag) exposes C3D/I3D/Swin `.npy` features + copyrighted movie clips; doesn't fit the raw-media parquet loaders.
-> ⁵ `jinmang2/ucf_crime` (cc0 tag) ships anomaly/normal video zips; raw-video → parquet repack + license-provenance vetting required before staging.
+> ⁴ `jherng/xd-violence` (MIT tag) ships the raw MP4 clips beside C3D/I3D/Swin `.npy` features.
+
+`uv run scripts/data/download_xd_violence.py` pulls only the clips and cuts them like the other Video sets.
+> ⁵ `jinmang2/ucf_crime` (cc0 tag) ships anomaly/normal video zips; `uv run scripts/data/download_ucf_crime.py` joins them to the UCA sentences, and the license provenance still needs vetting.
 
 Civil Comments is CC0-1.0, commercial-OK.
 
@@ -390,14 +392,35 @@ Per-pixel labels train segmentation, and some double as redaction data.
 
 Captioned clips train the video-text contrastive objective.
 
-- ✔ [MSR-VTT][msrvtt]: video-text; parquet; 9K clips, \~20 captions each, 8 hard negatives ¹
+- ✔ [MSR-VTT][msrvtt]: video-text; parquet; 9K clips, \~20 captions each, 8 hard negatives ¹ ⁸
 - ✔ [WebVid-10M][webvid]: video-text; WebDataset → parquet; 10M caption → clip pairs ²
 - ✔ [Panda-70M][panda70m]: video-text; WebDataset → parquet; captioned clips, testing split staged ²
 - ✔ [Kinetics-400][kinetics]: video, action; tar.gz → parquet; 400 action classes as captions ²
 - ✔ [DiDeMo][didemo]: video-text; tar → parquet; \~10K Flickr clips, \~4 ordered moment captions each ⁴
 - ✔ [MeViS][mevis]: video-text; frames → parquet; \~2K clips, \~33K referring motion expressions ⁵
 - ✔ [VATEX][vatex]: video-text; YouTube fetch → parquet; \~29K clips, 20 captions each (10 EN + 10 ZH) ⁶
-- ✔ [ActivityNet Captions][activitynet]: video-text; YouTube fetch → parquet; \~15K videos, \~3.65 dense captions each ⁶
+- ✔ [ActivityNet Captions][activitynet]: video-text; YouTube fetch → parquet; \~15K videos, \~3.65 dense captions each ⁶ ⁸
+- ✔ [MSVD][msvd]: video-text; zip → parquet; 1,300 train and validation clips, \~40 captions each ⁷
+- ✔ [TVPReid][tvpreid]: video-text, person re-identification; mp4 → parquet; 5,739 surveillance tracklets, 2 appearance-and-action descriptions each ⁷
+- ✔ [BodyCam-VQA][bodycam]: video-text; zip → parquet; 288 one-minute police body-camera videos, WhisperX utterances as captions ⁷
+- ✔ [AVA][ava]: video, action; S3 → parquet; 235 films, minutes 15 to 30 captioned by per-second atomic actions ⁷
+- ✔ [Real Life Violence][rlv]: safety, video; zip → parquet; 2,000 street clips, fight or non-violent ⁷
+- ✔ [UCF-Crime][ucfc]: safety, video-text; zip → parquet; 1,544 surveillance videos captioned by UCA's 19K time-stamped sentences ⁷
+- ✔ [Nexar][nexar]: safety, video; mp4 → parquet; 1,500 dashcam videos, collision or near-miss spans and driving conditions ⁷
+- ✔ [MRVS][mrvs]: safety, video-text; mp4 → parquet; 20 long public-safety recordings, 170 timed events ⁷
+- ✔ [HMDB-51][hmdb51]: video, action; avi → parquet; 6,766 clips over 51 actions, uncaptioned, the action and file-name tags as grounding ⁷ ⁸
+- ✔ [Shoplifting][shoplifting]: safety, video; zip → parquet; 855 store-camera clips, uncaptioned, no per-video label in the release ⁷
+- ✔ [CaReBench][carebench]: video-text; zip → parquet; 1,000 videos with detailed, spatial and temporal human captions, events and objects as grounding ⁷
+- ✔ [VideoDetailCaption][vdc]: video-text; zip → parquet; 499 ActivityNet videos with one detailed description each ⁷
+- ✔ [MEVID][mevid]: surveillance, video; S3 → parquet; 289 five-minute 1080p recordings, uncaptioned, site and camera as grounding ⁷
+- ✔ [MEVA][meva]: surveillance, video, activity; S3 → parquet; 3,956 five-minute 1080p recordings, uncaptioned, 37 ActEV activities on 1,456 of them as grounding ⁷
+- ✔ [Charades][charades]: video-text, action; zip → parquet; 7,985 training videos of indoor activity, crowd-written descriptions as captions, 157 timed actions, scene and objects as grounding ⁷
+- ✔ [XD-Violence][xdv]: safety, video; mp4 → parquet; 3,950 training videos, filename labels as captions and grounding ⁷
+- ✔ [RWF-2000][rwf2000]: safety, video; tar.gz → parquet; 1,600 five-second surveillance clips, fight or non-fight, Motion JPEG transcoded ⁷
+- ✔ [DiDeMo moments][didemo]: video-text; tar → parquet; 8,395 Flickr videos cut into clips captioned by the moments they show, via `download_didemo_clips.py` ⁷
+- ✔ [PE-Video][pevideo]: video-text; tar → parquet; 95K motion-centred stock videos, description captions and keyword grounding ⁷
+- ✔ [LoVR][lovr]: video-text; split tar.gz → parquet; 467 long videos as 40K captioned scenes ⁷
+- ✔ [FineVideo](https://huggingface.co/datasets/HuggingFaceFV/finevideo): video-text; parquet → parquet; 43K YouTube videos streamed a few Parquet files at a time, timed activity and scene captions, props and content categories as grounding ⁷
 - 🔜 [Something-Something v2][somethingv2]: video, action; webm → parquet; temporal action, 220K clips
 - ✔ [HowTo100M][howto100m]: video-text; YouTube fetch → parquet; \~136M narrated clips, per-clip ASR captions ³
 - 🔜 [HowToGround1M][howtoground1m] / [iGround][iground]: grounded video-text; JSONL → parquet; automatic / manual box supervision; media acquired separately; CC BY-NC-SA 4.0, non-commercial
@@ -412,6 +435,13 @@ Captioned clips train the video-text contrastive objective.
 > ⁴ The per-moment descriptions are packed into a `captions` list<string> by the `webdataset` source kind, which muxes the MP4 tars to parquet inline; no external fetch.
 > ⁵ The `webdataset` source kind re-encodes each clip's JPEG frames to MP4 (ffmpeg) and packs the referring motion expressions into a `captions` list<string>.
 > ⁶ Fetched on demand from YouTube by its media-fetch downloader.
+> ⁷ Cut by `scripts/data/repack_video_clips.py` into keyframe-aligned clips of about 10 s.
+
+`repack_video_clips.py` stream-copies each clip, or first transcodes it to 8-bit H.264 when the codec is outside `video_codec_t` or deeper than 8 bits.
+Clips some description overlaps go to `clips-*` shards and the rest to `uncaptioned-*`, with labels in a `grounding` column.
+Sources are cut, uploaded and retired in batches of at most 30 GB with `--bucket` and `--retire-with`.
+> An official test or validation split, where the release has one, is held out of training and packed apart into `<set>-heldout` shards by the same downloader with `--held-out`.
+> ⁸ `download_msrvtt_clips.py`, `download_hmdb51_clips.py` and `download_activitynet_captions_clips.py` cut the mirrors that ship the videos into the same clip shards, beside the downloaders above.
 
 The dense masks are dropped (mask-head loader out of scope), and expressions refer to sub-clip object motion, so treat MeViS as supplementary video-text rather than a precision benchmark.
 The downloaders are `uv run scripts/data/download_vatex.py` / `uv run scripts/data/download_activitynet_captions.py`, because the media is not redistributable.
@@ -425,6 +455,23 @@ The HowTo100M downloader streams a bounded per-clip ASR-caption parquet index (`
 [mevis]: https://github.com/henghuiding/MeViS
 [vatex]: https://eric-xw.github.io/vatex-website/
 [activitynet]: https://cs.stanford.edu/people/ranjaykrishna/densevid/
+[msvd]: https://huggingface.co/datasets/friedrichor/MSVD
+[tvpreid]: https://huggingface.co/datasets/bassatbassat/TVPReid
+[bodycam]: https://huggingface.co/datasets/BodyCam-VQA/BWC-VideoText-359
+[ava]: https://research.google.com/ava/
+[rlv]: https://huggingface.co/datasets/34data/real-life-violence
+[nexar]: https://huggingface.co/datasets/akhil0790/nexar_collision_prediction
+[mrvs]: https://huggingface.co/datasets/Puqi7/MRVS_anomaly_long_video_dataset
+[rwf2000]: https://huggingface.co/datasets/DanJoshua/RWF-2000
+[pevideo]: https://huggingface.co/datasets/facebook/PE-Video
+[lovr]: https://huggingface.co/datasets/debugger123/LoVR-benchmark
+[hmdb51]: https://huggingface.co/datasets/CVML-TueAI/HMDB51
+[shoplifting]: https://huggingface.co/datasets/34data/shoplifting-videos
+[carebench]: https://huggingface.co/datasets/MCG-NJU/CaReBench
+[vdc]: https://huggingface.co/datasets/lmms-lab/VideoDetailCaption
+[mevid]: https://github.com/Kitware/MEVID
+[meva]: https://mevadata.org/
+[charades]: https://prior.allenai.org/projects/charades
 [webvid]: https://github.com/m-bain/webvid
 [panda70m]: https://snap-research.github.io/Panda-70M/
 [kinetics]: https://github.com/cvdfoundation/kinetics-dataset

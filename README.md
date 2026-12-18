@@ -181,6 +181,11 @@ uform_base --tier small --mixture scripts/mixtures/text_contrastive.json --objec
 | large  |              2048 |    24 |    \~1.6 B |                         1e-4 |              128 |
 | xl     |              2048 |    48 |    \~3.2 B |                         1e-4 |              128 |
 
+Choose the tier that gives the best retrieval quality within the latency and memory budgets of the target hardware.
+For small CPU models, the working set of weights and activations must fit the available cache or on-chip SRAM budget.
+On datacenter GPUs, a wider model can use more of the Tensor Cores and finish in the same time as a narrower one.
+[Comparing tiers](include/uform/train/README.md#comparing-tiers) describes how to test that tradeoff.
+
 The pooled embedding trains the nested prefixes of 64, 128, 256, 512 and 1024 dimensions that fit the tier, plus its full width.
 Every tier takes 4,096-byte rows in text-only runs and 1,024-token rows in any run with media, where an image or a 10.24 s audio clip fills half a row and a video clip a full one.
 Parameters count the blocks, the byte embedding and the pooled-embedding head, without the frontends and reconstruction heads a mixture attaches, and `--learning-rate` overrides the tier's peak.

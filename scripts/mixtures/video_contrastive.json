@@ -3,13 +3,77 @@
   "datasets": [
     {
       "name": "msrvtt_captions",
-      "weight": 1.0,
+      "weight": 0.1355,
       "glob": "data/msrvtt-captions/train_9k.parquet",
       "anchor": "captions",
       "positive": "mp4",
       "media": "mp4",
       "negative": "negative_indices",
       "positives_per_caption": 8
+    },
+    {
+      "name": "ava",
+      "weight": 0.2075,
+      "glob": "data/ava/clips-*.parquet",
+      "anchor": "captions",
+      "positive": "mp4",
+      "media": "mp4"
+    },
+    {
+      "name": "bodycam_vqa",
+      "weight": 0.0527,
+      "glob": "data/bodycam-vqa/clips-*.parquet",
+      "anchor": "captions",
+      "positive": "mp4",
+      "media": "mp4"
+    },
+    {
+      "name": "mrvs",
+      "weight": 0.037,
+      "glob": "data/mrvs/clips-*.parquet",
+      "anchor": "captions",
+      "positive": "mp4",
+      "media": "mp4"
+    },
+    {
+      "name": "msvd",
+      "weight": 0.0544,
+      "glob": "data/msvd/clips-*.parquet",
+      "anchor": "captions",
+      "positive": "mp4",
+      "media": "mp4"
+    },
+    {
+      "name": "nexar",
+      "weight": 0.0848,
+      "glob": "data/nexar/clips-*.parquet",
+      "anchor": "captions",
+      "positive": "mp4",
+      "media": "mp4"
+    },
+    {
+      "name": "real_life_violence",
+      "weight": 0.065,
+      "glob": "data/real-life-violence/clips-*.parquet",
+      "anchor": "captions",
+      "positive": "mp4",
+      "media": "mp4"
+    },
+    {
+      "name": "tvpreid",
+      "weight": 0.116,
+      "glob": "data/tvpreid/clips-*.parquet",
+      "anchor": "captions",
+      "positive": "mp4",
+      "media": "mp4"
+    },
+    {
+      "name": "ucf_crime",
+      "weight": 0.2471,
+      "glob": "data/ucf-crime/clips-*.parquet",
+      "anchor": "captions",
+      "positive": "mp4",
+      "media": "mp4"
     }
   ]
 }

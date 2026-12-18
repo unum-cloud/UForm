@@ -20,6 +20,18 @@ Each header holds one part of a training run:
 - `introspect.cuh`: the run's one telemetry ledger.
 - `trainer.hpp`: the mesh every trainer of a process shares, and the trainer stepping one run.
 
+## Comparing Tiers
+
+Set a latency budget for each target device and workload, then compare retrieval quality among the tiers that meet it.
+Hold the input resolution, frame sampling, batch size, precision and output representation fixed within each comparison.
+Report recall at a fixed rank alongside median and p95 latency, throughput and peak working set.
+For video, measure decoding, encoding and end-to-end latency separately.
+
+- __CPUs and embedded devices__ need small models whose active weights and intermediate tensors fit the target cache or SRAM budget.
+  Measure cache misses and memory traffic at the intended concurrency.
+- __Datacenter GPUs__ can run wider layers in the same time when a narrow layer leaves Tensor Cores idle.
+  Compare widths at fixed depth, measure Tensor Core utilization and keep the most accurate model that meets the latency budget.
+
 ## Spectral Regularization
 
 The attention pool distills the per-byte encoder output into one embedding, and every retrieval query, image-text match and similarity score runs through that one vector.
