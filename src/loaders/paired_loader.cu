@@ -587,15 +587,13 @@ util::expected_t paired_loader_parquet_t::fill(util::executor_stream_t& gpu_stre
     if (modality_ != modality_t::video_k)
         return util::expected_t::fail(util::status_code_t::invalid_argument_k, "the {} column holds no videos",
                                       positive_.view());
-    video_batch_shape_t video = shape_.video;
-    video.frame_stride = fu::max_of(video.frame_stride, 1u);
     return fill_(gpu_stream, gpu_rank, training_step, batches,
                  [&](multimodal_batch_on_gpu_t& loaded, std::size_t row_begin, std::size_t row_end, column_view_t tape,
                      util::u64r1_view_t drawn, segment_shapes_span_t shapes, util::u32r1_span_t offsets,
                      util::u32r1_span_t lengths, modality_span_t modalities) noexcept {
                      pixel_tubes_span_t const tubes = loaded.videos[nk::range(row_begin, row_end), nk::slice];
-                     return decode_videos(decoder, pool_, tape, drawn, {&video, 1}, tubes, shapes, offsets, lengths,
-                                          modalities, gpu_stream);
+                     return decode_videos(decoder, pool_, tape, drawn, {&shape_.video, 1}, tubes, shapes, offsets,
+                                          lengths, modalities, gpu_stream);
                  });
 }
 

@@ -153,7 +153,7 @@ struct fill_coords_arguments_t {
     u64_t addresses[7] = {};
     metal_layout_t layout;
     metal_view_t image_shapes, video_shapes, coords;
-    u32_t tube_frames = 0, frame_stride = 0, positions = 0;
+    u32_t tube_frames = 0, positions = 0;
 };
 
 struct gather_bytes_arguments_t {
@@ -198,7 +198,7 @@ struct bytes_arguments_t {
 };
 
 static_assert(sizeof(metal_view_t) == 48 && sizeof(metal_layout_t) == 192, "Views travel as the kernels read them");
-static_assert(sizeof(fill_layout_arguments_t) == 168 && sizeof(fill_coords_arguments_t) == 408 &&
+static_assert(sizeof(fill_layout_arguments_t) == 168 && sizeof(fill_coords_arguments_t) == 400 &&
                   sizeof(gather_bytes_arguments_t) == 392 && sizeof(stage_patches_arguments_t) == 456 &&
                   sizeof(stage_frames_arguments_t) == 336 && sizeof(mrope_arguments_t) == 296 &&
                   sizeof(quantize_arguments_t) == 168 && sizeof(rescale_arguments_t) == 232 &&
@@ -1343,14 +1343,14 @@ nk_status_t ue::vram_apple_entries_kit_t::fill_layout(u32r1_view_t lengths, u32r
 
 nk_status_t ue::vram_apple_entries_kit_t::fill_coords(segment_layout_t layout, nk::tensor_view<u16_t, 2> image_shapes,
                                                       nk::tensor_view<u16_t, 2> video_shapes, u32_t tube_frames,
-                                                      u32_t frame_stride, u32_t positions, i16r2_span_t coords,
+                                                      u32_t positions, i16r2_span_t coords,
                                                       vram_apple_entries_kit_t::stream_t& record) noexcept {
     nk_stream_t const stream = raw(record);
     fill_coords_arguments_t arguments;
     arguments.layout = layout_of_(layout);
     arguments.image_shapes = view_of_(image_shapes), arguments.video_shapes = view_of_(video_shapes);
     arguments.coords = view_of_(coords);
-    arguments.tube_frames = tube_frames, arguments.frame_stride = frame_stride, arguments.positions = positions;
+    arguments.tube_frames = tube_frames, arguments.positions = positions;
     return launch_(kernel_t::fill_coords_k, layout.lengths.extent(0), entries_block_threads_k, stream,
                    {first_of_(layout.grid_offsets), first_of_(layout.lengths), first_of_(layout.packed_offsets),
                     first_of_(layout.modality), first_of_(image_shapes), first_of_(video_shapes), first_of_(coords)},

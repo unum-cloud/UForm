@@ -61,6 +61,10 @@ struct demuxed_t {
     /** @b [packets+1] packet boundaries into @ref annex_b ; a raw Annex-B input is one packet. */
     st::basic_vector<u64_t> packet_offsets {};
 
+    /** @b [packets] each packet's position in display order, ranked by its presentation stamp;
+     *  empty when a stamp is missing or repeated, as in a raw Annex-B input. */
+    st::basic_vector<u32_t> display_order {};
+
     /** The elementary-stream codec. */
     video_codec_t codec = video_codec_t::h264_k;
 
@@ -89,9 +93,9 @@ struct demuxed_t {
 /**
  *  @brief Decode @p clip in software and scatter its sampled frames into a segment's tube cells.
  *
- *  Displayed frame @c (tg · tube_frames+t) · frame_stride becomes tube frame @c t of temporal group
- *  @c tg , as the NVIDIA tile kernel samples, each scaled to @c (patch_columns · P,patch_rows · P)
- *  and converted to RGB. Frames a short clip lacks stay zero.
+ *  Compact frame @c tg · tube_frames+t is the displayed frame @ref video_sampled_frame picks, as
+ *  the NVIDIA loader samples, and becomes tube frame @c t of temporal group @c tg , scaled to
+ *  @c (patch_columns · P,patch_rows · P) and converted to RGB. Frames a short clip lacks stay zero.
  *
  *  @param[in] clip The demuxed clip.
  *  @param[in] grid The segment's factorization, from @ref unum::uform::media::video_tube_grid .

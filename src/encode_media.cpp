@@ -52,7 +52,7 @@ struct images_packer_t {
 /** The video modality's slice of @p geometry , as the planner and the decoder take it. */
 static ue::video_batch_shape_t video_shape_of(ue::geometry_t const& geometry) noexcept {
     return {geometry.video_patch_side, geometry.video_channels, geometry.video_tube_frames,
-            geometry.video_frame_stride ? geometry.video_frame_stride : 1};
+            geometry.video_frame_stride};
 }
 
 /** MP4 or WebM clips, demuxed to plan their tubes and decoded in software. */
@@ -80,7 +80,8 @@ struct videos_packer_t {
         if (!status) return media_failure(status.status_, "A clip could not be demuxed");
         ue::video_batch_shape_t const shape = video_shape_of(geometry);
         um::video_grid_t const grid = um::video_tube_grid(clip.frames, clip.extent, shape, geometry.columns);
-        std::size_t const sampled = util::divide_round_up(clip.frames ? clip.frames : 1, shape.frame_stride);
+        std::size_t const sampled = util::divide_round_up(clip.frames ? clip.frames : 1,
+                                                          shape.frame_stride ? shape.frame_stride : 1);
         plan.tokens = static_cast<util::u32_t>(grid.temporal_groups) * grid.patch_rows * grid.patch_columns;
         plan.spanned = util::divide_round_up(sampled, shape.tube_frames) *
                        native_patches(clip.extent, geometry.video_patch_side);

@@ -303,7 +303,7 @@ public struct VideoShape: Sendable {
     public var patchSide: Int
     /// Frames one tube folds ahead of its patch; zero derives two.
     public var tubeFrames: Int
-    /// Source frames between sampled ones; zero derives one.
+    /// Source frames between sampled ones; zero spreads them over the whole clip.
     public var frameStride: Int
     /// Channels every pixel has; zero derives three.
     public var channels: Int

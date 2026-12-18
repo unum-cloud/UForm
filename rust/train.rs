@@ -487,7 +487,7 @@ pub struct VideoShape {
     pub patch_side: usize,
     /// Frames one tube folds ahead of its patch; zero derives two.
     pub tube_frames: usize,
-    /// Source frames between sampled ones; zero derives one, every frame.
+    /// Source frames between sampled ones; zero spreads them over the whole clip.
     pub frame_stride: usize,
     /// Channels every pixel has; zero derives three.
     pub channels: usize,

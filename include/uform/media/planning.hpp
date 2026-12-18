@@ -100,9 +100,10 @@ struct video_grid_t {
  *      @c (frames,width,height) — the image grid with a temporal axis folded ahead of the patch.
  *
  *  The rows and columns tile the native frame at the shape's @c patch_side ; the temporal groups
- *  pack the @c frame_stride -sampled frames into @c tube_frames -deep tubes. A footprint under
- *  @p columns grows its frame until the clip fills the row; one over it is scaled toward its own
- *  shape by a cube root, then trimmed on its largest axis until it fits one row.
+ *  pack the frames into @c tube_frames -deep tubes, every frame of the clip when the shape's
+ *  @c frame_stride is 0 and every @c frame_stride -th otherwise. A footprint under @p columns grows
+ *  its frame until the clip fills the row; one over it is scaled toward its own shape by a cube
+ *  root, then trimmed on its largest axis until it fits one row.
  *
  *  @param[in] frames The clip's native frame count, 0 when unknown.
  *  @param[in] native The clip's native frame extent.
@@ -111,5 +112,25 @@ struct video_grid_t {
  */
 [[nodiscard]] video_grid_t video_tube_grid(u32_t frames, image_extent_t native, video_batch_shape_t const& shape,
                                            u32_t columns) noexcept;
+
+/**
+ *  @brief The source frame that compact frame @p index of a segment samples, so the GPU and host
+ *      decoders keep the same frames.
+ *
+ *  A zero @p frame_stride spreads the segment's @p sampled frames evenly over the clip's
+ *  @p frames , the first at frame 0 and the last within one gap of the end; a nonzero one keeps
+ *  every @p frame_stride -th frame from the start. A clip with no more frames than @p sampled
+ *  keeps all of them.
+ *
+ *  @param[in] index The compact frame, below @p sampled .
+ *  @param[in] sampled The frames the segment holds, @c temporal_groups · tube_frames .
+ *  @param[in] frames The clip's native frame count, 0 when unknown.
+ *  @param[in] frame_stride The shape's @c frame_stride .
+ */
+[[nodiscard]] u32_t video_sampled_frame(u32_t index, u32_t sampled, u32_t frames, u32_t frame_stride) noexcept;
+
+/** Whether @ref video_sampled_frame picks source frame @p frame for any compact frame below
+ *  @p sampled — what lets a decoder skip a picture nothing else needs. */
+[[nodiscard]] bool video_frame_sampled(u32_t frame, u32_t sampled, u32_t frames, u32_t frame_stride) noexcept;
 
 } // namespace unum::uform::media

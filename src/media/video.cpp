@@ -7,7 +7,7 @@
  *  Every libav handle is checked and folded into @ref expected , so no libav failure leaves this
  *  file any other way.
  */
-#include <algorithm> // `std::copy`, `std::fill`
+#include <algorithm> // `std::copy`, `std::fill`, `std::sort`
 
 extern "C" {
 #include <libavcodec/avcodec.h>   // vendor-boundary: `avcodec_*`, `av_parser_*`, `AVPacket`, `AVFrame`
@@ -358,6 +358,14 @@ expected<demuxed_t> um::demux_video(bytes_view_t container) noexcept {
         bitstream_filter->time_base_in = video_stream->time_base;
         if (libav_().av_bsf_init(bitstream_filter) < 0)
             return fail(status_code_t::invalid_argument_k, "Annex-B filter rejected");
+        // The filter repeats parameter sets only before IDRs, so a clip opening on a recovery point
+        // needs them first.
+        AVCodecParameters const* const filtered = bitstream_filter->par_out;
+        bytes_view_t const parameter_sets = std::as_bytes(
+            std::span<u8_t const> {filtered->extradata, static_cast<std::size_t>(filtered->extradata_size)});
+        if (st::failed(clip.annex_b.resize(st::assume_uninitialized, parameter_sets.size())))
+            return fail(status_code_t::out_of_memory_k, "No room for the parameter sets");
+        std::copy(parameter_sets.begin(), parameter_sets.end(), clip.annex_b.data());
     }
 
     raw_packet = libav_().av_packet_alloc();
@@ -365,10 +373,16 @@ expected<demuxed_t> um::demux_video(bytes_view_t container) noexcept {
     status_t status = raw_packet != nullptr && filtered_packet != nullptr
                           ? status_t {status_code_t::success_k}
                           : status_t {status_code_t::out_of_memory_k, "No room for the libav packets"};
+    st::basic_vector<i64_t> stamps;
+    auto append = [&](AVPacket const* packet) noexcept {
+        status = append_packet_(clip, packet_bytes_(packet));
+        if (status == status_code_t::success_k && st::failed(stamps.push_back(static_cast<i64_t>(packet->pts))))
+            status = {status_code_t::out_of_memory_k, "No room for the packet stamps"};
+    };
     auto drain_filter = [&]() noexcept {
         while (status == status_code_t::success_k &&
                libav_().av_bsf_receive_packet(bitstream_filter, filtered_packet) == 0) {
-            status = append_packet_(clip, packet_bytes_(filtered_packet));
+            append(filtered_packet);
             libav_().av_packet_unref(filtered_packet);
         }
     };
@@ -377,7 +391,7 @@ expected<demuxed_t> um::demux_video(bytes_view_t container) noexcept {
             libav_().av_packet_unref(raw_packet);
             continue;
         }
-        if (bitstream_filter == nullptr) status = append_packet_(clip, packet_bytes_(raw_packet));
+        if (bitstream_filter == nullptr) append(raw_packet);
         else if (libav_().av_bsf_send_packet(bitstream_filter, raw_packet) < 0)
             status = {status_code_t::invalid_argument_k, "Bitstream filter rejected a packet"};
         else drain_filter();
@@ -388,8 +402,25 @@ expected<demuxed_t> um::demux_video(bytes_view_t container) noexcept {
         drain_filter();
     }
     if (status != status_code_t::success_k) return fail(status, "packet extraction failed");
-    if (clip.annex_b.empty()) return fail(status_code_t::invalid_argument_k, "the video stream holds no packets");
+    if (stamps.empty()) return fail(status_code_t::invalid_argument_k, "the video stream holds no packets");
     release_libav();
+
+    // Rank the packets by their stamps; a missing or repeated stamp leaves the
+    // display order unknown.
+    std::size_t const packets = stamps.size();
+    st::basic_vector<u32_t> by_stamp;
+    bool ranked = !st::failed(by_stamp.resize(packets)) && !st::failed(clip.display_order.resize(packets));
+    for (std::size_t index = 0; ranked && index != packets; ++index) by_stamp[index] = static_cast<u32_t>(index);
+    if (ranked)
+        std::sort(by_stamp.data(), by_stamp.data() + packets,
+                  [&](u32_t left, u32_t right) noexcept { return stamps[left] < stamps[right]; });
+    for (std::size_t rank = 0; ranked && rank != packets; ++rank) {
+        i64_t const stamp = stamps[by_stamp[rank]];
+        ranked = stamp != AV_NOPTS_VALUE && (rank == 0 || stamp != stamps[by_stamp[rank - 1]]);
+        clip.display_order[by_stamp[rank]] = static_cast<u32_t>(rank);
+    }
+    if (!ranked) clip.display_order.clear();
+    else clip.frames = static_cast<u32_t>(packets);
     return clip;
 }
 
@@ -426,17 +457,24 @@ struct video_decoder_ {
  *  staging of the one being scattered. */
 struct frame_sampler_ {
 
-    /** Displayed frames seen so far — drives the @c frame_stride subsampling. */
-    std::size_t displayed = 0;
+    /** Displayed frames seen so far, matched against @ref video_sampled_frame . */
+    u32_t displayed = 0;
 
     /** Frames scattered so far, also the compact index of the next one. */
-    std::size_t kept = 0;
+    u32_t kept = 0;
 
     /** The compact frames the segment holds, @c temporal_groups · tube_frames . */
-    std::size_t wanted = 0;
+    u32_t wanted = 0;
 
-    /** Keep every @c stride -th displayed frame. */
-    std::size_t stride = 1;
+    /** The clip's native frame count the sampling spreads over. */
+    u32_t frames = 0;
+
+    /** The shape's @c frame_stride . */
+    u32_t stride = 0;
+
+    /** Whether the clip's display order is known for a codec whose non-reference pictures the
+     *  decoder can drop, so the pictures no sampled frame needs go undecoded. */
+    bool skips = false;
 
     /** The planned frame width, @c patch_columns · P . */
     u32_t width = 0;
@@ -501,7 +539,13 @@ static void receive_frames_(video_decoder_& decoder, frame_sampler_& sampler, pi
             sampler.status = {status_code_t::invalid_argument_k, "Decoder could not produce a frame"};
             return;
         }
-        if (sampler.displayed++ % sampler.stride == 0) keep_frame_(decoder, sampler, decoder.frame, out);
+        // A known display order travels as each picture's stamp, since skipped
+        // pictures never arrive.
+        u32_t const shown = decoder.frame->pts != AV_NOPTS_VALUE ? static_cast<u32_t>(decoder.frame->pts)
+                                                                 : sampler.displayed;
+        ++sampler.displayed;
+        if (shown >= video_sampled_frame(sampler.kept, sampler.wanted, sampler.frames, sampler.stride))
+            keep_frame_(decoder, sampler, decoder.frame, out);
         libav_().av_frame_unref(decoder.frame);
     }
 }
@@ -509,6 +553,14 @@ static void receive_frames_(video_decoder_& decoder, frame_sampler_& sampler, pi
 /** Send the parser's current packet, or the flush when it is empty, and pull what it decodes. */
 static void submit_packet_(video_decoder_& decoder, frame_sampler_& sampler, AVPacket* packet,
                            pixel_tubes_span_t out) noexcept {
+    if (packet != nullptr) {
+        packet->pts = decoder.parser->pts;
+        decoder.context->skip_frame = sampler.skips && packet->pts != AV_NOPTS_VALUE &&
+                                              !video_frame_sampled(static_cast<u32_t>(packet->pts), sampler.wanted,
+                                                                   sampler.frames, sampler.stride)
+                                          ? AVDISCARD_NONREF
+                                          : AVDISCARD_DEFAULT;
+    }
     int const sent = libav_().avcodec_send_packet(decoder.context, packet);
     if (sent < 0 && sent != AVERROR(EAGAIN) && sent != AVERROR_EOF)
         sampler.status = {status_code_t::invalid_argument_k, "Decoder rejected a packet"};
@@ -533,8 +585,11 @@ expected_t um::decode_video_frames(demuxed_t const& clip, video_grid_t grid, vid
     if (!libav_()) return expected_t::fail(status_code_t::unsupported_k, video_libraries_missing_k);
 
     frame_sampler_ sampler;
-    sampler.wanted = static_cast<std::size_t>(grid.temporal_groups) * shape.tube_frames;
-    sampler.stride = fu::max_of<u32_t>(shape.frame_stride, 1u);
+    sampler.wanted = grid.temporal_groups * shape.tube_frames;
+    sampler.frames = clip.frames;
+    sampler.stride = shape.frame_stride;
+    sampler.skips = !clip.display_order.empty() &&
+                    (clip.codec == video_codec_t::h264_k || clip.codec == video_codec_t::h265_k);
     sampler.width = grid.patch_columns * shape.patch_side;
     sampler.height = grid.patch_rows * shape.patch_side;
     if (st::failed(sampler.rgb.resize(st::assume_uninitialized,
@@ -565,10 +620,11 @@ expected_t um::decode_video_frames(demuxed_t const& clip, video_grid_t grid, vid
     for (std::size_t index = 0; index != packets && sampler.status == status_code_t::success_k; ++index) {
         u8_t const* data = av_bytes_(clip.annex_b.data() + clip.packet_offsets[index]);
         int remaining = static_cast<int>(clip.packet_offsets[index + 1] - clip.packet_offsets[index]);
+        i64_t const stamp = clip.display_order.empty() ? AV_NOPTS_VALUE : clip.display_order[index];
         while (remaining > 0 && sampler.status == status_code_t::success_k && sampler.kept != sampler.wanted) {
             int const used = libav_().av_parser_parse2(decoder.parser, decoder.context, &decoder.packet->data,
-                                                       &decoder.packet->size, data, remaining, AV_NOPTS_VALUE,
-                                                       AV_NOPTS_VALUE, 0);
+                                                       &decoder.packet->size, data, remaining, stamp, AV_NOPTS_VALUE,
+                                                       0);
             if (used < 0) {
                 sampler.status = {status_code_t::invalid_argument_k, "Parser rejected the packet bytes"};
                 break;

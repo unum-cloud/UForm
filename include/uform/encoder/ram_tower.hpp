@@ -137,11 +137,10 @@ struct ram_steps {
 
     /** The host @c mrope clamps each coordinate itself, so @p positions goes unused. */
     [[nodiscard]] expected_t fill_coords(segment_layout_t const& layout, nk::tensor_view<u16_t, 2> image_shapes,
-                                         nk::tensor_view<u16_t, 2> video_shapes, u32_t tube_frames, u32_t frame_stride,
-                                         u32_t, i16r2_span_t coords) noexcept {
-        return dispatched(
-            encoder::fill_coords(layout, image_shapes, video_shapes, tube_frames, frame_stride, coords, pool),
-            "coordinate fill");
+                                         nk::tensor_view<u16_t, 2> video_shapes, u32_t tube_frames, u32_t,
+                                         i16r2_span_t coords) noexcept {
+        return dispatched(encoder::fill_coords(layout, image_shapes, video_shapes, tube_frames, coords, pool),
+                          "coordinate fill");
     }
 
     [[nodiscard]] expected_t gather_bytes(segment_layout_t const& layout, nk::tensor_view<token_id_t, 1> tokens,

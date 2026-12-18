@@ -125,7 +125,7 @@ typedef struct uform_video_shape_t {
     /** Frames one tube folds ahead of its patch; zero derives two. */
     size_t tube_frames;
 
-    /** Source frames between sampled ones; zero derives one, every frame. */
+    /** Source frames between sampled ones; zero spreads them over the whole clip. */
     size_t frame_stride;
 
     /** Channels every pixel has; zero derives three. */

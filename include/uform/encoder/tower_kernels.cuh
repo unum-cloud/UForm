@@ -183,12 +183,11 @@ constexpr void fill_packed_layout(lengths_type_ lengths, offsets_type_ packed_of
 }
 
 /** One segment's packed coordinates @c (t,h,w) , cells striped: text and audio @c (k,0,0) , image
- *  @c (0,k/cols,k%cols) , video @c (group·tube_frames·frame_stride,r,c) , each clamped below @p positions . */
+ *  @c (0,k/cols,k%cols) , video <tt>(group · tube_frames,r,c)</tt> , each clamped below @p positions . */
 template <typename shapes_type_, typename coords_type_>
 constexpr void fill_coords_segment(modality_t modality, std::size_t segment, std::size_t target_first, u32_t length,
                                    shapes_type_ image_shapes, shapes_type_ video_shapes, u32_t tube_frames,
-                                   u32_t frame_stride, u32_t positions, coords_type_ coords, u32_t thread,
-                                   u32_t threads) noexcept {
+                                   u32_t positions, coords_type_ coords, u32_t thread, u32_t threads) noexcept {
     u32_t const last = positions - 1u;
     for (u32_t cell = thread; cell < length; cell += threads) {
         u32_t temporal = 0, height = 0, width = 0;
@@ -206,7 +205,7 @@ constexpr void fill_coords_segment(modality_t modality, std::size_t segment, std
             u32_t const groups_per_frame = static_cast<u32_t>(video_shapes[segment, 1]) * columns;
             if (groups_per_frame == 0u) continue;
             u32_t const planar = cell % groups_per_frame;
-            temporal = cell / groups_per_frame * tube_frames * frame_stride;
+            temporal = cell / groups_per_frame * tube_frames;
             height = planar / columns, width = planar % columns;
             break;
         }

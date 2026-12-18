@@ -87,10 +87,10 @@ struct vram_steps {
     }
 
     [[nodiscard]] expected_t fill_coords(segment_layout_t const& layout, nk::tensor_view<u16_t, 2> image_shapes,
-                                         nk::tensor_view<u16_t, 2> video_shapes, u32_t tube_frames, u32_t frame_stride,
-                                         u32_t positions, i16r2_span_t coords) noexcept {
-        return checked(entries_kit_t::fill_coords(layout, image_shapes, video_shapes, tube_frames, frame_stride,
-                                                  positions, coords, *stream_record),
+                                         nk::tensor_view<u16_t, 2> video_shapes, u32_t tube_frames, u32_t positions,
+                                         i16r2_span_t coords) noexcept {
+        return checked(entries_kit_t::fill_coords(layout, image_shapes, video_shapes, tube_frames, positions, coords,
+                                                  *stream_record),
                        "coordinates");
     }
 

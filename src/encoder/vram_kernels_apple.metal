@@ -173,7 +173,7 @@ struct fill_coords_arguments_t {
     ulong addresses[7];
     layout_t layout;
     view_t image_shapes, video_shapes, coords;
-    uint tube_frames, frame_stride, positions;
+    uint tube_frames, positions;
 };
 
 /** The record of @c uform_gather_bytes_kernel . */
@@ -245,8 +245,7 @@ kernel void uform_fill_layout_kernel(constant fill_layout_arguments_t& arguments
 
 /** __grid_size__ @c [segments,1,1] , threads stripe each segment's cells: text and audio count
  *  time alone, an image its rows and columns, and a video its frame groups scaled by
- *  @c tube_frames and @c frame_stride beside them, each clamped below @c positions , as
- *  @c fill_coords_segment . */
+ *  @c tube_frames beside them, each clamped below @c positions , as @c fill_coords_segment . */
 kernel void uform_fill_coords_kernel(constant fill_coords_arguments_t& arguments [[buffer(0)]],
                                      uint segment [[threadgroup_position_in_grid]],
                                      uint lane [[thread_position_in_threadgroup]],
@@ -277,7 +276,7 @@ kernel void uform_fill_coords_kernel(constant fill_coords_arguments_t& arguments
     for (uint cell = lane; cell < length; cell += lanes) {
         uint temporal = sequential ? cell : 0u, height = 0, width = 0;
         uint const planar = per_frame ? cell % per_frame : cell;
-        if (per_frame) temporal = cell / per_frame * arguments.tube_frames * arguments.frame_stride;
+        if (per_frame) temporal = cell / per_frame * arguments.tube_frames;
         if (spatial) height = planar / columns, width = planar % columns;
         ulong const row = target_first + cell;
         write_i16(coords, offset_of(arguments.coords, row, 0), short(temporal < last ? temporal : last));

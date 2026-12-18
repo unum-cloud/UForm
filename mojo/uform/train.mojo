@@ -165,7 +165,7 @@ struct VideoShape(ImplicitlyCopyable):
     var tube_frames: c_size_t
     """Frames one tube folds ahead of its patch; zero derives two."""
     var frame_stride: c_size_t
-    """Source frames between sampled ones; zero derives one."""
+    """Source frames between sampled ones; zero spreads them over the whole clip."""
     var channels: c_size_t
     """Channels every pixel has; zero derives three."""
 

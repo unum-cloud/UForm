@@ -162,10 +162,9 @@ nk_status_t ue::vram_amd_entries_kit_t::fill_layout(u32r1_view_t lengths, u32r1_
 
 nk_status_t ue::vram_amd_entries_kit_t::fill_coords(segment_layout_t layout, nk::tensor_view<u16_t, 2> image_shapes,
                                                     nk::tensor_view<u16_t, 2> video_shapes, u32_t tube_frames,
-                                                    u32_t frame_stride, u32_t positions, i16r2_span_t coords,
-                                                    stream_t& stream) noexcept {
+                                                    u32_t positions, i16r2_span_t coords, stream_t& stream) noexcept {
     return launch_(kernel_t::fill_coords_k, static_cast<unsigned>(layout.lengths.extent(0)), entries_block_threads_k,
-                   stream, layout, image_shapes, video_shapes, tube_frames, frame_stride, positions, coords);
+                   stream, layout, image_shapes, video_shapes, tube_frames, positions, coords);
 }
 
 nk_status_t ue::vram_amd_entries_kit_t::gather_bytes(segment_layout_t layout, nk::tensor_view<token_id_t, 1> tokens,

@@ -26,7 +26,7 @@
  *
  *  A GPU has several physical NVDEC engines. @ref unum::uform::loaders::nvdec_session_t holds
  *  @c engine_count independent decode @b engines — each with its own per-codec NVDEC parser plus a
- *  decoder rebuilt from every clip's sequence header — and
+ *  decoder reconfigured to every clip's sequence header — and
  *  @ref unum::uform::loaders::nvdec_session_t::decode_into feeds the drawn clips across them in
  *  small @b interleaved chunks from a @b single host thread, so decode work stays submitted to
  *  every engine at once. The GPU is the master: decode is hardware-asynchronous, so the parallelism
@@ -43,26 +43,25 @@
  *  onto the @c [rows,columns] grid — the @b segment / column axis, not a tensor rank — whose
  *  footprint is derived from the clip's decoded native resolution ( @c derive_triple_ ), never a
  *  fixed budget. The common single-representation (Omni) config is one decode per clip.
- *  Representations of one clip differ only in @c frame_stride and (almost always) share their
- *  spatial target, so the drive decodes each clip @b once per distinct spatial target — keeping
- *  every frame in a shared buffer — and each representation temporally subsamples those frames by
- *  its own @c frame_stride when the tile kernel gathers its tubes. A multi-representation config
- *  therefore pays one decode per distinct @c (patch_rows,patch_cols) , not one per job.
+ *  Representations of one clip differ only in @c frame_stride , so the drive decodes each clip
+ *  @b once per distinct grid and sampling, keeping only the sampled frames, and the tile kernel
+ *  gathers each segment's tubes from them.
  *
  *  @section video_shape The patch-arranged contract
  *
  *  @c multimodal_batch_on_gpu_t::videos is
  *  @b [rows,columns,tube_frames,patch_side,patch_side,channels] UInt8. Each drawn clip emits one
  *  @b segment per representation, its @c (temporal_groups,patch_rows,patch_cols) derived from the
- *  clip's decoded native @c (frames,width,height) — @c patch_rows and @c patch_cols tile the
- *  native frame at @c patch_side and @c temporal_groups packs the @c frame_stride -sampled frames
- *  into @c tube_frames -deep tubes, exactly like an image with a temporal axis — then clamped to
- *  one row so an oversized clip downscales to fit rather than dropping. NVDEC's post-processor
- *  scales each sampled frame straight to the segment's @c (patch_cols · P,patch_rows · P) grid
- *  target, @c tile_tubes_kernel_ scatters the tubes into the segment's
- *  @c [column_begin,column_begin+len) cells of its row, and the loader records each segment's
- *  factorization into @c video_shapes . No learnable transform (projection, M-RoPE) is applied
- *  here — that lives in the differentiated step.
+ *  clip's decoded native @b (frames,width,height) — @c patch_rows and @c patch_cols tile the
+ *  native frame at @c patch_side and @c temporal_groups packs the sampled frames into
+ *  @c tube_frames -deep tubes, exactly like an image with a temporal axis — then clamped to one
+ *  row so an oversized clip downscales to fit rather than dropping; with @c frame_stride 0 the
+ *  sampled frames spread over the whole clip ( @ref unum::uform::media::video_sampled_frame ).
+ *  NVDEC's post-processor scales each sampled frame straight to the segment's
+ *  <tt>(patch_cols · P,patch_rows · P)</tt> grid target, @c tile_tubes_kernel_ scatters the tubes into
+ *  the segment's @c [column_begin,column_begin+len) cells of its row, and the loader records each
+ *  segment's factorization into @c video_shapes . No learnable transform (projection, M-RoPE) is
+ *  applied here — that lives in the differentiated step.
  */
 #pragma once
 
@@ -95,8 +94,8 @@ using namespace unum::uform::encoder;
  *  tubes into a column sub-range of one row. */
 using media::pixel_tubes_span_t;
 
-/** The baked knobs of the @ref unum::uform::loaders::nvdec_session_t — the engine budget and each
- *  decoder's surface ceiling. */
+/** The baked knob of the @ref unum::uform::loaders::nvdec_session_t — the engine budget. Each
+ *  decoder grows to the largest clip its engine meets, so no size is configured. */
 struct nvdec_config_t {
 
     /** Concurrent decode engines to stand up — @b required (0 is rejected). Each engine owns a
@@ -105,10 +104,6 @@ struct nvdec_config_t {
      *  query for that count (NVML exposes only decoder utilization), so the caller — which knows
      *  the deployment GPU — must state it. */
     u32_t engine_count = 0;
-
-    /** Upper bound on the frame side any engine's NVDEC decoder scales to —
-     *  the decode-surface budget. */
-    u32_t max_side = 0;
 };
 
 /** The multi-engine NVDEC RAII context: @c engine_count decode engines (each a per-codec parser /
@@ -149,7 +144,7 @@ struct nvdec_session_t {
      *      @c [0,clips.size()) clips.
      *  @param[in] representations The flat @ref unum::uform::encoder::video_batch_shape_t
      *      representations; each clip emits one segment per representation. Must be non-empty (the
-     *      loader defaults it to one at @c frame_stride 1).
+     *      loader passes its one shape).
      *  @param[out] videos @b [rows,columns,tube_frames,P,P,C] destination grid; segments scatter
      *      across its rows.
      *  @param[out] video_shapes @b [max_segments,3] per-segment factorization.

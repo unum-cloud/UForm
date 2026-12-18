@@ -338,7 +338,7 @@ static constexpr std::array<uform_pair_loss_form_t, 4> pair_loss_forms_k {
     else if (mixture == "omni") {
         // The omni preset: 8-pixel RGB patches, 2-frame RGB tubes, 320-sample audio frames.
         config.batch.image = ue::image_batch_shape_t {8u, 3u};
-        config.batch.video = ue::video_batch_shape_t {8u, 3u, 2u, 1u};
+        config.batch.video = ue::video_batch_shape_t {8u, 3u, 2u};
         config.batch.audio = ue::audio_batch_shape_t {320u, 16000u};
     }
     else if (!mixture.empty() && mixture != "tokens")

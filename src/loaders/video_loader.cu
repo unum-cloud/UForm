@@ -41,26 +41,41 @@ using um::video_codec_count_k;
 using um::video_codec_t;
 using um::video_grid_t;
 
-/** One codec's NVDEC parser + decoder within one engine — not a cache: the @b parser is built once
- *  and persists across clips, while the @b decoder is destroyed and recreated from each clip's
- *  probed sequence format on its sequence header (per-job width/height), so a decoder never
- *  survives a job. */
+/** One codec's NVDEC parser + decoder within one engine. The @b parser is built once and persists
+ *  across clips; the @b decoder is reconfigured in place to each clip's coded extent and grid
+ *  target on its sequence header, and created again only when a clip outgrows it. */
 struct codec_entry_t {
 
     /** The persistent NVDEC parser for this codec — built lazily on first use, reused
      *  across every clip. */
     CUvideoparser parser = nullptr;
 
-    /** The NVDEC decoder — rebuilt from each clip's sequence header to that job's grid
-     *  target, never cached. */
+    /** The NVDEC decoder, sized to the largest coded extent and surface count this engine
+     *  has met in this codec. */
     CUvideodecoder decoder = nullptr;
+
+    /** The coded width the decoder reconfigures up to. */
+    unsigned long max_width = 0;
+
+    /** The coded height the decoder reconfigures up to. */
+    unsigned long max_height = 0;
+
+    /** The decode surfaces the decoder holds. */
+    unsigned long decode_surfaces = 0;
 };
+
+/** Ceiling on a decoder's decode-surface pool — the depth every engine's parser is built to
+ *  index, so the sequence callback can honor a stream's @c min_num_decode_surfaces without the
+ *  parser re-clamping it. Covers the deepest DPB the mainstream HEVC / AV1 profiles this loader
+ *  targets ever request. */
+inline constexpr int nvdec_max_decode_surfaces_k = 32;
 
 /** Flat interleaved-RGB frames of the shared decode scratch. */
 using pixel_frames_span_t = nk::tensor_span<util::pixel_t, 1>;
 
-/** Per-clip mutable state the three NVDEC parser callbacks reach through the engine's @c current
- *  pointer — the destination frames, the frame budget, and the grid-scaled geometry. */
+/** Per-clip mutable state the three NVDEC parser callbacks reach through the engine's
+ *  @c current pointer — the destination frames, the frame budget and sampling, and the
+ *  grid-scaled geometry. */
 struct video_decode_context_t {
 
     /** This decode group's frames in the shared scratch — the NV12 → RGB destination. */
@@ -75,11 +90,42 @@ struct video_decode_context_t {
     /** Frames converted and written so far — the running index into @c frames . */
     std::size_t frames_decoded = 0;
 
+    /** Frames the parser has displayed so far, matched against @ref um::video_sampled_frame . */
+    util::u32_t frames_displayed = 0;
+
+    /** The clip's native frame count the sampling spreads over. */
+    util::u32_t source_frames = 0;
+
+    /** The representation's @c frame_stride . */
+    util::u32_t frame_stride = 0;
+
+    /** Each packet's display position, from the demux; empty when unknown. */
+    std::span<util::u32_t const> display_order {};
+
+    /** Frames the parser has handed to the decode callback so far, in decode order. */
+    util::u32_t pictures = 0;
+
+    /** Whether pictures no sampled frame needs go undecoded — while the display order holds. */
+    bool skips = false;
+
+    /** Whether a displayed frame landed off its predicted position, so the clip decodes
+     *  again in full. */
+    bool misordered = false;
+
+    /** Each decode surface's predicted display position, checked as it is displayed. */
+    util::u32_t surface_display[nvdec_max_decode_surfaces_k] {};
+
     /** The clip's grid target height in pixels: @c patch_rows · P . */
     std::size_t height = 0;
 
     /** The clip's grid target width in pixels: @c patch_cols · P . */
     std::size_t width = 0;
+
+    /** Rows of the mapped NV12 luma plane, which the chroma plane follows. */
+    std::size_t mapped_height = 0;
+
+    /** The region of the mapped frame the conversion scales to the grid target. */
+    um::crop_t source {};
 
     /** The resolved codec — selects this engine's @ref codec_entry_t for the parser / decoder. */
     video_codec_t codec = video_codec_t::h264_k;
@@ -90,11 +136,11 @@ struct video_decode_context_t {
 };
 
 /** One decode engine, self-sufficient for the NVDEC callbacks: its own per-codec parser / decoder
- *  entry table, plus copies of the shared @c cuvid handle, context lock, and decode-surface ceiling
- *  (aliases, not owned — @ref nvdec_state_t frees the underlying resources). The callbacks reach
- *  everything through the engine, so no back-pointer to the session is needed. An engine owns no
- *  stream: the whole GPU tail rides the caller's one stream, and NVDEC engine parallelism comes
- *  from the distinct decoders, not from streams. */
+ *  entry table, plus copies of the shared @c cuvid handle and context lock (aliases, not owned —
+ *  @ref nvdec_state_t frees the underlying resources). The callbacks reach everything through the
+ *  engine, so no back-pointer to the session is needed. An engine owns no stream: the whole GPU
+ *  tail rides the caller's one stream, and NVDEC engine parallelism comes from the distinct
+ *  decoders, not from streams. */
 struct nvdec_engine_t {
 
     /** Shared cuvid function table owned by @ref nvdec_state_t — a copy so the
@@ -104,9 +150,6 @@ struct nvdec_engine_t {
     /** Shared context lock, aliased — serializes the context-critical cuvid
      *  calls across engines. */
     CUvideoctxlock context_lock = nullptr;
-
-    /** Decode-surface ceiling on both sides, capping every decoder this engine builds. */
-    unsigned long max_side = 0;
 
     /** The per-codec parser / decoder entries, indexed by @ref video_codec_t — built
      *  lazily per codec. */
@@ -150,25 +193,43 @@ struct nvdec_state_t {
 };
 
 /**
- *  @brief NV12 → interleaved-RGB UInt8 conversion of one decoded frame into its @b [height,width,3]
- *      destination slice, BT.601 limited-range coefficients.
+ *  @brief NV12 → interleaved-RGB UInt8 conversion of one decoded frame's @p source region into its
+ *      @b [height,width,3] destination slice, BT.601 limited-range coefficients.
  *
  *  __grid_size__ grid-stride over the frame's @c height · width pixels; no dynamic shared memory.
  *  NVDEC surfaces are pitch-strided ( @p pitch >= width ), and the shared-pitch chroma plane sits
- *  @c pitch · height bytes past luma; the destination is tightly packed at @c width · 3 .
+ *  apart from luma; the destination is tightly packed at @c width · 3 . Luma is sampled bilinearly
+ *  and chroma at the nearest sample, so a @p source of the destination's own extent copies exactly.
  */
 static __global__ void nv12_to_interleaved_rgb_kernel_(util::pixel_t const* nv12_luma, util::pixel_t const* nv12_chroma,
                                                        util::pixel_t* rgb_out, std::size_t height, std::size_t width,
-                                                       std::size_t pitch) {
+                                                       std::size_t pitch, um::crop_t source) {
     std::size_t const total_pixels = height * width;
     std::size_t const stride = static_cast<std::size_t>(gridDim.x) * blockDim.x;
+    float const row_scale = static_cast<float>(source.height) / static_cast<float>(height);
+    float const column_scale = static_cast<float>(source.width) / static_cast<float>(width);
+    nk::tensor_view<util::pixel_t, 2> const luma_plane {
+        nv12_luma, std::array<std::size_t, 2> {source.y + source.height, source.x + source.width},
+        std::array<std::ptrdiff_t, 2> {static_cast<std::ptrdiff_t>(pitch), 1}};
     for (std::size_t pixel_index = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
          pixel_index < total_pixels; pixel_index += stride) {
         std::size_t const pixel_row = pixel_index / width;
         std::size_t const pixel_column = pixel_index - pixel_row * width;
-        std::size_t const luma_index = pixel_row * pitch + pixel_column;
-        std::size_t const chroma_offset = (pixel_row >> 1u) * pitch + (pixel_column >> 1u) * 2u;
-        float const luma = 1.164383f * (static_cast<float>(nv12_luma[luma_index]) - 16.0f);
+        float const source_row = std::fmin(std::fmax((pixel_row + 0.5f) * row_scale - 0.5f, 0.0f), source.height - 1.0f);
+        float const source_column =
+            std::fmin(std::fmax((pixel_column + 0.5f) * column_scale - 0.5f, 0.0f), source.width - 1.0f);
+        std::size_t const top = static_cast<std::size_t>(source_row), left = static_cast<std::size_t>(source_column);
+        std::size_t const bottom = fu::min_of<std::size_t>(top + 1u, source.height - 1u);
+        std::size_t const right = fu::min_of<std::size_t>(left + 1u, source.width - 1u);
+        float const down = source_row - top, across = source_column - left;
+        auto sample = [&](std::size_t row, std::size_t column) noexcept {
+            return static_cast<float>(luma_plane[source.y + row, source.x + column]);
+        };
+        float const sampled = (sample(top, left) * (1.0f - across) + sample(top, right) * across) * (1.0f - down) +
+                              (sample(bottom, left) * (1.0f - across) + sample(bottom, right) * across) * down;
+        std::size_t const chroma_offset = ((source.y + __float2uint_rn(source_row)) >> 1u) * pitch +
+                                          ((source.x + __float2uint_rn(source_column)) >> 1u) * 2u;
+        float const luma = 1.164383f * (sampled - 16.0f);
         float const chroma_blue = static_cast<float>(nv12_chroma[chroma_offset + 0u]) - 128.0f;
         float const chroma_red = static_cast<float>(nv12_chroma[chroma_offset + 1u]) - 128.0f;
         auto clamp_to_uint8 = [](float value) -> pixel_t {
@@ -182,15 +243,14 @@ static __global__ void nv12_to_interleaved_rgb_kernel_(util::pixel_t const* nv12
 }
 
 /** Per-job source bookkeeping for the sub-row tube scatter — one entry per (clip,representation)
- *  segment. Its frames live in the clip's shared decode-group buffer at @c frames_offset (all of
- *  the clip's frames at this segment's @c (pr · P,pc · P) spatial target); the segment subsamples
- *  that buffer temporally by @c frame_stride and lands its tubes at @c (dest_row,dest_column_begin)
- *  in the batch grid. A dropped/short segment holds @c length==0 and contributes nothing. */
+ *  segment. Its sampled frames live in its decode-group buffer at @c frames_offset , at this
+ *  segment's @c (pr · P,pc · P) spatial target, and its tubes land at
+ *  @b (dest_row,dest_column_begin) in the batch grid. A dropped/short segment holds @c length==0
+ *  and contributes nothing. */
 struct tile_job_t {
 
     /** Element offset of this job's decode-group buffer in the shared frame scratch — the group
-     *  holds every decoded frame at this segment's @c (pr · P,pc · P) spatial target, shared across
-     *  the clip's representations. */
+     *  holds the segment's sampled frames at its @c (pr · P,pc · P) spatial target. */
     util::u64_t frames_offset;
 
     /** The segment's column span = @c temporal_groups · patch_rows · patch_cols ;
@@ -202,11 +262,6 @@ struct tile_job_t {
 
     /** The first grid column of this segment's span: @c segment_offset % columns_per_row . */
     util::u32_t dest_column_begin;
-
-    /** Temporal subsample of the shared decode-group buffer — the representation's frame density
-     *  (≥1): the tile draws compact frame @c k from group frame @c k · frame_stride , so reps of
-     *  one clip share one decode. */
-    util::u32_t frame_stride;
 
     /** Spatial patch rows of this segment's factorization — the tile kernel's inner geometry. */
     util::u16_t patch_rows;
@@ -235,9 +290,9 @@ struct tile_job_t {
  *      @b [rows,columns_per_row,tube_frames,P,P,C] at the segment's
  *      @c [dest_column_begin,dest_column_begin+length) cells of row @c dest_row .
  *
- *  A segment's column is @c (tg·pr+patch_row)·pc+patch_col , and its tube frame @c t is drawn from the group buffer
- *  at frame @c (tg·tube_frames+t)·frame_stride , the representation's temporal subsample. NVDEC already scaled
- *  each frame to the @c (pc·P,pr·P) target, so this is a pure gather; a short clip's missing frames and every
+ *  A segment's column is <tt>(tg · pr + patch_row) · pc + patch_col</tt> , and its tube frame @c t is the
+ *  group buffer's frame <tt>tg · tube_frames + t</tt> . NVDEC already sampled and scaled each frame to the
+ *  <tt>(pc · P,pr · P)</tt> target, so this is a pure gather; a short clip's missing frames and every
  *  unwritten grid cell stay PAD-zero (the grid is memset ahead of this on the same stream).
  *
  *  __grid_size__ grid-stride over the union of every job's output elements; each element
@@ -275,10 +330,7 @@ static __global__ void tile_tubes_kernel_(util::pixel_t* tiled, util::pixel_t co
         util::u32_t const spatial_index = column - temporal_group * spatial;
         util::u32_t const patch_row = spatial_index / patch_cols;
         util::u32_t const patch_col = spatial_index - patch_row * patch_cols;
-        // The shared decode-group buffer holds every decoded frame, subsampled here by
-        // `frame_stride`: compact frame `tg·tube_frames+t` sits at group frame `·frame_stride`.
-        std::size_t const compact_frame = static_cast<std::size_t>(temporal_group) * tube_frames + tube_frame;
-        std::size_t const source_frame = compact_frame * info.frame_stride;
+        std::size_t const source_frame = static_cast<std::size_t>(temporal_group) * tube_frames + tube_frame;
         std::size_t const frame_width = static_cast<std::size_t>(patch_cols) * patch_size;
         std::size_t const frame_pixels = static_cast<std::size_t>(patch_rows) * patch_size * frame_width;
         std::size_t const source_y = static_cast<std::size_t>(patch_row) * patch_size + patch_y;
@@ -313,12 +365,6 @@ static __global__ void tile_tubes_kernel_(util::pixel_t* tiled, util::pixel_t co
  *  stream's own @c min_num_decode_surfaces is smaller. */
 inline constexpr int default_decode_surface_count_k = 20;
 
-/** Ceiling on a decoder's decode-surface pool — the depth every engine's parser is built to
- *  index, so the sequence callback can honor a stream's @c min_num_decode_surfaces without the
- *  parser re-clamping it. Covers the deepest DPB the mainstream HEVC / AV1 profiles this loader
- *  targets ever request. */
-inline constexpr int nvdec_max_decode_surfaces_k = 32;
-
 /** The one decoder-create recipe: 8-bit NV12 4:2:0, scaling each coded frame to the
  *  clip's grid target. */
 [[nodiscard]] static CUVIDDECODECREATEINFO make_decoder_create_info(
@@ -344,8 +390,9 @@ inline constexpr int nvdec_max_decode_surfaces_k = 32;
     return create_info;
 }
 
-/** NVDEC sequence callback: reject non-8-bit / non-4:2:0 streams, else (re)create this engine's
- *  codec-entry decoder scaling to the clip's grid target. */
+/** NVDEC sequence callback: reject non-8-bit / non-4:2:0 streams, else point this engine's
+ *  codec-entry decoder at the clip's coded extent and grid target — in place when the clip fits the
+ *  decoder, through a new decoder grown to cover it otherwise. */
 extern "C" int CUDAAPI on_video_sequence(void* user_data, CUVIDEOFORMAT* format) noexcept {
     auto* engine = static_cast<nvdec_engine_t*>(user_data);
     if (engine == nullptr || engine->current == nullptr || format == nullptr) return 0;
@@ -356,18 +403,42 @@ extern "C" int CUDAAPI on_video_sequence(void* user_data, CUVIDEOFORMAT* format)
         return 0;
     }
     codec_entry_t& entry = engine->entries[static_cast<std::size_t>(context->codec)];
+    // NVDEC scales and reconfigures only these codecs; the others map at their coded extent and
+    // the conversion scales.
+    bool const resizable = context->codec == video_codec_t::h264_k || context->codec == video_codec_t::h265_k ||
+                           context->codec == video_codec_t::vp9_k || context->codec == video_codec_t::av1_k;
+    unsigned long const target_width = resizable ? context->width : format->coded_width;
+    unsigned long const target_height = resizable ? context->height : format->coded_height;
+    context->mapped_height = target_height;
+    context->source = resizable ? um::crop_t {0u, 0u, static_cast<util::u32_t>(context->width),
+                                              static_cast<util::u32_t>(context->height)}
+                                : um::crop_t {static_cast<util::u32_t>(format->display_area.left),
+                                              static_cast<util::u32_t>(format->display_area.top),
+                                              static_cast<util::u32_t>(format->display_area.right -
+                                                                       format->display_area.left),
+                                              static_cast<util::u32_t>(format->display_area.bottom -
+                                                                       format->display_area.top)};
+    // Honor the stream's minimum DPB depth — high-reference HEVC / AV1 needs more surfaces than the
+    // baseline, and a decoder built below `min_num_decode_surfaces` faults. Cap at the ceiling the
+    // engine's parser was built to index so decoder and parser never disagree.
+    unsigned long const decode_surfaces = fu::min_of<unsigned long>(
+        fu::max_of<unsigned long>(default_decode_surface_count_k, format->min_num_decode_surfaces),
+        nvdec_max_decode_surfaces_k);
+    if (resizable && entry.decoder != nullptr && format->coded_width <= entry.max_width &&
+        format->coded_height <= entry.max_height && decode_surfaces <= entry.decode_surfaces) {
+        CUVIDRECONFIGUREDECODERINFO reconfigure {};
+        reconfigure.ulWidth = format->coded_width;
+        reconfigure.ulHeight = format->coded_height;
+        reconfigure.ulTargetWidth = static_cast<unsigned int>(target_width);
+        reconfigure.ulTargetHeight = static_cast<unsigned int>(target_height);
+        reconfigure.ulNumDecodeSurfaces = static_cast<unsigned int>(entry.decode_surfaces);
+        if (engine->cuvid->cuvidReconfigureDecoder(entry.decoder, &reconfigure) == CUDA_SUCCESS)
+            return static_cast<int>(entry.decode_surfaces);
+    }
     if (entry.decoder != nullptr) {
         engine->cuvid->cuvidDestroyDecoder(entry.decoder);
         entry.decoder = nullptr;
     }
-    // NVDEC takes a maximum above the coded frame only for the codecs it can reconfigure in place.
-    bool const resizable = context->codec == video_codec_t::h264_k || context->codec == video_codec_t::h265_k ||
-                           context->codec == video_codec_t::vp9_k || context->codec == video_codec_t::av1_k;
-    unsigned long const max_side = resizable ? engine->max_side : 0ul;
-    unsigned long decoder_max_width = fu::max_of<unsigned long>(max_side, format->coded_width);
-    unsigned long decoder_max_height = fu::max_of<unsigned long>(max_side, format->coded_height);
-    // The engine's bound follows the grid's width, which can pass what NVDEC decodes, and a decoder
-    // asked for more than its codec's maximum fails to create.
     CUVIDDECODECAPS caps {};
     caps.eCodecType = to_nvdec_codec(context->codec);
     caps.eChromaFormat = format->chroma_format;
@@ -377,33 +448,42 @@ extern "C" int CUDAAPI on_video_sequence(void* user_data, CUVIDEOFORMAT* format)
         context->status = util::status_code_t::unsupported_k;
         return 0;
     }
-    decoder_max_width = fu::min_of<unsigned long>(decoder_max_width, caps.nMaxWidth);
-    decoder_max_height = fu::min_of<unsigned long>(decoder_max_height, caps.nMaxHeight);
-    // Honor the stream's minimum DPB depth — high-reference HEVC / AV1 needs more surfaces than the
-    // baseline, and a decoder built below `min_num_decode_surfaces` faults. Cap at the ceiling the
-    // engine's parser was built to index so decoder and parser never disagree.
-    int decode_surfaces = fu::max_of<int>(default_decode_surface_count_k,
-                                          static_cast<int>(format->min_num_decode_surfaces));
-    if (decode_surfaces > nvdec_max_decode_surfaces_k) decode_surfaces = nvdec_max_decode_surfaces_k;
+    entry.max_width = resizable ? fu::max_of<unsigned long>(entry.max_width, format->coded_width) : format->coded_width;
+    entry.max_height = resizable ? fu::max_of<unsigned long>(entry.max_height, format->coded_height)
+                                 : format->coded_height;
+    entry.decode_surfaces = fu::max_of(entry.decode_surfaces, decode_surfaces);
     CUVIDDECODECREATEINFO create_info = make_decoder_create_info(
         to_nvdec_codec(context->codec), format->chroma_format, engine->context_lock, format->coded_width,
-        format->coded_height, static_cast<unsigned long>(context->width), static_cast<unsigned long>(context->height),
-        decoder_max_width, decoder_max_height);
-    create_info.ulNumDecodeSurfaces = static_cast<unsigned long>(decode_surfaces);
+        format->coded_height, target_width, target_height, entry.max_width, entry.max_height);
+    create_info.ulNumDecodeSurfaces = entry.decode_surfaces;
     if (engine->cuvid->cuvidCreateDecoder(&entry.decoder, &create_info) != CUDA_SUCCESS) {
-        entry.decoder = nullptr;
+        entry = codec_entry_t {entry.parser};
         context->status = util::status_code_t::device_k;
         return 0;
     }
-    return decode_surfaces;
+    return static_cast<int>(entry.decode_surfaces);
 }
 
-/** NVDEC decode callback: schedule the picture unless the budget is already met. */
+/** NVDEC decode callback: schedule the picture, unless nothing references it and the sampler
+ *  will not display it. */
 extern "C" int CUDAAPI on_picture_decode(void* user_data, CUVIDPICPARAMS* params) noexcept {
     auto* engine = static_cast<nvdec_engine_t*>(user_data);
     if (engine == nullptr || engine->current == nullptr) return 0;
-    codec_entry_t& entry = engine->entries[static_cast<std::size_t>(engine->current->codec)];
+    video_decode_context_t* context = engine->current;
+    codec_entry_t& entry = engine->entries[static_cast<std::size_t>(context->codec)];
     if (entry.decoder == nullptr) return 0;
+    // A field pair is one frame, and one packet, in decode order.
+    util::u32_t const frame = params->second_field && context->pictures != 0 ? context->pictures - 1u
+                                                                              : context->pictures++;
+    if (context->skips && frame < context->display_order.size() && params->CurrPicIdx >= 0 &&
+        params->CurrPicIdx < nvdec_max_decode_surfaces_k) {
+        util::u32_t const shown = context->display_order[frame];
+        context->surface_display[params->CurrPicIdx] = shown;
+        if (!params->ref_pic_flag &&
+            !um::video_frame_sampled(shown, static_cast<util::u32_t>(context->frames_requested),
+                                     context->source_frames, context->frame_stride))
+            return 1;
+    }
     if (engine->cuvid->cuvidDecodePicture(entry.decoder, params) != CUDA_SUCCESS) {
         engine->current->status = util::status_code_t::device_k;
         return 0;
@@ -411,8 +491,8 @@ extern "C" int CUDAAPI on_picture_decode(void* user_data, CUVIDPICPARAMS* params
     return 1;
 }
 
-/** NVDEC display callback: map the NV12 surface, launch the interleaved-RGB conversion of the
- *  sub-sampled frame onto the engine's stream, unmap. */
+/** NVDEC display callback: for a sampled frame, map the NV12 surface, launch its interleaved-RGB
+ *  conversion onto the engine's stream, unmap. */
 extern "C" int CUDAAPI on_picture_display(void* user_data, CUVIDPARSERDISPINFO* display_info) noexcept {
     auto* engine = static_cast<nvdec_engine_t*>(user_data);
     if (engine == nullptr || engine->current == nullptr) return 0;
@@ -420,6 +500,15 @@ extern "C" int CUDAAPI on_picture_display(void* user_data, CUVIDPARSERDISPINFO* 
     codec_entry_t& entry = engine->entries[static_cast<std::size_t>(context->codec)];
     if (entry.decoder == nullptr) return 0;
     if (context->frames_decoded >= context->frames_requested) return 1;
+    util::u32_t const displayed = context->frames_displayed++;
+    if (context->skips && display_info->picture_index >= 0 &&
+        display_info->picture_index < nvdec_max_decode_surfaces_k &&
+        context->surface_display[display_info->picture_index] != displayed)
+        context->misordered = true;
+    if (displayed != um::video_sampled_frame(static_cast<util::u32_t>(context->frames_decoded),
+                                             static_cast<util::u32_t>(context->frames_requested),
+                                             context->source_frames, context->frame_stride))
+        return 1;
 
     CUVIDPROCPARAMS proc_params {};
     proc_params.progressive_frame = display_info->progressive_frame;
@@ -436,13 +525,13 @@ extern "C" int CUDAAPI on_picture_display(void* user_data, CUVIDPARSERDISPINFO* 
         return 0;
     }
     util::pixel_t const* nv12_luma = util::device_pointer<util::pixel_t const>(nv12_pointer);
-    util::pixel_t const* nv12_chroma = nv12_luma + static_cast<std::size_t>(nv12_pitch) * context->height;
+    util::pixel_t const* nv12_chroma = nv12_luma + static_cast<std::size_t>(nv12_pitch) * context->mapped_height;
     std::size_t const per_frame_pixels = context->height * context->width;
     util::pixel_t* frame_destination = context->frames.data() + context->frames_decoded * per_frame_pixels * 3u;
     util::expected_t launched = util::launch_kernel(
         &nv12_to_interleaved_rgb_kernel_, dim3 {util::grid_size_for(per_frame_pixels), 1u, 1u},
         dim3 {util::kernel_block_size_default_k, 1u, 1u}, *context->stream, nv12_luma, nv12_chroma, frame_destination,
-        context->height, context->width, static_cast<std::size_t>(nv12_pitch));
+        context->height, context->width, static_cast<std::size_t>(nv12_pitch), context->source);
     // The RGB read and the mapped surface both live on `context->stream`; unmap only returns
     // cuvid's host-side surface handle, whose device reuse is re-enqueued behind this kernel on the
     // SAME stream. Serial per-engine stream order is therefore the fence against surface recycling
@@ -542,7 +631,6 @@ nvdec_session_t::~nvdec_session_t() noexcept = default;
 
 util::expected<nvdec_session_t> nvdec_session_t::make(nvdec_config_t config) noexcept {
     using result_t = util::expected<nvdec_session_t>;
-    if (config.max_side == 0) return result_t::fail(util::status_code_t::invalid_argument_k, "Need max_side>0");
     // There is no runtime query for a GPU's NVDEC engine count (NVML exposes only decoder
     // utilization), so the caller — which knows the deployment GPU — states how many concurrent
     // decode engines to run. Each engine holds a real decoder with a surface pool, so this is not
@@ -573,7 +661,6 @@ util::expected<nvdec_session_t> nvdec_session_t::make(nvdec_config_t config) noe
         nvdec_engine_t& engine = state->engines[engine_index];
         engine.cuvid = state->cuvid;
         engine.context_lock = state->context_lock;
-        engine.max_side = static_cast<unsigned long>(config.max_side);
     }
     return result_t {nvdec_session_t {std::move(state)}};
 }
@@ -623,12 +710,11 @@ struct video_grid_geometry_t {
     return result_t {std::move(geometry)};
 }
 
-/** One decode unit: a clip decoded once for a distinct spatial target @c (patch_rows,patch_cols) ,
- *  shared by every representation of that clip whose factorization lands on that target (they
- *  differ only in @c frame_stride , a temporal subsample the tile applies). The group owns a
- *  contiguous frame buffer holding @c frames_to_decode frames at @c (patch_rows · P,patch_cols ·
- *  P,C) ; the drive decodes the clip's elementary stream into it once, and each of the clip's tile
- *  jobs at this target reads back through it. */
+/** One decode unit: a clip decoded once for a distinct grid and sampling, shared by every
+ *  representation of that clip that lands on both. The group owns a contiguous frame buffer holding
+ *  its @c frames_to_decode sampled frames at @c (patch_rows · P,patch_cols · P,C) ; the drive
+ *  decodes the clip's elementary stream into it once, and each of the clip's tile jobs on it reads
+ *  back through it. */
 struct decode_group_t {
 
     /** Index of the clip whose one elementary stream this group decodes — into the
@@ -639,11 +725,12 @@ struct decode_group_t {
      *  @c frames_offset and the frame-scratch accumulator's running total. */
     util::u64_t frames_offset;
 
-    /** Frames to decode / buffer for this group — @c max over its representations of
-     *  @c temporal_groups · tube_frames · frame_stride , the largest frame index any sharing tile
-     *  job reads (plus one), so the shared buffer never under-covers a strided subsample. A short
-     *  stream leaves the tail PAD-zero. */
+    /** Sampled frames to decode / buffer for this group — @c temporal_groups · tube_frames . A
+     *  short stream leaves the tail PAD-zero. */
     util::u32_t frames_to_decode;
+
+    /** The representation's @c frame_stride the frames are sampled by. */
+    util::u32_t frame_stride;
 
     /** Spatial patch rows of this group's target — NVDEC scales each frame to
      *  @c patch_rows · P tall. */
@@ -674,16 +761,14 @@ struct cursor_plan_t {
     st::basic_vector<util::u16_t> shapes {};
 
     /** Per-job tile placement + spatial factors @b [job_count] — the tile kernel's source table;
-     *  each job's @c frames_offset points at its clip's decode group and its @c frame_stride
-     *  subsamples that group. */
+     *  each job's @c frames_offset points at its clip's decode group. */
     st::basic_vector<tile_job_t> jobs {};
 
     /** Output-element prefix @b [job_count+1] — the tile kernel's grid-stride owner search;
      *  independent of the shared frame buffers, whose sizing lives on the decode groups. */
     st::basic_vector<util::u64_t> prefix {};
 
-    /** The distinct-spatial decode groups @b [group_count] — one clip decode per
-     *  @c (clip,pr,pc) . */
+    /** The decode groups @b [group_count] — one clip decode per distinct grid and sampling. */
     st::basic_vector<decode_group_t> groups {};
 
     /** Per-group NVDEC callback context @b [group_count] — the drive publishes and the
@@ -694,33 +779,31 @@ struct cursor_plan_t {
     util::u64_t frame_prefix = 0;
 };
 
-/** Bind clip @p clip 's job at @p grid 's spatial factors to its decode group in @p groups ,
- *  appending one when none matches, and widen that group to @p reach frames; returns its index.
- *  Segments run clip by clip, so only the table's tail can hold this clip's groups. */
+/** Bind clip @p clip 's job of @p sampled frames at @p grid 's spatial factors and @p frame_stride
+ *  to its decode group in @p groups , appending one when none matches; returns its index. Segments
+ *  run clip by clip, so only the table's tail can hold this clip's groups. */
 [[nodiscard]] static util::expected<util::u32_t> bind_decode_group_(st::basic_vector<decode_group_t>& groups,
                                                                     util::u32_t clip, video_grid_t const& grid,
-                                                                    util::u32_t reach) noexcept {
+                                                                    util::u32_t sampled,
+                                                                    util::u32_t frame_stride) noexcept {
     using result_t = util::expected<util::u32_t>;
-    std::size_t found = groups.size();
-    for (std::size_t tail = groups.size(); tail != 0 && groups[tail - 1].clip == clip; --tail)
-        if (groups[tail - 1].patch_rows == grid.patch_rows && groups[tail - 1].patch_cols == grid.patch_columns) {
-            found = tail - 1;
-            break;
-        }
-    if (found == groups.size()) {
-        decode_group_t new_group;
-        new_group.clip = clip;
-        // Pass 2 assigns the offset once every group's budget is known.
-        new_group.frames_offset = 0;
-        new_group.frames_to_decode = reach;
-        new_group.patch_rows = grid.patch_rows;
-        new_group.patch_cols = grid.patch_columns;
-        if (st::failed(groups.push_back(std::move(new_group))))
-            return result_t::fail(util::status_code_t::out_of_memory_k, "No room for the video decode-group table");
+    for (std::size_t tail = groups.size(); tail != 0 && groups[tail - 1].clip == clip; --tail) {
+        decode_group_t const& group = groups[tail - 1];
+        if (group.patch_rows == grid.patch_rows && group.patch_cols == grid.patch_columns &&
+            group.frames_to_decode == sampled && group.frame_stride == frame_stride)
+            return result_t {static_cast<util::u32_t>(tail - 1)};
     }
-    decode_group_t& group = groups[found];
-    group.frames_to_decode = fu::max_of(group.frames_to_decode, reach);
-    return result_t {static_cast<util::u32_t>(found)};
+    decode_group_t new_group;
+    new_group.clip = clip;
+    // Pass 2 assigns the offset once every group's budget is known.
+    new_group.frames_offset = 0;
+    new_group.frames_to_decode = sampled;
+    new_group.frame_stride = frame_stride;
+    new_group.patch_rows = grid.patch_rows;
+    new_group.patch_cols = grid.patch_columns;
+    if (st::failed(groups.push_back(std::move(new_group))))
+        return result_t::fail(util::status_code_t::out_of_memory_k, "No room for the video decode-group table");
+    return result_t {static_cast<util::u32_t>(groups.size() - 1u)};
 }
 
 /**
@@ -729,12 +812,11 @@ struct cursor_plan_t {
  *  Walk every segment: derive each live (clip,representation) segment's footprint from the clip's
  *  decoded native resolution, clamped to a row ( @ref um::video_tube_grid ), jump the cursor past a
  *  row boundary it would cross, drop-with-diagnostic a segment once the grid is full, and record
- *  the segment geometry plus the per-job tile placement. Each live job binds to its clip's
- *  @c (clip,pr,pc) decode group ( @ref decode_group_t ) — one NVDEC decode per distinct spatial
- *  target, shared across the clip's representations, which differ only in @c frame_stride and
- *  subsample the shared frames in the tile. A second pass lays the groups out in the shared frame
- *  scratch and a third resolves each job's @c frames_offset to its group's buffer. Segments past
- *  the drawn ones PAD. Returns the fully populated @ref cursor_plan_t .
+ *  the segment geometry plus the per-job tile placement. Each live job binds to its clip's decode
+ *  group ( @ref decode_group_t ) — one NVDEC decode per distinct grid and sampling, shared across
+ *  the clip's representations that agree on both. A second pass lays the groups out in the shared
+ *  frame scratch and a third resolves each job's @c frames_offset to its group's buffer. Segments
+ *  past the drawn ones PAD. Returns the fully populated @ref cursor_plan_t .
  */
 [[nodiscard]] static util::expected<cursor_plan_t> build_token_cursor_(
     video_grid_geometry_t const& geometry, std::span<video_batch_shape_t const> representations,
@@ -771,7 +853,6 @@ struct cursor_plan_t {
             std::size_t const clip = segment / reps_count;
             video_batch_shape_t const& rep = representations[segment % reps_count];
             demuxed_t const& decoded = demuxed[clip];
-            util::u32_t const stride = rep.frame_stride == 0u ? 1u : rep.frame_stride;
             video_grid_t const grid = um::video_tube_grid(decoded.frames, decoded.extent, rep, columns);
             length = static_cast<util::u32_t>(grid.temporal_groups) * grid.patch_rows * grid.patch_columns;
             modality = modality_t::video_k;
@@ -794,19 +875,15 @@ struct cursor_plan_t {
             job.length = length;
             job.dest_row = cursor / columns;
             job.dest_column_begin = cursor % columns;
-            job.frame_stride = stride;
             job.patch_rows = grid.patch_rows;
             job.patch_cols = grid.patch_columns;
             plan.jobs[segment] = job;
             plan.prefix[segment] = output_elements;
             output_elements += static_cast<util::u64_t>(length) * per_cell;
-            // Bind a live job to its clip's (pr,pc) decode group — reuse a matching one or append. The group's frame
-            // budget is the largest strided reach across its jobs: (tg·tube_frames)·frame_stride frames, one past the
-            // highest frame any sharing tile job reads, so a strided subsample never over-runs the shared buffer.
-            util::u32_t const reach = static_cast<util::u32_t>(grid.temporal_groups) * tube_frames * stride;
+            util::u32_t const sampled = static_cast<util::u32_t>(grid.temporal_groups) * tube_frames;
             auto [group_index, bind_status] = length != 0u
                                                   ? bind_decode_group_(plan.groups, static_cast<util::u32_t>(clip),
-                                                                       grid, reach)
+                                                                       grid, sampled, rep.frame_stride)
                                                   : util::expected<util::u32_t> {0u};
             if (!bind_status) return result_t::fail(std::move(bind_status));
             job_group[segment] = group_index;
@@ -869,8 +946,8 @@ struct cursor_plan_t {
 /** The interleaved decode drive's shared inputs — the engine table, the per-clip demux results, and
  *  the per-group decode targets the drive publishes onto an engine before feeding it. A bundle of
  *  views: every span of scratch the caller keeps alive across the whole drive. The decode unit is a
- *  @ref decode_group_t — one clip decoded once per distinct spatial target, its frames shared by
- *  that clip's representations. */
+ *  @ref decode_group_t — one clip decoded once per distinct grid and sampling, its frames shared by
+ *  that clip's representations that agree on both. */
 struct decode_jobs_t {
 
     /** The owned NVDEC state — its engines' persistent parsers and per-clip decoders
@@ -940,9 +1017,6 @@ struct engine_cursor_t {
     std::size_t const group_count = drive.groups.size();
     nvdec_engine_t& engine = state->engines[e];
     for (; group < group_count; group += engine_count) {
-        // A group decodes one clip's elementary stream once, keeping every frame at its (pr,pc)
-        // spatial target; the clip's representations subsample the shared frames per their
-        // frame_stride in the tile.
         decode_group_t const& unit = drive.groups[group];
         demuxed_t const& decoded = drive.demuxed[unit.clip];
         if (decoded.annex_b.empty() || unit.frames_to_decode == 0u) continue;
@@ -953,6 +1027,12 @@ struct engine_cursor_t {
         video_decode_context_t& context = drive.contexts[group];
         context.frames = {drive.frames.data() + unit.frames_offset, drive.frames.extent(0) - unit.frames_offset};
         context.frames_requested = unit.frames_to_decode;
+        context.source_frames = decoded.frames;
+        context.frame_stride = unit.frame_stride;
+        context.frames_decoded = 0, context.frames_displayed = 0, context.pictures = 0;
+        context.display_order = decoded.display_order;
+        context.skips = !context.misordered && !decoded.display_order.empty() &&
+                        (decoded.codec == video_codec_t::h264_k || decoded.codec == video_codec_t::h265_k);
         context.height = static_cast<std::size_t>(unit.patch_rows) * drive.patch_size;
         context.width = static_cast<std::size_t>(unit.patch_cols) * drive.patch_size;
         context.codec = decoded.codec;
@@ -983,12 +1063,22 @@ struct engine_cursor_t {
     }
 }
 
+/** Retire engine @p e's fed group and advance @p cursor to its next, returning whether it drained.
+ *  A clip whose display order broke decodes again, every picture, before the engine moves on. */
+[[nodiscard]] static bool retire_group_(decode_jobs_t& drive, std::size_t e, engine_cursor_t& cursor) noexcept {
+    nvdec_engine_t& engine = drive.state->engines[e];
+    if (!engine.current->misordered || !engine.current->skips) cursor.group_index += drive.state->engines.size();
+    engine.current = nullptr;
+    cursor.pending = advance_engine_(drive, e, cursor.group_index);
+    return cursor.pending.empty();
+}
+
 /**
  *  @brief Stage 3 — decode from this single host thread, chunk-interleaved across the engines: the
  *      GPU is the master, not a thread pool.
  *
- *  Engine @c e owns groups @c {e,e+N,…} (a group is one clip decoded once for a distinct spatial
- *  target) and works them in order; each round feeds one @ref nvdec_feed_chunk_bytes_k chunk of
+ *  Engine @c e owns groups @c {e,e+N,…} (a group is one clip decoded once for a distinct grid and
+ *  sampling) and works them in order; each round feeds one @ref nvdec_feed_chunk_bytes_k chunk of
  *  every live engine's current group so decode work stays submitted across every physical NVDEC
  *  unit at once (a whole-clip-per-call feed uses only one). The decode is hardware-async and every
  *  NV12 → RGB conversion enqueues on the caller's one stream, so there are no per-engine streams,
@@ -1031,12 +1121,8 @@ struct engine_cursor_t {
                 engine.cuvid->cuvidParseVideoData(parser, &end);
                 cursor.pending = {};
             }
-            if (cursor.pending.empty()) { // fed EOS — retire this group, advance to the engine's next (or drain)
-                engine.current = nullptr;
-                cursor.group_index += engine_count;
-                cursor.pending = advance_engine_(drive, e, cursor.group_index);
-                live -= cursor.pending.empty();
-            }
+            if (cursor.pending.empty()) // fed EOS — retire this group, advance to the engine's next (or drain)
+                live -= retire_group_(drive, e, cursor);
         }
     return {};
 }
@@ -1067,8 +1153,8 @@ struct engine_cursor_t {
  *      placement, then synchronize.
  *
  *  Upload the per-job tile table plus the output-element prefix, launch one grid-strided tile
- *  kernel over the union of the jobs' output elements (each subsampling its clip's shared
- *  decode-group buffer by @c frame_stride ), and block until the grid is complete.
+ *  kernel over the union of the jobs' output elements (each reading its decode-group buffer), and
+ *  block until the grid is complete.
  */
 [[nodiscard]] static util::expected_t tile_and_sync_(video_grid_geometry_t const& geometry, pixel_tubes_span_t videos,
                                                      util::pixel_t* frames_base, std::span<tile_job_t const> jobs,
@@ -1118,15 +1204,15 @@ util::expected_t nvdec_session_t::decode_into(fu_pool_t pool, column_view_t clip
     auto [geometry, decode_status] = decode_geometry_(videos);
     if (!decode_status) return util::expected_t::fail(std::move(decode_status));
 
-    // The loader's `fill` always hands a non-empty representations span (defaulting to one at
-    // frame_stride 1). An empty span here is therefore a contract breach — fail loudly rather than
+    // The loader's `fill` always hands a non-empty representations span (defaulting to the loader's
+    // one shape). An empty span here is therefore a contract breach — fail loudly rather than
     // silently produce zero jobs.
     if (representations.empty())
         return util::expected_t::fail(util::status_code_t::invalid_argument_k,
                                       "decode_into requires a non-empty representations span from fill");
     // The shape is the single source of geometry; every representation must match the grid's
-    // patch geometry (they vary only in frame_stride, the temporal sampling this decode reads
-    // off each representation).
+    // patch geometry (they vary only in frame_stride, the temporal sampling the display callback
+    // reads off each representation).
     for (video_batch_shape_t const& representation : representations)
         if (representation.patch_side != geometry.patch_size || representation.tube_frames != geometry.tube_frames ||
             representation.channels != geometry.channels)

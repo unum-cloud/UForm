@@ -80,7 +80,7 @@ static uform_py_field_t const VideoShape_fields[] = {
     {"tube_frames", uform_py_field_size_k, offsetof(uform_video_shape_t, tube_frames), NULL,
      "Frames one tube folds ahead of its patch; 0 derives two."},
     {"frame_stride", uform_py_field_size_k, offsetof(uform_video_shape_t, frame_stride), NULL,
-     "Source frames between sampled ones; 0 derives one, every frame."},
+     "Source frames between sampled ones; 0 spreads them over the whole clip."},
     {"channels", uform_py_field_size_k, offsetof(uform_video_shape_t, channels), NULL,
      "Channels every pixel has; 0 derives three."},
 };

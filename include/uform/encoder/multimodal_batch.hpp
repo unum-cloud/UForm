@@ -78,9 +78,9 @@
  *  variable-width and several share a row. The encoder sees only tokens at one width; the
  *  factorization changes only the coordinate the descriptor drives, so @b aspect ratio and @b video
  *  spatial-vs-temporal resolution are positional-encoding choices, not storage ones. One clip
- *  sampled two ways (a dense and a sparse @c frame_stride ) is two segments sharing one coordinate
- *  frame: absolute time on the temporal axis (a tube at real frame @c T has coord @c T regardless
- *  of sampling density) is what makes those representations commensurable.
+ *  sampled two ways (spread over the whole clip, and densely at a fixed @c frame_stride ) is two
+ *  segments; the temporal coordinate counts each segment's sampled frames in order, so a clip of
+ *  any length or frame rate spans the same positions its token budget does.
  *
  *  A corollary the masking cell reuses: tube masking is just a @b key the mask draws
  *  on @c (h,w) and broadcasts over @c t — derived from the coordinates, never a
@@ -201,9 +201,9 @@ struct video_batch_shape_t {
      *  the spatial patch. */
     u32_t tube_frames = 0;
 
-    /** Sample every Nth source frame — the temporal density; a sparser stride spans more real
-     *  time per tube. */
-    u32_t frame_stride = 1;
+    /** Sample every Nth source frame from the start of the clip, or with 0 spread the segment's
+     *  frames evenly over the whole clip, however long it is. */
+    u32_t frame_stride = 0;
 };
 
 /**

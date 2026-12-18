@@ -95,8 +95,9 @@ struct encoder_tower_config_t {
     /** Video tube extents (temporal × spatial); any 0 ⇒ no video entry. */
     u32_t video_tube_frames = 0, video_patch_height = 0, video_patch_width = 0;
 
-    /** The source frames between two sampled video frames, scaling the temporal coordinate to absolute time. */
-    u32_t video_frame_stride = 1;
+    /** The video sampling the checkpoint records for inference: every Nth source frame, or 0 to
+     *  spread the frames over the whole clip. */
+    u32_t video_frame_stride = 0;
 
     /** The channel count every video pixel has — independent of image, the innermost content
      *  rank. */

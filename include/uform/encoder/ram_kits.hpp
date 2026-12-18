@@ -1001,13 +1001,12 @@ template <typename elementwise_kit_type_>
 }
 
 /** Every packed row's @c (t,h,w) into @p coords @b [rows,3] : text and audio @c (k,0,0) , image
- *  @c (0,k/cols,k%cols) , video @c (group·tube_frames·frame_stride,r,c) , PAD rows untouched. */
+ *  @c (0,k/cols,k%cols) , video <tt>(group · tube_frames,r,c)</tt> , PAD rows untouched. */
 template <typename pool_type_>
 [[nodiscard]] inline static fu::status_t fill_coords(segment_layout_t const& layout,
                                                      nk::tensor_view<u16_t, 2> image_shapes,
                                                      nk::tensor_view<u16_t, 2> video_shapes, u32_t tube_frames,
-                                                     u32_t frame_stride, i16r2_span_t coords,
-                                                     pool_type_& pool) noexcept {
+                                                     i16r2_span_t coords, pool_type_& pool) noexcept {
     return fu::dispatched_status(pool.for_n(layout.lengths.extent(0), [&](std::size_t segment, std::size_t) noexcept {
         modality_t const modality = layout.modality[segment];
         for (u32_t cell = 0; cell != layout.lengths[segment]; ++cell) {
@@ -1026,7 +1025,7 @@ template <typename pool_type_>
                 u32_t const groups_per_frame = static_cast<u32_t>(video_shapes[segment, 1]) * columns;
                 if (groups_per_frame == 0u) continue;
                 u32_t const planar = cell % groups_per_frame;
-                temporal = cell / groups_per_frame * tube_frames * frame_stride;
+                temporal = cell / groups_per_frame * tube_frames;
                 height = planar / columns, width = planar % columns;
                 break;
             }

@@ -87,3 +87,19 @@ video_grid_t um::video_tube_grid(u32_t frames, image_extent_t native, video_batc
                          static_cast<u16_t>(fu::min_of<u32_t>(patch_rows, 0xFFFFu)),
                          static_cast<u16_t>(fu::min_of<u32_t>(patch_columns, 0xFFFFu))};
 }
+
+u32_t um::video_sampled_frame(u32_t index, u32_t sampled, u32_t frames, u32_t frame_stride) noexcept {
+    if (frame_stride != 0u) return index * frame_stride;
+    if (sampled >= frames) return index;
+    return static_cast<u32_t>(static_cast<u64_t>(index) * frames / sampled);
+}
+
+bool um::video_frame_sampled(u32_t frame, u32_t sampled, u32_t frames, u32_t frame_stride) noexcept {
+    u32_t low = 0, high = sampled;
+    while (low < high) {
+        u32_t const middle = low + (high - low) / 2u;
+        if (video_sampled_frame(middle, sampled, frames, frame_stride) < frame) low = middle + 1u;
+        else high = middle;
+    }
+    return low < sampled && video_sampled_frame(low, sampled, frames, frame_stride) == frame;
+}

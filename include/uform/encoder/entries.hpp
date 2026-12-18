@@ -9,13 +9,15 @@
  *  @ref vram_kits.hpp . Each mirrors one NVIDIA kernel of the training tower element for element,
  *  so a checkpoint encodes the same on every residency:
  *
- *      gather_bytes          tower_text_entry_kernel_
- *      stage_patches         tower_normalize_segment_kernel_
- *      stage_frames          tower_audio_segment_kernel_
- *      fill_coords           fill_coords_kernel_, with the temporal coordinate scaled by the frame stride
- *      mrope                 transformer_rope_kernel_ and transformer_rope_angle_
- *      quantize_tokens_e4m3  transformer_token_quantize_kernel_
- *      rescale_tokens        transformer_token_rescale_kernel_
+ *  @verbatim
+ *  gather_bytes          tower_text_entry_kernel_
+ *  stage_patches         tower_normalize_segment_kernel_
+ *  stage_frames          tower_audio_segment_kernel_
+ *  fill_coords           fill_coords_kernel_
+ *  mrope                 transformer_rope_kernel_ and transformer_rope_angle_
+ *  quantize_tokens_e4m3  transformer_token_quantize_kernel_
+ *  rescale_tokens        transformer_token_rescale_kernel_
+ *  @endverbatim
  *
  *  The batch grid keeps an item's cells at its segment offset; the tower runs on @b packed rows
  *  instead, every segment's live cells back to back, so the zero cells of short items cost nothing.

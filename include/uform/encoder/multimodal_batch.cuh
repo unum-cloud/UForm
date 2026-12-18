@@ -35,13 +35,14 @@ using multimodal_batch_on_cpu_t = multimodal_batch<pinned_alloc_t>;
  *      CTA per segment, dispatching on @p segment_modality and reading the matching
  *      per-modality shape tensor.
  *
- *  It is one segment walk over every modality: a segment reads its @c (offset,length) , then threads stripe
- *  @c [0,length) writing @c coords[offset+k] as @c text_k / @c audio_k → (k,0,0) (both 1-D sequences — audio
- *  frames walk the same position axis as tokens, and read no shape descriptor); @c image_k →
- *  (0,k/patch_cols,k%patch_cols) with @c patch_cols=image_shapes[s,1] ; @c video_k →
- *  (k/gpf·tube_frames·frame_stride,(k%gpf)/pc,(k%gpf)%pc) with @c (tg,pr,pc)=video_shapes[s] and @c gpf=pr·pc ,
- *  so the temporal coordinate is the absolute source frame a tube starts at. PAD segments ( @c length==0 ) write
- *  nothing, so the caller must pre-zero @p coords .
+ *  It is one segment walk over every modality: a segment reads its @b (offset,length) , then
+ *  threads stripe @c [0,length) writing @c coords[offset+k] as @c text_k / @c audio_k → (k,0,0)
+ *  (both 1-D sequences — audio frames walk the same position axis as tokens, and read no shape
+ *  descriptor); @c image_k → (0,k/patch_cols,k%patch_cols) with @c patch_cols=image_shapes[s,1] ;
+ *  @c video_k → <tt>(k/gpf · tube_frames,(k%gpf)/pc,(k%gpf)%pc)</tt> with @b (tg,pr,pc) read from
+ *  @c video_shapes[s] and <tt>gpf = pr · pc</tt> , so the temporal coordinate counts the segment's
+ *  sampled frames in order. PAD segments ( @c length==0 ) write nothing, so the caller must
+ *  pre-zero @p coords .
  *
  *  @param[in] segment_offsets Each segment's first token.
  *  @param[in] segment_lengths Each segment's live token count, 0 for PAD.
@@ -49,15 +50,13 @@ using multimodal_batch_on_cpu_t = multimodal_batch<pinned_alloc_t>;
  *  @param[in] image_shapes The shape descriptor of each image segment.
  *  @param[in] video_shapes The shape descriptor of each video segment.
  *  @param[in] tube_frames The video tube depth — the batch's fixed value.
- *  @param[in] frame_stride The source frames between two sampled ones — the batch's fixed value, 0
- *      read as 1.
  *  @param[in,out] coords The coordinates to write, which the caller has pre-zeroed.
  *  @param[in,out] stream The stream the kernel is enqueued on.
  */
 [[nodiscard]] expected_t fill_coords(u32r1_view_t segment_offsets, u32r1_view_t segment_lengths,
                                      modality_view_t segment_modality, image_shape_view_t image_shapes,
-                                     video_shape_view_t video_shapes, u32_t tube_frames, u32_t frame_stride,
-                                     i16r2_span_t coords, executor_stream_t& stream) noexcept;
+                                     video_shape_view_t video_shapes, u32_t tube_frames, i16r2_span_t coords,
+                                     executor_stream_t& stream) noexcept;
 
 /** Mark every segment of @p batch as making no choice, @c byte_pad_k across its choice rows and
  *  zero targets, for a source that names none; a batch without choice columns stays as it is. */

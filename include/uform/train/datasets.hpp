@@ -114,9 +114,9 @@ struct mixture_t {
     [[nodiscard]] bool pairs() const noexcept;
 
     /** @p shape with the slice of every media modality the entries name lit at the mixture
-     *  geometry: RGBA images in 16-pixel patches, RGB video in 2-frame tubes of 16 pixels, and
-     *  256-sample audio frames at 16 kHz, and with room for every byte value as a choice when
-     *  an entry chooses. */
+     *  geometry: RGBA images in 16-pixel patches, RGB video in 2-frame tubes of 16 pixels spread
+     *  over each clip, and 256-sample audio frames at 16 kHz, and with room for every byte value
+     *  as a choice when an entry chooses. */
     [[nodiscard]] multimodal_batch_shape_t shape(multimodal_batch_shape_t shape) const noexcept;
 };
 

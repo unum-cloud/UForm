@@ -666,7 +666,7 @@ template <typename steps_type_>
     if (staged) staged = steps.zero(nk::as_writable_bytes(a.coords).values().value);
     if (staged)
         staged = steps.fill_coords(layout, batch.image_shapes, batch.video_shapes, geometry.video_tube_frames,
-                                   geometry.video_frame_stride, geometry.context, a.coords);
+                                   geometry.context, a.coords);
 
     if (staged) staged = steps.zero(nk::as_writable_bytes(a.narrow_residual).values().value);
     if (staged)

@@ -82,8 +82,8 @@ struct vram_nvidia_entries_kit_t {
 
     /** Coordinates clamp below @p positions , so @c mrope reads no grid out of range. */
     static nk_status_t fill_coords(segment_layout_t layout, nk::tensor_view<u16_t, 2> image_shapes,
-                                   nk::tensor_view<u16_t, 2> video_shapes, u32_t tube_frames, u32_t frame_stride,
-                                   u32_t positions, i16r2_span_t coords, stream_t& stream) noexcept;
+                                   nk::tensor_view<u16_t, 2> video_shapes, u32_t tube_frames, u32_t positions,
+                                   i16r2_span_t coords, stream_t& stream) noexcept;
     static nk_status_t gather_bytes(segment_layout_t layout, nk::tensor_view<token_id_t, 1> grid_tokens,
                                     bf16r2_view_t table, bf16r2_span_t rows, stream_t& stream) noexcept;
     static nk_status_t stage_patches(segment_layout_t layout, modality_t target,
@@ -117,8 +117,8 @@ struct vram_amd_entries_kit_t {
     static nk_status_t fill_layout(u32r1_view_t lengths, u32r1_span_t packed_offsets, u32r1_span_t pool_offsets,
                                    stream_t& stream) noexcept;
     static nk_status_t fill_coords(segment_layout_t layout, nk::tensor_view<u16_t, 2> image_shapes,
-                                   nk::tensor_view<u16_t, 2> video_shapes, u32_t tube_frames, u32_t frame_stride,
-                                   u32_t positions, i16r2_span_t coords, stream_t& stream) noexcept;
+                                   nk::tensor_view<u16_t, 2> video_shapes, u32_t tube_frames, u32_t positions,
+                                   i16r2_span_t coords, stream_t& stream) noexcept;
     static nk_status_t gather_bytes(segment_layout_t layout, nk::tensor_view<token_id_t, 1> grid_tokens,
                                     bf16r2_view_t table, bf16r2_span_t rows, stream_t& stream) noexcept;
     static nk_status_t stage_patches(segment_layout_t layout, modality_t target,
@@ -167,8 +167,8 @@ struct vram_apple_entries_kit_t {
     static nk_status_t fill_layout(u32r1_view_t lengths, u32r1_span_t packed_offsets, u32r1_span_t pool_offsets,
                                    stream_t& stream) noexcept;
     static nk_status_t fill_coords(segment_layout_t layout, nk::tensor_view<u16_t, 2> image_shapes,
-                                   nk::tensor_view<u16_t, 2> video_shapes, u32_t tube_frames, u32_t frame_stride,
-                                   u32_t positions, i16r2_span_t coords, stream_t& stream) noexcept;
+                                   nk::tensor_view<u16_t, 2> video_shapes, u32_t tube_frames, u32_t positions,
+                                   i16r2_span_t coords, stream_t& stream) noexcept;
     static nk_status_t gather_bytes(segment_layout_t layout, nk::tensor_view<token_id_t, 1> grid_tokens,
                                     bf16r2_view_t table, bf16r2_span_t rows, stream_t& stream) noexcept;
     static nk_status_t stage_patches(segment_layout_t layout, modality_t target,

@@ -20,18 +20,18 @@ namespace util = unum::uform::utilities;
  *  @brief Write one segment's shared coordinate @c (t,h,w) : CTA @c s owns segment @c s , reads its
  *      @c (offset,length,modality) , and threads stripe @c [0,length) .
  *
- *  The @c (t,h,w) each cell gets is a pure function of its in-segment index @c k and, for the 2-D / 3-D
- *  modalities, the segment's shape descriptor — text and audio are both 1-D @c (k,0,0) (a raw audio frame
- *  walks the same position axis as a token), image the 2-D @c (0,row,col) , video the 3-D absolute-frame
- *  @c (tg·tube_frames·frame_stride,r,c) . PAD segments ( @c length==0 ) and a zero-width descriptor write nothing,
- *  so uncovered positions stay whatever the caller pre-zeroed.
+ *  The @b (t,h,w) each cell gets is a pure function of its in-segment index @c k and, for the 2-D /
+ *  3-D modalities, the segment's shape descriptor — text and audio are both 1-D @c (k,0,0) (a raw
+ *  audio frame walks the same position axis as a token), image the 2-D @c (0,row,col) , video the
+ *  3-D sampled-frame <tt>(tg · tube_frames,r,c)</tt> . PAD segments ( @c length==0 ) and a zero-width
+ *  descriptor write nothing, so uncovered positions stay whatever the caller pre-zeroed.
  *
  *  __grid_size__ @c [segments,1,1] , threads stripe the segment's length; no dynamic shared memory.
  */
 static __global__ void fill_coords_kernel_(util::u32r1_view_t segment_offsets, util::u32r1_view_t segment_lengths,
                                            modality_view_t segment_modality, image_shape_view_t image_shapes,
                                            video_shape_view_t video_shapes, util::u32_t tube_frames,
-                                           util::u32_t frame_stride, util::i16r2_span_t coords) {
+                                           util::i16r2_span_t coords) {
     util::u32_t const segment = blockIdx.x;
     util::u32_t const length = segment_lengths[segment];
     if (length == 0u) return;
@@ -55,7 +55,7 @@ static __global__ void fill_coords_kernel_(util::u32r1_view_t segment_offsets, u
             util::u32_t const groups_per_frame = static_cast<util::u32_t>(video_shapes[segment, 1]) * patch_cols;
             if (groups_per_frame == 0u) continue;
             util::u32_t const time_group = k / groups_per_frame, planar = k % groups_per_frame;
-            coord_t = static_cast<util::i16_t>(time_group * tube_frames * frame_stride);
+            coord_t = static_cast<util::i16_t>(time_group * tube_frames);
             coord_h = static_cast<util::i16_t>(planar / patch_cols);
             coord_w = static_cast<util::i16_t>(planar % patch_cols);
             break;
@@ -69,8 +69,8 @@ static __global__ void fill_coords_kernel_(util::u32r1_view_t segment_offsets, u
 
 util::expected_t ue::fill_coords(util::u32r1_view_t segment_offsets, util::u32r1_view_t segment_lengths,
                                  modality_view_t segment_modality, image_shape_view_t image_shapes,
-                                 video_shape_view_t video_shapes, util::u32_t tube_frames, util::u32_t frame_stride,
-                                 util::i16r2_span_t coords, util::executor_stream_t& stream) noexcept {
+                                 video_shape_view_t video_shapes, util::u32_t tube_frames, util::i16r2_span_t coords,
+                                 util::executor_stream_t& stream) noexcept {
     if (coords.extent(1) != 3)
         return util::expected_t::fail(util::status_code_t::unsupported_k, "coordinate table must be [{},3]",
                                       coords.extent(0));
@@ -88,8 +88,7 @@ util::expected_t ue::fill_coords(util::u32r1_view_t segment_offsets, util::u32r1
     dim3 const block_shape {util::kernel_block_size_default_k, 1u, 1u};
     dim3 const grid {static_cast<unsigned>(segments), 1u, 1u};
     return util::launch_kernel(&fill_coords_kernel_, grid, block_shape, stream, segment_offsets, segment_lengths,
-                               segment_modality, image_shapes, video_shapes, tube_frames,
-                               frame_stride == 0u ? 1u : frame_stride, coords);
+                               segment_modality, image_shapes, video_shapes, tube_frames, coords);
 }
 
 util::expected_t ue::pad_choices(multimodal_batch_on_gpu_t& batch, util::executor_stream_t& stream) noexcept {

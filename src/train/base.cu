@@ -353,14 +353,12 @@ struct row_partition_t {
         tower.image_channels = batch.image.channels;
     }
     if (batch.contains(modality_t::video_k)) {
-        util::u32_t const frame_stride = fu::max_of(batch.video.frame_stride, 1u);
         tower.video_tube_frames = batch.video.tube_frames;
-        tower.video_frame_stride = frame_stride;
+        tower.video_frame_stride = batch.video.frame_stride;
         tower.video_patch_height = batch.video.patch_side;
         tower.video_patch_width = batch.video.patch_side;
         tower.video_channels = batch.video.channels;
-        util::u64_t const last_tube =
-            static_cast<util::u64_t>(batch.max_columns_per_row - 1u) * batch.video.tube_frames * frame_stride + 1u;
+        util::u64_t const last_tube = static_cast<util::u64_t>(batch.max_columns_per_row - 1u) * batch.video.tube_frames + 1u;
         positions = fu::max_of(positions, last_tube);
     }
     if (batch.contains(modality_t::audio_k)) tower.audio_chunk_samples = batch.audio.chunk_samples;
@@ -479,10 +477,9 @@ util::expected<base_replica_t> base_replica_t::make(util::gpu_arena_t& arena, tr
     if (tower_config.rope_max_positions > static_cast<util::u32_t>((std::numeric_limits<util::i16_t>::max)()))
         return result_t::fail(
             util::status_code_t::unsupported_k,
-            "coordinates reach {} positions, past the i16 ceiling of {} (columns={} tube_frames={} " //
-            "frame_stride={})",
+            "coordinates reach {} positions, past the i16 ceiling of {} (columns={} tube_frames={})",
             tower_config.rope_max_positions, (std::numeric_limits<util::i16_t>::max)(), shape.max_columns_per_row,
-            shape.video.tube_frames, shape.video.frame_stride);
+            shape.video.tube_frames);
 
     base_replica_t replica;
     auto [tower, make_tower_status] = encoder_tower_bf16_t::make(arena, tower_config, shape, numerics, stream);

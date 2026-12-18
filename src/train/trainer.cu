@@ -1242,13 +1242,6 @@ util::expected_t synthetic_source_t::fill(trainer_t& trainer, util::data_epoch_t
     return {};
 }
 
-/** The video slice of @p shape with its frame stride read as at least one. */
-[[nodiscard]] static video_batch_shape_t video_shape_(multimodal_batch_shape_t const& shape) noexcept {
-    video_batch_shape_t video = shape.video;
-    video.frame_stride = fu::max_of(video.frame_stride, 1u);
-    return video;
-}
-
 /** Decode item @p item 's contents into the @p kept cells of @p staged from @p offset on, and its
  *  media grid into row @p segment ; a text item making a choice ends on the mask byte. */
 [[nodiscard]] static util::expected_t stage_contents_(training_items_t const& items, std::size_t item,
@@ -1259,7 +1252,7 @@ util::expected_t synthetic_source_t::fill(trainer_t& trainer, util::data_epoch_t
     util::bytes_view_t const bytes = items.contents[item];
     std::size_t const offered = item_choice_count_(items, item);
     util::u32_t const columns = shape.max_columns_per_row;
-    video_batch_shape_t const video = video_shape_(shape);
+    video_batch_shape_t const& video = shape.video;
     std::size_t const cells = staged.tokens.numel();
     auto const run = nk::range(offset, offset + kept);
     if (modality == modality_t::text_k) {
@@ -1395,7 +1388,7 @@ util::expected_t items_source_t::pack_(trainer_t& trainer, step_report_t& report
     if (count > gpus * segments)
         return util::expected_t::fail(util::status_code_t::invalid_argument_k,
                                       "{} items exceed the {} segments of the devices", count, gpus * segments);
-    video_batch_shape_t const video = video_shape_(shape);
+    video_batch_shape_t const& video = shape.video;
     std::size_t const choices_width = staged_[0].segment_choices.extent(1);
 
     if (util::expected_t drained = trainer.synchronize(); !drained)
@@ -1430,7 +1423,8 @@ util::expected_t items_source_t::pack_(trainer_t& trainer, step_report_t& report
             auto [clip, status] = um::demux_video(bytes);
             if (!status) return util::expected_t::fail(std::move(status));
             um::video_grid_t const grid = um::video_tube_grid(clip.frames, clip.extent, video, columns);
-            std::size_t const sampled = util::divide_round_up(clip.frames ? clip.frames : 1u, video.frame_stride);
+            std::size_t const sampled = util::divide_round_up(clip.frames ? clip.frames : 1u,
+                                                              video.frame_stride ? video.frame_stride : 1u);
             kept = std::size_t {grid.temporal_groups} * grid.patch_rows * grid.patch_columns;
             spanned = util::divide_round_up(sampled, video.tube_frames) *
                       util::divide_round_up(clip.extent.width, video.patch_side) *

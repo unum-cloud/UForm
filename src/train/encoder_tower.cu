@@ -1073,8 +1073,8 @@ util::expected_t encoder_tower_bf16_t::forward(multimodal_batch_on_gpu_t const& 
     // Coordinates: one segment-driven fill dispatching on modality replaces the
     // three per-modality adapters.
     util::expected_t staged = fill_coords(segment_offsets, segment_lengths, segment_modality, batch.image_shapes.view(),
-                                          batch.video_shapes.view(), config_.video_tube_frames,
-                                          config_.video_frame_stride, coords_.span(), stream);
+                                          batch.video_shapes.view(), config_.video_tube_frames, coords_.span(),
+                                          stream);
     if (!staged) return staged;
 
     // Entry, per-segment gather: text segments look up the embedding table into their cells,
@@ -1665,8 +1665,8 @@ util::expected_t encoder_tower_e4m3_t::forward(multimodal_batch_on_gpu_t const& 
     // text-only embedding gather, and a projection added per present media modality (zero
     // non-modality rows compose).
     util::expected_t staged = fill_coords(segment_offsets, segment_lengths, segment_modality, batch.image_shapes.view(),
-                                          batch.video_shapes.view(), config_.video_tube_frames,
-                                          config_.video_frame_stride, coords_.span(), stream);
+                                          batch.video_shapes.view(), config_.video_tube_frames, coords_.span(),
+                                          stream);
     if (!staged) return staged;
 
     util::tokens_view_t const token_ids = batch.tokens.flatten<1>();

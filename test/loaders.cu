@@ -526,13 +526,12 @@ static void test_media_fill_their_rows() {
  *  @param[in,out] stream The stream every stage enqueues on.
  */
 static void test_fill_coords_routes_every_modality(util::gpu_arena_t& arena, util::executor_stream_t& stream) {
-    util::u32_t const columns = 32u, max_segments = 8u, tube_frames = 2u, frame_stride = 3u;
+    util::u32_t const columns = 32u, max_segments = 8u, tube_frames = 2u;
     multimodal_batch_shape_t shape {};
     shape.max_rows_per_gpu = 1u;
     shape.max_segments_per_gpu = max_segments;
     shape.max_columns_per_row = columns;
     shape.video.tube_frames = tube_frames; // image/video patch sides stay 0 — fill_coords reads only descriptors
-    shape.video.frame_stride = frame_stride;
     auto [batch, status] = multimodal_batch_on_gpu_t::make(util::gpu_arena_alloc_t {arena}, shape);
     if (!expect_true(status, "coords batch make: {}", util::to_string(status.status_))) return;
 
@@ -581,7 +580,7 @@ static void test_fill_coords_routes_every_modality(util::gpu_arena_t& arena, uti
         return;
     util::expected_t filled = fill_coords(batch.segment_offsets.span(), batch.segment_lengths.span(),
                                           batch.segment_modality.span(), batch.image_shapes.view(),
-                                          batch.video_shapes.view(), tube_frames, frame_stride, coords.span(), stream);
+                                          batch.video_shapes.view(), tube_frames, coords.span(), stream);
     expect_true(static_cast<bool>(filled), "fill_coords should succeed: {}", util::to_string(filled.status_));
     if (!filled) return;
 
@@ -609,8 +608,7 @@ static void test_fill_coords_routes_every_modality(util::gpu_arena_t& arena, uti
             }
             case modality_t::video_k: {
                 util::u32_t const pc = video_shapes[s, 2], gpf = static_cast<util::u32_t>(video_shapes[s, 1]) * pc;
-                want_t = static_cast<util::i16_t>((k / gpf) * tube_frames *
-                                                  frame_stride); // the tube's first source frame
+                want_t = static_cast<util::i16_t>((k / gpf) * tube_frames); // the tube's first sampled frame
                 want_h = static_cast<util::i16_t>((k % gpf) / pc);
                 want_w = static_cast<util::i16_t>((k % gpf) % pc);
                 break;
@@ -1204,8 +1202,7 @@ static case_result_t test_multimodal_packet_routes(util::gpu_arena_t& arena, uti
         return {};
     util::expected_t filled = fill_coords(mixed_batch.segment_offsets.span(), mixed_batch.segment_lengths.span(),
                                           mixed_batch.segment_modality.span(), mixed_batch.image_shapes.view(),
-                                          mixed_batch.video_shapes.view(), tube_frames, mixed_shape.video.frame_stride,
-                                          coords.span(), stream);
+                                          mixed_batch.video_shapes.view(), tube_frames, coords.span(), stream);
     expect_true(static_cast<bool>(filled), "multimodal: fill_coords over the mixed packet: {}",
                 util::to_string(filled.status_));
     if (!filled) return {};
@@ -1449,7 +1446,7 @@ int main(int argc, char** argv) {
     // Video — external only (a codec-bearing clip can't be embedded cheaply); each file at
     // one representation, then two representations at distinct frame strides (a dense and a
     // sparse temporal sampling).
-    auto [nvdec, make_nvdec_status] = nvdec_session_t::make(nvdec_config_t {2u, 512u});
+    auto [nvdec, make_nvdec_status] = nvdec_session_t::make(nvdec_config_t {2u});
     if (make_nvdec_status) {
         for_each_env_input("UFORM_TEST_VIDEO", [&](sz::string_view_t path) {
             st::basic_vector<util::b8_t> const clip = read_fixture(path);

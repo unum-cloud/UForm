@@ -296,7 +296,7 @@ static bool propagate_train_error(expected_t const& failure, uform_mesh_handle_t
         config.batch.video = {static_cast<u32_t>(batch.video.patch_side),
                               batch.video.channels ? static_cast<u32_t>(batch.video.channels) : 3u,
                               batch.video.tube_frames ? static_cast<u32_t>(batch.video.tube_frames) : 2u,
-                              batch.video.frame_stride ? static_cast<u32_t>(batch.video.frame_stride) : 1u};
+                              static_cast<u32_t>(batch.video.frame_stride)};
     if (batch.audio.chunk_samples)
         config.batch.audio = {static_cast<u32_t>(batch.audio.chunk_samples),
                               batch.audio.sample_rate ? static_cast<u32_t>(batch.audio.sample_rate) : 16000u};

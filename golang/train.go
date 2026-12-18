@@ -211,7 +211,7 @@ type VideoShape struct {
 	PatchSide uint
 	// TubeFrames is the frames one tube folds ahead of its patch; zero derives two.
 	TubeFrames uint
-	// FrameStride is the source frames between sampled ones; zero derives one.
+	// FrameStride is the source frames between sampled ones; zero spreads them over the whole clip.
 	FrameStride uint
 	// Channels is the channels every pixel carries; zero derives three.
 	Channels uint

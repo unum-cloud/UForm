@@ -72,11 +72,10 @@ extern "C" __global__ void uform_fill_layout_kernel(u32r1_view_t lengths, u32r1_
 /** __grid_size__ @c [segments,1,1] , threads stripe each segment's cells. */
 extern "C" __global__ void uform_fill_coords_kernel(segment_layout_t layout, nk::tensor_view<u16_t, 2> image_shapes,
                                                     nk::tensor_view<u16_t, 2> video_shapes, u32_t tube_frames,
-                                                    u32_t frame_stride, u32_t positions, i16r2_span_t coords) {
+                                                    u32_t positions, i16r2_span_t coords) {
     std::size_t const segment = blockIdx.x;
     ue::fill_coords_segment(layout.modality[segment], segment, layout.packed_offsets[segment], layout.lengths[segment],
-                            image_shapes, video_shapes, tube_frames, frame_stride, positions, coords, threadIdx.x,
-                            blockDim.x);
+                            image_shapes, video_shapes, tube_frames, positions, coords, threadIdx.x, blockDim.x);
 }
 
 /** __grid_size__ @c [segments,1,1] , threads stripe the hidden channels. */

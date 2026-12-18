@@ -221,7 +221,7 @@ multimodal_batch_shape_t mixture_t::shape(multimodal_batch_shape_t shape) const 
                                      ? 3u
                                      : 2u;
     if (names(modality_t::image_k)) shape.image = image_batch_shape_t {16u};
-    if (names(modality_t::video_k)) shape.video = video_batch_shape_t {16u, 3u, 2u, 1u};
+    if (names(modality_t::video_k)) shape.video = video_batch_shape_t {16u, 3u, 2u};
     if (names(modality_t::audio_k)) shape.audio = audio_batch_shape_t {320u, 16000u};
     // A choice offers distinct bytes, so a segment holds at most every byte value once.
     if (chooses()) shape.max_choices_per_segment = byte_pad_k;
@@ -432,8 +432,7 @@ util::expected_t dataset_source_t::make(dataset_source_t& placed, trainer_t& tra
                 return util::expected_t::fail(util::status_code_t::out_of_memory_k, "nvJPEG session table full");
         }
         if (placed.mixture_.names(modality_t::video_k)) {
-            auto [nvdec, status] = nvdec_session_t::make(
-                nvdec_config_t {config.nvdec_engines, shape.video.patch_side * shape.max_columns_per_row});
+            auto [nvdec, status] = nvdec_session_t::make(nvdec_config_t {config.nvdec_engines});
             if (!status) return util::expected_t::fail(std::move(status));
             if (placed.nvdec_.push_back(std::move(nvdec)) != util::status_code_t::success_k)
                 return util::expected_t::fail(util::status_code_t::out_of_memory_k, "NVDEC session table full");
