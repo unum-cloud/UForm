@@ -7,6 +7,8 @@
  */
 #include <cmath> // `std::exp`, `std::fabs`, `std::fmax`
 
+#include <limits> // `std::numeric_limits` — the deepest product a workspace is sized for
+
 #include <cuda/atomic> // `cuda::atomic_ref` — the max-abs bits every thread folds into
 
 #include "uform/train/transformer_block.cuh"
@@ -451,21 +453,18 @@ util::expected<transformer_scratch_t> transformer_scratch_t::make(
     }
     // The split depth's partials are not monotone in a weight's width, so every shape is asked: the
     // block's four, the tower head's, the token head's, then each entry's.
-    std::size_t const weight_shapes[][3] = {{3 * hidden, hidden, tokens},
-                                            {hidden, hidden, tokens},
-                                            {2 * ffn, hidden, tokens},
-                                            {hidden, ffn, tokens},
-                                            {hidden, hidden, config.max_segments},
-                                            {token_width, hidden, tokens}};
+    std::size_t const weight_shapes[][2] = {{3 * hidden, hidden}, {hidden, hidden}, {2 * ffn, hidden},
+                                            {hidden, ffn},        {hidden, hidden}, {token_width, hidden}};
     std::size_t const fixed_shapes = std::size(weight_shapes);
+    // Partials grow with depth until splits saturate; the ceiling keeps the envelope's fit convex.
+    std::size_t const deepest = (std::numeric_limits<util::u32_t>::max)();
     std::size_t workspace_bytes = 0;
     for (std::size_t shape = 0; shape != fixed_shapes + entry_inputs.size(); ++shape) {
         bool const fixed = shape < fixed_shapes;
         std::size_t const outputs = fixed ? weight_shapes[shape][0] : hidden;
         std::size_t const weight_inputs = fixed ? weight_shapes[shape][1] : entry_inputs[shape - fixed_shapes];
-        std::size_t const depth = fixed ? weight_shapes[shape][2] : tokens;
         if (outputs == 0 || weight_inputs == 0) continue;
-        auto [shape_bytes, measure_status] = util::weight_gradient_workspace_bytes_bf16(outputs, weight_inputs, depth,
+        auto [shape_bytes, measure_status] = util::weight_gradient_workspace_bytes_bf16(outputs, weight_inputs, deepest,
                                                                                         numerics, stream);
         if (!measure_status) return result_t::fail(std::move(measure_status));
         workspace_bytes = fu::max_of(workspace_bytes, shape_bytes);
