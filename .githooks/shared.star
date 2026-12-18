@@ -3430,12 +3430,13 @@ def _binding_prose_filled(c):
     for record in _binding_scan(c):
         body = record["body"]
         # A PEP 723 `# /// script` block holds TOML, not prose, up to its closing `# ///`.
-        if re.match(r"///", body) or in_metadata:
-            in_metadata = re.match(r"///\s*\S", body) != None or (in_metadata and body.strip() != "///")
+        if c.path().endswith(".py") and record["commented"] and (body.rstrip() == "/// script" or in_metadata):
+            in_metadata = body.rstrip() != "///"
             reports.extend(paragraph_room(c, held, _characters))
             held = []
             previous_flowing = False
             continue
+        in_metadata = False
         note_marker = ""
         note = re.match(r"[?!]\s+", body)
         if note:
@@ -3465,6 +3466,33 @@ example(accepts = "binding_prose_filled", path = "python/probe.py", text = sourc
 # requires-python = ">=3.12"
 # dependencies = ["numpy"]
 # ///
+"""))
+example(rejects = "binding_prose_filled", path = "rust/probe.rs", text = source_file("rust/probe.rs", r"""// /// Probes
+/// Computes the probe over every row of the input, accumulating in f64 so the long rows stay exact,
+/// and writes
+/// one value per row back into the output.
+pub fn probe() {}
+"""))
+example(rejects = "binding_prose_filled", path = "python/probe.py", text = source_file("python/probe.py", r"""# /// script
+# requires-python = ">=3.12"
+# ///
+# Computes the probe over every row of the input, accumulating in f64 so the long rows stay exact,
+# and writes
+# one value per row back into the output.
+"""))
+example(rejects = "binding_prose_filled", path = "python/probe.py", text = source_file("python/probe.py", r"""# /// script
+# requires-python = ">=3.12"
+# ///  
+# Computes the probe over every row of the input, accumulating in f64 so the long rows stay exact,
+# and writes
+# one value per row back into the output.
+"""), also = ["ruff_format_on_added_lines"])
+example(rejects = "binding_prose_filled", path = "python/probe.py", text = source_file("python/probe.py", r"""# /// script
+
+ROWS = 1
+# Computes the probe over every row of the input, accumulating in f64 so the long rows stay exact,
+# and writes
+# one value per row back into the output.
 """))
 example(rejects = "binding_prose_filled", path = "rust/probe.rs", text = source_file("rust/probe.rs", r"""/// Computes the probe over every row of the input, accumulating in f64 so the long rows stay exact,
 /// and writes
@@ -4385,6 +4413,8 @@ int probe(void);
 example(accepts = "proper_names_capitalized", path = "include/@project_include_prefix@/probe.h", text = source_file("include/@project_include_prefix@/probe.h", r"""/** Runs on NVIDIA Grace, takes NumPy arrays through @c numpy.asarray, and reports a DType. */
 int probe(void);
 """))
+example(accepts = "proper_names_capitalized", path = "python/probe.py", text = source_file("python/probe.py", r"""# dependencies = ["numpy"]
+"""))
 
 # endregion Comments and Prose
 
@@ -4398,6 +4428,95 @@ DIGITS = "0123456789"
 
 def _without_strings(line):
     return re.sub(r'"([^"\\]|\\.)*"', "", line)
+
+# Words that open a statement as a type opens a declaration, as `return value;` does.
+DECLARATION_KEYWORDS = ["return", "case", "goto", "throw", "delete", "new", "else", "do", "sizeof", "alignof", "typename",
+                        "using", "namespace", "operator", "co_return", "co_yield", "co_await"]
+
+def without_external_names(c, numbers, lines):
+    """`lines`, each line `numbers[i]` of the path, with each name a dependency owns blanked: a name a
+    `third_party_identifier_prefixes` pattern starts, as `nk_cross_slab_bytes_ampere_k` or `fu::pool_t`, and a member of a
+    value whose nearest visible declaration has such a type, as `arguments.depth_slabs` of a `nk_cross_tile_arguments_t
+    arguments` or `arguments->depth_slabs` of a pointer to one."""
+    prefixes = c.setting("third_party_identifier_prefixes")
+    if not prefixes or not lines:
+        return lines
+    external = "(" + "|".join(prefixes) + ")"
+    wanted = {number: True for number in numbers}
+    # Per wanted line, from the column each segment starts at, each visible name's accessor: "." for a value of an external
+    # type, "->" for a pointer to one, else "".
+    visible = {}
+    scopes = [{}]
+    parameters = {}
+    parentheses = 0
+    code = blank(c.lines(view = "code"), "literals")
+    for index in range(len(code)):
+        number = index + 1
+        text = code[index]
+        pieces = []
+        start = 0
+        for found in re.finditer("[(){};]", text):
+            pieces.append([start, text[start:found.end()], found.group(0)])
+            start = found.end()
+        pieces.append([start, text[start:], ""])
+        for column, segment, character in pieces:
+            for found in re.finditer(r"(^|[^A-Za-z0-9_:])(?:::)?([A-Za-z_][A-Za-z0-9_:]*)(<(?:[^;()<>]|<[^;()<>]*>)*>)?(\s+(?:const|volatile))*" +
+                                     r"(\s+[*&]*|[*&]+\s+)(\s*(?:const|volatile|restrict|__restrict|__restrict__)\s+)*(" +
+                                     IDENTIFIER + r")\s*[;={,)\[]", segment):
+                if found.group(2) in DECLARATION_KEYWORDS:
+                    continue
+                accessor = ""
+                if re.match(external, found.group(2)):
+                    accessor = "->" if "*" in found.group(5) else "."
+                # A parameter belongs to the body its list opens, if one follows.
+                if parentheses:
+                    parameters[found.group(7)] = accessor
+                else:
+                    scopes[-1][found.group(7)] = accessor
+            if number in wanted:
+                seen = {}
+                for scope in scopes:
+                    seen.update(scope)
+                if parentheses:
+                    seen.update(parameters)
+                visible.setdefault(number, []).append([column, seen])
+            if character == "(":
+                parentheses += 1
+            elif character == ")" and parentheses:
+                parentheses -= 1
+            elif character == "{" and parentheses:
+                scopes.append({})
+            elif character == "{":
+                scopes.append(parameters)
+                parameters = {}
+            elif character == "}" and len(scopes) > 1:
+                scopes.pop()
+            elif character == ";" and not parentheses:
+                parameters = {}
+    names = r"(^|[^A-Za-z0-9_:])(?:::)?" + external + "[A-Za-z0-9_]*(::" + IDENTIFIER + ")*"
+    members = r"((^|[^A-Za-z0-9_.:>])(" + IDENTIFIER + r")\s*(\.|->))\s*" + IDENTIFIER
+    blanked = []
+    for number, line in zip(numbers, lines):
+        text = line
+        for pattern in [members, names]:
+            kept = ""
+            end = 0
+            for found in re.finditer(pattern, text):
+                if pattern == members:
+                    seen = {}
+                    for column, scope in visible.get(number, []):
+                        if column > found.start(3):
+                            break
+                        seen = scope
+                    if seen.get(found.group(3)) != found.group(4):
+                        continue
+                # Blanking past the first group keeps the boundary and any receiver.
+                start = found.start() + len(found.group(1))
+                kept += text[end:start] + " " * (found.end() - start)
+                end = found.end()
+            text = kept + text[end:]
+        blanked.append(text)
+    return blanked
 
 def _head_include_identifiers(t):
     """Every identifier the HEAD headers under include/ spell, which a new file may reuse."""
@@ -4419,13 +4538,13 @@ def _abbreviations_spelled_out(c):
     numbers = [number for number in c.added() if number <= len(unquoted) and re.search(candidate, unquoted[number - 1])]
     if not numbers:
         return []
+    checked = without_external_names(c, numbers, [unquoted[number - 1] for number in numbers])
     previous_text = c.read("head", c.path())
     if previous_text == None:
         existing = c.fact("head_include_identifiers")
     else:
         existing = {name: True for name in re.findall(IDENTIFIER, previous_text)}
     banned = {word: True for word in refused}
-    prefixes = c.setting("third_party_identifier_prefixes")
     defined = {}
     declared = {}
     for line in c.lines(view = "code"):
@@ -4436,8 +4555,7 @@ def _abbreviations_spelled_out(c):
             declared[name] = True
     raw = c.lines()
     abbreviated = []
-    for number in numbers:
-        line = unquoted[number - 1]
+    for number, line in zip(numbers, checked):
         prose = re.match(r"\s*(\*(\s|$)|/\*|//)", line) != None
         if prose:
             line = re.sub(r'"[^"]*"', "", line)
@@ -4456,7 +4574,7 @@ def _abbreviations_spelled_out(c):
             previous = token
             if not any([segment.lower() in banned for segment in token.split("_")]):
                 continue
-            if re.search(r"(\.|->)$", accessor) or standard or any([token.startswith(prefix) for prefix in prefixes]):
+            if re.search(r"(\.|->)$", accessor) or standard:
                 continue
             if token == token.upper() and not token in defined:
                 continue
@@ -4478,6 +4596,8 @@ static inline int probe(int sum_high) { return sum_high; }
 example(accepts = "abbreviations_spelled_out", path = "include/@project_include_prefix@/probe.hpp", text = source_file("include/@project_include_prefix@/probe.hpp", r"""#include <asm/hwprobe.h>
 inline bool zabha(unsigned long extensions) noexcept { return extensions & RISCV_HWPROBE_EXT_ZABHA; }
 """))
+example(accepts = "abbreviations_spelled_out", path = "include/@project_include_prefix@/probe.hpp", text = source_file("include/@project_include_prefix@/probe.hpp", r"""inline int probe() noexcept { return ::nk_tmp_k; }
+"""), settings = {"abbreviations_refused": ["tmp"], "third_party_identifier_prefixes": ["nk_"]})
 example(accepts = "abbreviations_spelled_out", path = "test/probe.cpp", text = source_file("test/probe.cpp", r"""inline std::filesystem::path probe() { return std::filesystem::temp_directory_path(); }
 """))
 example(rejects = "abbreviations_spelled_out", path = "include/@project_include_prefix@/probe.hpp", text = source_file("include/@project_include_prefix@/probe.hpp", r"""#define PROBE_TMP_WORDS 4
@@ -4660,7 +4780,10 @@ example(accepts = "filesystem_in_harnesses_only", path = "test/probe.cpp", text 
 """))
 
 def _std_collections_absent(c):
-    if c.path() in c.setting("std_collections_baseline_paths"):
+    path = c.path()
+    in_library = path.startswith(tuple([directory + "/" for directory in LIBRARY_DIRECTORIES + c.setting("library_directories")]))
+    in_tools = path.startswith("tools/") and path.endswith((".c", ".h", ".cpp", ".hpp", ".cu", ".cuh", ".hip", ".cc"))
+    if path in c.setting("std_collections_baseline_paths") or not (in_library or in_tools):
         return []
     reached = [line for line in added_hit_lines(c, ["std"]) if not c.has("comment", line) and not c.has("boundary", line)]
     if not reached:
@@ -4669,8 +4792,7 @@ def _std_collections_absent(c):
                             "            view the caller's bytes, take %s, or move the code to a test/ or bench/\n" % c.setting("owning_replacements") +
                             "            harness:")]
 
-check("std_collections_absent", _std_collections_absent,
-      paths = within(LIBRARY_DIRECTORIES, LIBRARY_EXTENSIONS) + within(["tools"], [".c", ".h", ".cpp", ".hpp", ".cu", ".cuh", ".hip", ".cc"]),
+check("std_collections_absent", _std_collections_absent, paths = ["*" + extension for extension in LIBRARY_EXTENSIONS],
       exclude = LIBRARY_HARNESSES, view = "raw",
       patterns = {"std": r"\bstd::(vector|pair|tuple|deque|list|forward_list|map|multimap|set|multiset|unordered_map|unordered_multimap|" +
                          r"unordered_set|unordered_multiset|queue|priority_queue|stack|valarray)\b|\bstd::(basic_|w|u8|u16|u32)?string\b|" +
@@ -4724,6 +4846,216 @@ struct probe_t {
     int flag = 0; // device-boundary
 };
 """))
+example(rejects = "std_collections_absent", path = "daemon/probe.cpp", text = source_file("daemon/probe.cpp", r"""std::vector<int> probe_items;
+"""), settings = {"library_directories": ["daemon"]})
+example(rejects = "std_collections_absent", path = "daemon/catalog/probe.cpp", text = source_file("daemon/catalog/probe.cpp", r"""std::vector<int> probe_items;
+"""), settings = {"library_directories": ["daemon"]})
+
+# That utilities header, unchanged in both trees of an example, so a new file may spell its names.
+UTILITIES_HEADER = {"include/@project_include_prefix@/utilities/types.hpp": "template <typename value_type_, typename allocator_type_>\n" +
+                    "using allocated_pointer = std::unique_ptr<value_type_, allocator_delete<value_type_, allocator_type_>>;\n"}
+OWNING_NEW = r"(^|[^A-Za-z0-9_])(new\s*\(\s*std::nothrow\s*\)|delete(\s*\[\s*\]\s*|\s+)[A-Za-z_(*:])"
+
+def _owning_new_absent(c):
+    if not c.path().startswith(tuple([directory + "/" for directory in LIBRARY_DIRECTORIES + c.setting("library_directories")])):
+        return []
+    code = blank(c.lines(view = "code"), "literals")
+    owned = [line for line in added_hit_lines(c, ["owning"]) if re.search(OWNING_NEW, code[line - 1]) and
+             not re.search(r"operator\s+delete|=\s*delete", code[line - 1])]
+    if not owned:
+        return []
+    return [c.deny(owned, "%s owns memory by hand with new (std::nothrow) or delete; build it with\n" % c.path() +
+                          "            %s:" % c.setting("owning_replacements"))]
+
+check("owning_new_absent", _owning_new_absent, paths = ["*" + extension for extension in LIBRARY_EXTENSIONS],
+      exclude = LIBRARY_HARNESSES + ["*allocator*"], view = "code", patterns = {"owning": OWNING_NEW})
+example(rejects = "owning_new_absent", path = "src/probe.cpp", text = source_file("src/probe.cpp", r"""probe_status_t probe_open(cluster_t **handle) noexcept {
+    cluster_t *const cluster = new (std::nothrow) cluster_t {};
+    if (!cluster) return probe_status_out_of_memory_k;
+    if (!cluster->connect()) return delete cluster, probe_status_unreachable_k;
+    *handle = cluster;
+    return probe_status_success_k;
+}
+"""))
+example(rejects = "owning_new_absent", path = "daemon/probe.cpp", text = source_file("daemon/probe.cpp", r"""void probe(std::size_t bytes) noexcept {
+    std::unique_ptr<std::byte[]> const entry {new (std::nothrow) std::byte[bytes]};
+}
+"""), settings = {"library_directories": ["daemon"]})
+example(accepts = "owning_new_absent", path = "src/probe.cpp", text = source_file("src/probe.cpp", r"""struct cluster_t {
+    cluster_t(cluster_t const &) = delete;
+    static void operator delete(void *address) noexcept;
+};
+template <typename allocator_type_>
+probe_status_t probe_open(allocator_type_ const &allocator, cluster_t **handle) noexcept {
+    // Never delete the cluster by hand: its allocated_pointer hands it back to the allocator.
+    allocated_pointer<cluster_t, allocator_type_> cluster = allocate_unique<cluster_t>(allocator);
+    if (!cluster) return probe_status_out_of_memory_k;
+    if (!cluster->connect()) return probe_status_unreachable_k;
+    *handle = cluster.release();
+    return probe_status_success_k;
+}
+"""), head = UTILITIES_HEADER, files = UTILITIES_HEADER)
+example(accepts = "owning_new_absent", path = "test/probe.cpp", text = source_file("test/probe.cpp", r"""int *const probe_values = new (std::nothrow) int[4];
+"""))
+
+SIBLING_NAMESPACES = r"(^|[^A-Za-z0-9_])(unum::(usearch|ucall|ustore|uform|datalake)|ashvardanian::(numkong|stringzilla|forkunion|smashtable))::"
+
+def _sibling_namespaces_aliased(c):
+    code = blank(c.lines(view = "code"), "literals")
+    spelled = [line for line in added_hit_lines(c, ["spelled"]) if not c.has("declared", line) and
+               any([found.group(2) != c.setting("project_namespace") for found in re.finditer(SIBLING_NAMESPACES, code[line - 1])])]
+    if not spelled:
+        return []
+    return [c.deny(spelled, "%s spells a sibling's full namespace at a use site; alias it once at the top of the unit, as\n" % c.path() +
+                            "            `namespace us = unum::usearch;` does, and spell the alias:")]
+
+check("sibling_namespaces_aliased", _sibling_namespaces_aliased, paths = ["*.cpp"], view = "code", patterns = {
+    "spelled": SIBLING_NAMESPACES,
+    "declared": r"(^|[^A-Za-z0-9_])namespace\s+([A-Za-z_][A-Za-z0-9_]*\s*=|[A-Za-z_][A-Za-z0-9_:]*\s*\{)|(^|[^A-Za-z0-9_])using\s+namespace\s",
+})
+example(rejects = "sibling_namespaces_aliased", path = "test/probe.cpp", text = source_file("test/probe.cpp", r"""struct record_t {
+    record_t *next = nullptr;
+};
+ashvardanian::smashtable::atomic_intrusive_stack<record_t> stack;
+"""), settings = {"project_namespace": "unum::datalake"})
+example(accepts = "sibling_namespaces_aliased", path = "test/probe.cpp", text = source_file("test/probe.cpp", r"""template class ashvardanian::smashtable::atomic_intrusive_stack<record_t>;
+"""), settings = {"project_namespace": "ashvardanian::smashtable"})
+example(accepts = "sibling_namespaces_aliased", path = "test/probe.cpp", text = source_file("test/probe.cpp", r"""namespace st = ashvardanian::smashtable;
+using namespace ashvardanian::forkunion;
+struct record_t {
+    record_t *next = nullptr;
+};
+st::atomic_intrusive_stack<record_t> stack;
+"""))
+example(accepts = "sibling_namespaces_aliased", path = "test/probe.cpp", text = source_file("test/probe.cpp", r"""char const *const probe_name = "unum::datalake::catalog_t";
+"""))
+
+# The trees whose headers other projects include, beside the library directories a repository's settings add.
+PUBLIC_HEADER_DIRECTORIES = ["include", "cpp"]
+
+def _header_aliases_scoped(c):
+    if not c.path().startswith(tuple([directory + "/" for directory in PUBLIC_HEADER_DIRECTORIES + c.setting("library_directories")])):
+        return []
+    scopes = _record_scopes(blank(c.lines(view = "code"), "literals"))
+    unscoped = [line for line in added_hit_lines(c, ["alias"]) if scopes[line - 1] == ""]
+    if not unscoped:
+        return []
+    return [c.deny(unscoped, "%s declares a namespace alias at global scope, so every includer inherits it; declare it\n" % c.path() +
+                             "            inside the library's own namespace or the function that spells it:")]
+
+check("header_aliases_scoped", _header_aliases_scoped, paths = ["*.h", "*.hpp", "*.cuh"], view = "code",
+      patterns = {"alias": r"(^|[^A-Za-z0-9_])namespace\s+[A-Za-z_][A-Za-z0-9_]*\s*="})
+example(rejects = "header_aliases_scoped", path = "include/@project_include_prefix@/probe.hpp", text = source_file("include/@project_include_prefix@/probe.hpp", r"""namespace util = unum::usearch::utilities;
+namespace us = unum::usearch;
+"""))
+example(accepts = "header_aliases_scoped", path = "src/probe.hpp", text = source_file("src/probe.hpp", r"""namespace util = unum::usearch::utilities;
+"""))
+example(accepts = "header_aliases_scoped", path = "include/@project_include_prefix@/probe.hpp", text = source_file("include/@project_include_prefix@/probe.hpp", r"""namespace @project_namespace@ {
+
+namespace st = ashvardanian::smashtable;
+
+inline std::size_t probe_frames(std::size_t bytes) noexcept {
+    namespace fu = ashvardanian::forkunion;
+    return fu::round_up_to_multiple(bytes, sizeof(frame_unit_t));
+}
+
+} // namespace @project_namespace@
+"""))
+
+# A type, alias or function a C++ line declares, its name the first group.
+DECLARED_NAMES = [
+    r"(?:^|[^A-Za-z0-9_])(?:struct|class|union|enum)\s+(?:(?:class|struct)\s+)?(?:alignas\s*\([^()]*\)\s*|\[\[[^\]]*\]\]\s*)*" +
+    r"([A-Za-z_][A-Za-z0-9_]*)\s*(?:final\s*)?(?:\{|:[^:]|;|$)",
+    r"(?:^|[^A-Za-z0-9_])using\s+([A-Za-z_][A-Za-z0-9_]*)\s*=",
+    r"^\s*(?:(?:inline|static|constexpr|consteval|virtual|explicit|friend|extern|__host__|__device__|__global__|__forceinline__)\s+)*" +
+    r"[A-Za-z_][A-Za-z0-9_:<>]*\s*(?:(?:const|volatile)\s+)?[*&]*\s*([A-Za-z_][A-Za-z0-9_]*)\s*\(",
+]
+DECLARED_KEYWORDS = ["noexcept", "sizeof", "alignof", "alignas", "decltype", "requires", "static_assert", "operator", "return", "explicit"]
+
+def _c_header_prefixed_names(t):
+    """Every prefixed name the C headers spell, which a C++ header completing an opaque handle keeps."""
+    if not t.setting("project_include_prefix"):
+        return {}
+    prefix = t.setting("project_include_prefix") + "_"
+    names = {}
+    for path in t.files("proposed", ["*.h"]):
+        text = t.read("proposed", path)
+        if text != None and prefix in text:
+            for name in re.findall(r"\b" + prefix + r"[A-Za-z0-9_]*", text):
+                names[name] = True
+    return names
+
+fact("c_header_prefixed_names", _c_header_prefixed_names)
+
+def _cpp_headers_declare_in_namespace(c):
+    if not c.setting("project_include_prefix") or not c.path().startswith(tuple([directory + "/" for directory in PUBLIC_HEADER_DIRECTORIES + c.setting("library_directories")])):
+        return []
+    prefix = c.setting("project_include_prefix") + "_"
+    linkage = c.lines(view = "code")
+    code = blank(linkage, "literals")
+    scopes = _record_scopes(code)
+    stray = []
+    for number in c.added():
+        # A name with C linkage, such as a kernel a module loads by name, keeps its C spelling.
+        if number > len(code) or scopes[number - 1] == "code" or re.match(r"\s*#", code[number - 1]) or \
+           re.search(r"extern\s+\"C\"", linkage[number - 1]):
+            continue
+        for index in range(len(DECLARED_NAMES)):
+            found = re.search(DECLARED_NAMES[index], code[number - 1])
+            if found == None or found.group(1) in DECLARED_KEYWORDS:
+                continue
+            name = found.group(1)
+            if name.startswith(prefix) and name in c.fact("c_header_prefixed_names"):
+                break
+            if name.startswith(prefix):
+                stray.append("line %d: %s carries the %s prefix the namespace already spells" % (number, name, prefix))
+                break
+            if scopes[number - 1] == "" and index < 2 and "namespace" in scopes:
+                stray.append("line %d: %s is declared outside the namespace the header opens" % (number, name))
+                break
+    if not stray:
+        return []
+    return [c.deny(stray, "%s declares C-style names in a C++ header; declare them inside %s and drop the prefix:" % (
+        c.path(), c.setting("project_namespace")))]
+
+check("cpp_headers_declare_in_namespace", _cpp_headers_declare_in_namespace, paths = ["*.hpp", "*.cuh"], view = "code")
+example(rejects = "cpp_headers_declare_in_namespace", path = "include/@project_include_prefix@/probe.hpp", text = source_file("include/@project_include_prefix@/probe.hpp", r"""enum class @project_include_prefix@_dense_verb_t : std::uint32_t {
+    insert_k = 1,
+};
+constexpr std::string_view @project_include_prefix@_dense_verb_name(@project_include_prefix@_dense_verb_t verb) noexcept { return "insert"; }
+"""))
+example(accepts = "cpp_headers_declare_in_namespace", path = "src/probe.hpp", text = source_file("src/probe.hpp", r"""inline int @project_include_prefix@_scalar_of(int dtype) noexcept { return dtype; }
+"""))
+example(accepts = "cpp_headers_declare_in_namespace", path = "include/probe.hpp", text = source_file("include/probe.hpp", r"""inline int _probe_helper() noexcept { return 0; }
+"""), settings = {"project_include_prefix": ""})
+example(accepts = "cpp_headers_declare_in_namespace", path = "include/@project_include_prefix@/probe.hpp", text = source_file("include/@project_include_prefix@/probe.hpp", r"""namespace @project_namespace@ {
+inline constexpr int bytes_k = sizeof(int) * @project_include_prefix@_align();
+} // namespace @project_namespace@
+"""))
+example(rejects = "cpp_headers_declare_in_namespace", path = "include/@project_include_prefix@/probe.hpp", text = source_file("include/@project_include_prefix@/probe.hpp", r"""struct nvdec_state_t;
+
+namespace @project_namespace@ {
+struct video_session_t {
+    nvdec_state_t *decoder = nullptr;
+};
+} // namespace @project_namespace@
+"""))
+example(accepts = "cpp_headers_declare_in_namespace", path = "include/@project_include_prefix@/probe.hpp", text = source_file("include/@project_include_prefix@/probe.hpp", r"""namespace @project_namespace@ {
+enum class dense_verb_t : std::uint32_t {
+    insert_k = 1,
+};
+constexpr std::string_view dense_verb_name(dense_verb_t verb) noexcept { return "insert"; }
+} // namespace @project_namespace@
+
+template <>
+struct std::hash<@project_namespace@::dense_verb_t> {};
+"""))
+# The C header declaring the handle sits unchanged in both trees, so only the C++ header completing it is judged.
+C_HANDLE_HEADER = {"c/@project_include_prefix@/@project_include_prefix@.h": "typedef struct @project_include_prefix@_server_handle_t @project_include_prefix@_server_handle_t;\n"}
+example(accepts = "cpp_headers_declare_in_namespace", path = "include/@project_include_prefix@/probe.hpp", text = source_file("include/@project_include_prefix@/probe.hpp", r"""struct @project_include_prefix@_server_handle_t {
+    int descriptor = -1;
+};
+"""), head = C_HANDLE_HEADER, files = C_HANDLE_HEADER)
 
 def _type_suffixes(c):
     verdicts = []
@@ -5875,8 +6207,13 @@ def _identifier_words(c):
 
     vocabulary = []
     handover = []
-    for added in _added_code_without_literals(c):
-        line = added[1:]
+    numbers = [number for number in c.added() if number <= len(c.lines())]
+    if path.endswith(tuple([pattern[1:] for pattern in C_COMMENTED])):
+        code = blank(c.lines(view = "code"), "literals")
+        added_lines = [code[number - 1] for number in numbers]
+    else:
+        added_lines = [line[1:] for line in _added_code_without_literals(c)]
+    for line in without_external_names(c, numbers, added_lines):
         reported = False
         for found in re.finditer(IDENTIFIER + "(::" + IDENTIFIER + ")*", line):
             qualified = found.group(0)
@@ -5907,6 +6244,72 @@ def _identifier_words(c):
 check("identifier_words", _identifier_words, view = "raw",
       paths = ["*.c", "*.h", "*.hpp", "*.cpp", "*.cc", "*.cxx", "*.cu", "*.cuh", "*.hip", "*.metal", "*.rs", "*.go", "*.py", "*.pyi",
                "*.mojo", "*.swift", "*.ts", "*.mts", "*.js", "*.mjs", "*.cjs", "*.zig", "*.java", "*.kt", "*.cs", "*.m"])
+example(accepts = "identifier_words", path = "include/@project_include_prefix@/probe.hpp", text = source_file("include/@project_include_prefix@/probe.hpp", r"""inline void probe(nk_cross_tile_arguments_t &arguments, std::size_t bytes) noexcept {
+    arguments.cell_count = bytes / nk_cross_cell_bytes_k;
+}
+"""), settings = {"identifier_words_refused": ["cell"], "third_party_identifier_prefixes": ["nk_"]})
+example(rejects = "identifier_words", path = "include/@project_include_prefix@/probe.hpp", text = source_file("include/@project_include_prefix@/probe.hpp", r"""inline void probe(nk_cross_tile_arguments_t const *arguments, tile_plan_t *plan) noexcept {
+    plan->cell_count = arguments->cell_count;
+}
+"""), settings = {"identifier_words_refused": ["cell"], "third_party_identifier_prefixes": ["nk_"]})
+example(rejects = "identifier_words", path = "include/@project_include_prefix@/probe.hpp", text = source_file("include/@project_include_prefix@/probe.hpp", r"""inline void probe(std::size_t bytes) noexcept {
+    nk_cross_tile_arguments_t arguments {};
+    arguments.depth_bytes = bytes;
+}
+inline void probe(tile_arguments_t &arguments) noexcept { arguments.cell_count = 0; }
+"""), settings = {"identifier_words_refused": ["cell"], "third_party_identifier_prefixes": ["nk_"]})
+example(rejects = "identifier_words", path = "include/@project_include_prefix@/probe.hpp", text = source_file("include/@project_include_prefix@/probe.hpp", r"""inline void probe(std::span<std::size_t const> values, tile_plan_t<int> plan) noexcept {
+    plan.cell_count = values.size();
+}
+"""), settings = {"identifier_words_refused": ["cell"], "third_party_identifier_prefixes": ["nk_", "std::"]})
+example(accepts = "identifier_words", path = "include/@project_include_prefix@/probe.hpp", text = source_file("include/@project_include_prefix@/probe.hpp", r"""inline void probe(nk_cross_tile_arguments_t *arguments, std::size_t count) noexcept {
+    if (count && arguments) arguments->cell_count = 0;
+}
+"""), settings = {"identifier_words_refused": ["cell"], "third_party_identifier_prefixes": ["nk_"]})
+example(accepts = "identifier_words", path = "include/@project_include_prefix@/probe.hpp", text = source_file("include/@project_include_prefix@/probe.hpp", r"""inline void probe(std::size_t bytes) noexcept {
+    nk_cross_tile_arguments_t arguments {};
+    char const closer = '}';
+    arguments.cell_count = bytes;
+}
+"""), settings = {"identifier_words_refused": ["cell"], "third_party_identifier_prefixes": ["nk_"]})
+example(accepts = "identifier_words", path = "include/@project_include_prefix@/probe.hpp", text = source_file("include/@project_include_prefix@/probe.hpp", r"""inline std::size_t probe(nk_cross_tile_arguments_t const *nk_arguments) noexcept {
+    return nk_arguments->cell_count;
+}
+"""), settings = {"identifier_words_refused": ["cell"], "third_party_identifier_prefixes": ["nk_"]})
+example(rejects = "identifier_words", path = "include/@project_include_prefix@/probe.hpp", text = source_file("include/@project_include_prefix@/probe.hpp", r"""inline void probe(nk_cross_tile_arguments_t &arguments, tile_plan_t *plan) noexcept {
+    wrapper_of(plan)->arguments.cell_count = arguments.depth_slabs;
+}
+"""), settings = {"identifier_words_refused": ["cell"], "third_party_identifier_prefixes": ["nk_"]})
+example(accepts = "identifier_words", path = "include/@project_include_prefix@/probe.hpp", text = source_file("include/@project_include_prefix@/probe.hpp", r"""inline void probe(nk_cross_tile_arguments_t &arguments, tile_plan_t plan = {}) noexcept {
+    arguments.cell_count = plan.depth;
+}
+"""), settings = {"identifier_words_refused": ["cell"], "third_party_identifier_prefixes": ["nk_"]})
+example(rejects = "identifier_words", path = "include/@project_include_prefix@/probe.hpp", text = source_file("include/@project_include_prefix@/probe.hpp", r"""inline void probe(tile_arguments_t &arguments) noexcept {
+    { nk_cross_tile_arguments_t arguments {}; } arguments.cell_count = 0;
+}
+"""), settings = {"identifier_words_refused": ["cell"], "third_party_identifier_prefixes": ["nk_"]})
+example(accepts = "identifier_words", path = "include/@project_include_prefix@/probe.hpp", text = source_file("include/@project_include_prefix@/probe.hpp", r"""inline void probe() noexcept {
+    nk_cross_tile_arguments_t arguments {}; arguments.cell_count = 0; { tile_arguments_t arguments {}; }
+}
+"""), settings = {"identifier_words_refused": ["cell"], "third_party_identifier_prefixes": ["nk_"]})
+example(accepts = "identifier_words", path = "include/@project_include_prefix@/probe.hpp", text = source_file("include/@project_include_prefix@/probe.hpp", r"""inline void probe(::nk_cross_tile_arguments_t &arguments) noexcept {
+    arguments.cell_count = 0;
+}
+"""), settings = {"identifier_words_refused": ["cell"], "third_party_identifier_prefixes": ["nk_"]})
+example(rejects = "identifier_words", path = "include/@project_include_prefix@/probe.hpp", text = source_file("include/@project_include_prefix@/probe.hpp", r"""inline void probe(tile_arguments_t &arguments) noexcept {
+    { nk_cross_tile_arguments_t arguments {}; report("long_message_here"); } arguments.cell_count = 0;
+}
+"""), settings = {"identifier_words_refused": ["cell"], "third_party_identifier_prefixes": ["nk_"]})
+example(accepts = "identifier_words", path = "include/@project_include_prefix@/probe.hpp", text = source_file("include/@project_include_prefix@/probe.hpp", r"""inline void probe(nk_cross_tile_arguments_t &arguments) noexcept {
+    { tile_arguments_t arguments {}; report("long_message_here"); } arguments.cell_count = 0;
+}
+"""), settings = {"identifier_words_refused": ["cell"], "third_party_identifier_prefixes": ["nk_"]})
+example(rejects = "identifier_words", path = "include/@project_include_prefix@/probe.hpp", text = source_file("include/@project_include_prefix@/probe.hpp", r"""inline std::size_t probe() noexcept { return probe::nk_cell_count; }
+"""), settings = {"identifier_words_refused": ["cell"], "third_party_identifier_prefixes": ["nk_"]})
+example(accepts = "identifier_words", path = "include/@project_include_prefix@/probe.hpp", text = source_file("include/@project_include_prefix@/probe.hpp", r"""inline void probe(nk_cross_tile_arguments_t * __restrict arguments) noexcept {
+    arguments->cell_count = 0;
+}
+"""), settings = {"identifier_words_refused": ["cell"], "third_party_identifier_prefixes": ["nk_"]})
 
 def _record_scopes(lines):
     """The scope each line starts in: "record" in a struct, class or union body, "code" in a function body, else another."""
@@ -8995,6 +9398,75 @@ example(rejects = "sibling_pins_agree", path = "cmake/@project_include_prefix@_s
 example(accepts = "sibling_pins_agree", path = "cmake/@project_include_prefix@_siblings.cmake", text = PROBE_PIN,
         files = {"probe": gitlink("1111111111111111111111111111111111111111")}, settings = PROBE_SIBLINGS)
 
+def _sibling_declared_once(c):
+    siblings = c.setting("sibling_projects")
+    if not siblings or not c.changed(CMAKE_SOURCES):
+        return []
+    declared = {}
+    for path in c.files("proposed", CMAKE_SOURCES):
+        code = c.read("proposed", path) or ""
+        brackets = {found.group(1): True for found in re.finditer(r"\[(=*)\[", code)}
+        ignored = [r'"(?:\\[\s\S]|[^"\\])*"']
+        names = [r'"[A-Za-z0-9_]+"', r"[A-Za-z0-9_]+"]
+        for equals in brackets:
+            opening = r"\[" + equals + r"\["
+            closing = r"\]" + equals + r"\]"
+            ignored.append("#?" + opening + r"[\s\S]*?" + closing)
+            names.append(opening + r"[A-Za-z0-9_]+" + closing)
+        ignored.append(r"#[^\n]*")
+        pieces = []
+        offset = 0
+        for found in re.finditer("|".join(ignored), code):
+            pieces.append(code[offset:found.start()] + re.sub(r"[^\n]", " ", found.group(0)))
+            offset = found.end()
+        masked = "".join(pieces) + code[offset:]
+        for found in re.finditer(r"(?im)^[ \t]*(?:FetchContent_Declare|[a-z]+_sibling)\s*\(", masked):
+            argument = re.match(r"\s*(" + "|".join(names) + r")[\s)#]", code[found.end():])
+            if argument == None:
+                continue
+            name = argument.group(1).strip('"[]=').lower()
+            if name in siblings:
+                site = found.end() + argument.start(1)
+                declared.setdefault(name, []).append("%s:%d" % (path, code[:site].count("\n") + 1))
+    repeated = ["%s: %s" % (name, ", ".join(sites)) for name, sites in sorted(declared.items()) if len(sites) > 1]
+    if not repeated:
+        return []
+    return [c.deny(repeated, "a sibling is declared more than once in the CMake tree; declare it once, beside its pin, and let\n" +
+                             "            the other directories reuse what that declaration made available:")]
+
+check("sibling_declared_once", _sibling_declared_once, trigger = "tree")
+USEARCH_DECLARED = """include(FetchContent)
+FetchContent_Declare(
+    usearch
+    GIT_REPOSITORY https://github.com/unum-cloud/USearch
+    GIT_TAG 39cd5ec1fc9d1178c141303437c757699b5eb352
+    EXCLUDE_FROM_ALL SYSTEM
+)
+FetchContent_MakeAvailable(usearch)
+"""
+example(rejects = "sibling_declared_once", path = "CMakeLists.txt", text = USEARCH_DECLARED + "add_subdirectory(daemon)\n",
+        files = {"daemon/CMakeLists.txt": USEARCH_DECLARED + "add_executable(probed probed.cpp)\n"}, settings = {"sibling_projects": ["usearch"]})
+example(accepts = "sibling_declared_once", path = "CMakeLists.txt", text = USEARCH_DECLARED + "add_subdirectory(daemon)\n",
+        files = {"daemon/CMakeLists.txt": "# FetchContent_Declare(usearch) ran at the root.\nadd_executable(probed probed.cpp)\n"},
+        settings = {"sibling_projects": ["usearch"]})
+example(rejects = "sibling_declared_once", path = "CMakeLists.txt", text = USEARCH_DECLARED + "add_subdirectory(daemon)\n",
+        files = {"daemon/CMakeLists.txt": "FetchContent_Declare(\"usearch\" GIT_REPOSITORY https://github.com/unum-cloud/USearch)\n"},
+        settings = {"sibling_projects": ["usearch"]})
+example(rejects = "sibling_declared_once", path = "CMakeLists.txt", text = USEARCH_DECLARED + "add_subdirectory(daemon)\n",
+        files = {"daemon/CMakeLists.txt": "probe_sibling(usearch https://github.com/unum-cloud/USearch)\n"}, settings = {"sibling_projects": ["usearch"]})
+example(accepts = "sibling_declared_once", path = "CMakeLists.txt", text = USEARCH_DECLARED + "add_subdirectory(daemon)\n",
+        files = {"daemon/CMakeLists.txt": "message(STATUS \"first\nFetchContent_Declare(usearch)\n\")\n"}, settings = {"sibling_projects": ["usearch"]})
+example(accepts = "sibling_declared_once", path = "CMakeLists.txt", text = USEARCH_DECLARED + "add_subdirectory(daemon)\n",
+        files = {"daemon/CMakeLists.txt": "#[=[\nsee ]] here\nFetchContent_Declare(usearch)\n]=]\n"}, settings = {"sibling_projects": ["usearch"]})
+example(rejects = "sibling_declared_once", path = "CMakeLists.txt", text = USEARCH_DECLARED + "add_subdirectory(daemon)\n",
+        files = {"daemon/CMakeLists.txt": "# note [[\nFetchContent_Declare(usearch GIT_REPOSITORY https://github.com/unum-cloud/USearch)\n# ]]\n"}, settings = {"sibling_projects": ["usearch"]})
+example(rejects = "sibling_declared_once", path = "CMakeLists.txt", text = USEARCH_DECLARED + "add_subdirectory(daemon)\n",
+        files = {"daemon/CMakeLists.txt": "FetchContent_Declare([[usearch]] GIT_REPOSITORY https://github.com/unum-cloud/USearch)\n"}, settings = {"sibling_projects": ["usearch"]})
+example(accepts = "sibling_declared_once", path = "CMakeLists.txt", text = USEARCH_DECLARED + "add_subdirectory(daemon)\n",
+        files = {"daemon/CMakeLists.txt": "message(STATUS \"FetchContent_Declare(usearch) ran at the root\")\n#[[\nFetchContent_Declare(usearch)\n]]\n" +
+                                          "FetchContent_Declare(usearch-extra GIT_REPOSITORY https://github.com/unum-cloud/USearch)\n"},
+        settings = {"sibling_projects": ["usearch"]})
+
 # endregion Shared Builds
 
 # region Shared Harnesses
@@ -9633,6 +10105,39 @@ void probe_register(section_t &check) {
           nk_probe_f32_serial);
 }
 """))
+
+_format_trait = r"::(max_exponent|min_exponent|mantissa_bits|exponent_bits|digits)\b(\s*\(\))?"
+
+def _format_traits_meet_named_types(c):
+    """Flags added lines that compare a format trait with a bare number, or let one pick a literal scale."""
+    lines = added_hit_lines(c, ["bare", "picked"])
+    if not lines:
+        return []
+    return [c.deny(lines, "%s compares a format trait with a bare number, or lets one pick a literal scale; compare it with\n" % c.path() +
+                          "            a named type's trait, as f64_t::max_exponent(), or derive the scale from the case's data:")]
+
+check("format_traits_meet_named_types", _format_traits_meet_named_types, paths = C_SOURCES, view = "code", patterns = {
+    "bare": _format_trait + r"\s*(<=?|>=?|==|!=)\s*[-+]?[0-9]+\b\s*($|[);,&|?:])|" +
+            r"(^|[(&|,?:=]\s*|\breturn\s+)[-+]?[0-9]+\s*(<=?|>=?|==|!=)\s*[A-Za-z_][A-Za-z0-9_:<>]*" + _format_trait,
+    "picked": _format_trait + r"\s*(<=?|>=?|==|!=)[^;?]*(\?|\)\s*return\b)[^;]*\b0x[0-9a-fA-F.]+[pP][-+]?[0-9]+",
+})
+example(rejects = "format_traits_meet_named_types", path = "test/probe.cpp", text = source_file("test/probe.cpp", "void test_probe() {\n    if constexpr (scalar_t::max_exponent() > 1023) run();\n}\n"))
+example(rejects = "format_traits_meet_named_types", path = "test/probe.cpp", text = source_file("test/probe.cpp", "void test_probe() {\n    if constexpr (std::numeric_limits<scalar_t>::max_exponent > 1023) run();\n}\n"))
+example(rejects = "format_traits_meet_named_types", path = "test/probe.cpp", text = source_file("test/probe.cpp", "void test_probe() {\n    if constexpr (scalar_t::mantissa_bits() >= 40) run();\n}\n"))
+example(rejects = "format_traits_meet_named_types", path = "test/probe.cpp", text = source_file("test/probe.cpp", "double probe() {\n    return scalar_t::max_exponent() <= 2 * 66 ? 0x1p66 : 0x1p121;\n}\n"))
+example(accepts = "format_traits_meet_named_types", path = "test/probe.cpp", text = source_file("test/probe.cpp", "void test_probe() {\n    if constexpr (scalar_t::max_exponent() >= f64_t::max_exponent()) run();\n}\n"))
+example(accepts = "format_traits_meet_named_types", path = "test/probe.cpp", text = source_file("test/probe.cpp", "void test_probe() {\n    if constexpr (2 * scalar_t::max_exponent() > reference_t::max_exponent()) run();\n}\n"))
+example(rejects = "format_traits_meet_named_types", path = "test/probe.cpp", text = source_file("test/probe.cpp", "void test_probe() {\n    if constexpr (scalar_t::min_exponent() < -125) run();\n}\n"))
+example(rejects = "format_traits_meet_named_types", path = "test/probe.cpp", text = source_file("test/probe.cpp", "bool probe() {\n    return 1023 < scalar_t::max_exponent();\n}\n"))
+example(rejects = "format_traits_meet_named_types", path = "test/probe.cpp", text = source_file("test/probe.cpp", "void test_probe() {\n    if constexpr (scalar_t::max_exponent() > +1023) run();\n}\n"))
+example(rejects = "format_traits_meet_named_types", path = "test/probe.cpp", text = source_file("test/probe.cpp", "double probe() {\n    return scalar_t::max_exponent() < f32_t::max_exponent() ? 0x1p66 : 0x1p121;\n}\n"))
+example(accepts = "format_traits_meet_named_types", path = "test/probe.cpp", text = source_file("test/probe.cpp", "void test_probe() {\n    if constexpr (scalar_t::max_exponent() < 2 * reference_t::max_exponent()) run();\n}\n"))
+example(accepts = "format_traits_meet_named_types", path = "test/probe.cpp", text = source_file("test/probe.cpp", "void test_probe() {\n    if constexpr (f64_t::max_exponent() - 1 > scalar_t::max_exponent()) run();\n}\n"))
+example(accepts = "format_traits_meet_named_types", path = "test/probe.cpp", text = source_file("test/probe.cpp", "double probe(int sign) {\n    return f64_t::digits + (sign > 0 ? 0x1p16 : 0x1p18);\n}\n"))
+example(accepts = "format_traits_meet_named_types", path = "include/probe/serial.h", text = source_file("include/probe/serial.h", "int probe(int digits) { return ++digits > 8; }\n"))
+example(accepts = "format_traits_meet_named_types", path = "test/probe.cpp",
+        head = source_file("test/probe.cpp", "void test_probe() {\n    if constexpr (scalar_t::max_exponent() > 1023) run();\n}\n"),
+        text = source_file("test/probe.cpp", "void test_probe() {\n    if constexpr (scalar_t::max_exponent() > 1023) run();\n    run();\n}\n"))
 
 # endregion Shared Harnesses
 

@@ -1,7 +1,7 @@
 # UForm's own checks, behind the settings the shared checks read.
 
 settings(
-    shared_sha256 = "49b149dbc5cb20015f78a1854999ee1e2119d5ce622b1e20eb016d4f33cd00ba",
+    shared_sha256 = "14e6d059a609b9bdc5b84a2036e3e315374774a7bfbd6040cc0c73d86abb3e4e",
     project_name = "UForm",
     project_namespace = "unum::uform",
     project_include_prefix = "uform",
@@ -19,8 +19,13 @@ settings(
     identifier_words_exempt = ["borrow", "borrow_mut", "borrow_raw", "Borrow", "BorrowMut", "Borrowed", "BorrowedFd", "BorrowedHandle"],
     # Words a member access may repeat beyond the shared idioms, such as a symmetric link `rival->rival`.
     self_repeat_words_kept = [],
-    # Name prefixes of third-party APIs the code calls, whose abbreviations are not this project's to spell out.
-    third_party_identifier_prefixes = ["Py"],
+    # Patterns that start the names of the third-party APIs the code calls, as `nk_` or `cu[A-Z]`: no vocabulary check
+    # judges such a name, nor a member of a value declared with its type.
+    third_party_identifier_prefixes = ["Py", "std::", "fmt::", "nk_", "nk::", "NUMKONG_", "sz_", "sz::", "STRINGZILLA_", "fu_", "fu::",
+                                       "FORKUNION_", "st::", "CU(_|[a-z]|DA_|VID)", "cu[A-Z]", "cuda::", "cub::", "cudf::", "rmm::",
+                                       "cuvid[A-Z]", "nvjpeg", "NVJPEG_", "hip[A-Z]", "av_", "avcodec_", "avformat_",
+                                       "AV(_|[A-Z][a-z]|ERROR|IO|BSF|DISCARD_|FMT_|MEDIA_|SEEK_)", "swr_", "tj[A-Z]", "WebP",
+                                       "DL([A-Z][a-z]|PACK_)", "yyjson_", "ibv_", "IBV_", "mlx5dv_"],
     rustfmt_command = "cargo +stable fmt",
     std_collections_baseline_paths = [],
     # The types of the static objects that predate the rule against them, as an alternation added lines may still name.
@@ -1432,11 +1437,32 @@ example(rejects = "cuda_runtime_includes", path = "src/probe.cu", text = source_
 example(accepts = "cuda_runtime_includes", path = "src/probe.cu", text = source_file("src/probe.cu", r"""#include <cuda.h>
 """))
 
-check("banned_vocabulary", paths = PROJECT_TREE_PATHS, view = "raw", patterns = {"word": "(?i)carve|slab|seam|slot"},
-      message = "{path} adds carve, slab, seam or slot; write allocate, reserve, buffer, chunk, plane or boundary:")
+BANNED_WORD = "(?i)carve|slab|seam|slot"
+
+def _banned_vocabulary(c):
+    numbers = added_hit_lines(c, ["word"])
+    raw = c.lines()
+    owned = [number for number, line in zip(numbers, without_external_names(c, numbers, [raw[number - 1] for number in numbers]))
+             if re.search(BANNED_WORD, line)]
+    if not owned:
+        return []
+    return [c.deny(owned, "%s adds carve, slab, seam or slot; write allocate, reserve, buffer, chunk, plane or boundary:" % c.path())]
+
+check("banned_vocabulary", _banned_vocabulary, paths = PROJECT_TREE_PATHS, view = "raw", patterns = {"word": BANNED_WORD})
 example(rejects = "banned_vocabulary", path = "src/probe.cpp", text = source_file("src/probe.cpp", r"""status_t probe(arena_t &arena) noexcept { return arena.carve(64); }
 """))
+example(rejects = "banned_vocabulary", path = "src/probe.cu", text = source_file("src/probe.cu", r"""void probe(nk_cross_tile_arguments_t const *arguments, tile_plan_t *plan) noexcept { plan->slabs = arguments->depth_slabs; }
+"""))
 example(accepts = "banned_vocabulary", path = "src/probe.cpp", text = source_file("src/probe.cpp", r"""status_t probe(arena_t &arena) noexcept { return arena.allocate(64); }
+"""))
+example(rejects = "banned_vocabulary", path = "src/probe.cpp", text = source_file("src/probe.cpp", r"""std::size_t probe(std::size_t bytes) noexcept { return bytes / CURRENT_SLOT_BYTES; }
+"""))
+example(accepts = "banned_vocabulary", path = "src/probe.cu", text = source_file("src/probe.cu", r"""void probe(std::size_t chunks) noexcept {
+    nk_cross_tile_arguments_t arguments {};
+    arguments.depth_slabs = chunks, arguments.slice_slabs = arguments.depth_slabs;
+}
+"""))
+example(accepts = "banned_vocabulary", path = "src/probe.cu", text = source_file("src/probe.cu", r"""std::size_t probe(std::size_t bytes) noexcept { return bytes / nk_cross_slab_bytes_ampere_k; }
 """))
 
 check("predecessor_unnamed", paths = PROJECT_TREE_PATHS, view = "raw", patterns = {"name": "(?i)UFormTrain"},
