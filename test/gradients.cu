@@ -1083,13 +1083,16 @@ static void rotate_(auto&& values, nk::tensor_view<util::i16_t, 1> coordinates, 
     return true;
 }
 
-/** One block over four segments in 64-token windows, every other one 40 tokens long, with two heads
- *  and M-RoPE coordinates on all three axes: its forward and its attention backward against a
- *  Float64 host replay, the output of every token, and the dQ, dK and dV every segment's softmax
- *  owes back through the inverse rotation and the QK-norm, zero past each segment's length. */
+/** One block over three segments in 64-token windows, the middle one 40 tokens long, so the tokens
+ *  end inside a row tile, with two heads and M-RoPE coordinates on all three axes, the temporal
+ *  past 1024: its forward and its attention backward against a Float64 host replay, the output of
+ *  every token, and the dQ, dK and dV every segment's softmax owes back through the inverse
+ *  rotation and the QK-norm, zero past each segment's length. Then each fused product alone, one
+ *  rounding off its Float64 oracle. */
 static void test_block_host_replay(device_t& device) {
     [[maybe_unused]] util::status_t const scope = (device.stream).bind();
-    std::size_t const hidden = 256, sequence = 64, segments = 4, tokens = sequence * segments;
+    std::size_t const hidden = 256, sequence = 64, segments = 3, tokens = sequence * segments;
+    util::u32_t const first_position = 1024;
     std::size_t const heads = hidden / transformer_head_dim_k, ffn = 2 * hidden;
     auto [arena, make_arena_status] = util::gpu_arena_t::make(0, case_arena_bytes_k);
     if (!expect_true(make_arena_status, "arena: {}", make_arena_status.description_)) return;
@@ -1104,7 +1107,7 @@ static void test_block_host_replay(device_t& device) {
     if (!expect_true(make_scratch_status, "scratch: {}", make_scratch_status.description_)) return;
     auto [block, make_block_status] = transformer_block_bf16_t::make(arena, scratch, config, device.numerics);
     if (!expect_true(make_block_status, "block: {}", make_block_status.description_)) return;
-    auto [angles, make_angles_status] = rope_angles_t::make(arena, sequence, rope_shape_t {},
+    auto [angles, make_angles_status] = rope_angles_t::make(arena, first_position + sequence, rope_shape_t {},
                                                             static_cast<util::f32_t>(rope_base_k), device.stream);
     if (!expect_true(make_angles_status, "angles: {}", make_angles_status.description_)) return;
 
@@ -1136,7 +1139,7 @@ static void test_block_host_replay(device_t& device) {
     nk::tensor_span<util::i16_t, 2> const token_coordinates {coordinates.data(), tokens, 3};
     for (std::size_t token = 0; token != tokens; ++token) {
         std::size_t const position = token % sequence;
-        token_coordinates[token, 0] = static_cast<util::i16_t>(position % 7);
+        token_coordinates[token, 0] = static_cast<util::i16_t>(first_position + position % 7);
         token_coordinates[token, 1] = static_cast<util::i16_t>(position / 7 % 5);
         token_coordinates[token, 2] = static_cast<util::i16_t>(position % 3);
     }
@@ -1378,6 +1381,250 @@ static void test_block_host_replay(device_t& device) {
         missed += !(std::fabs(extreme_products[column] - sum) <= 0.01 * sum);
     expect_true(missed == 0, "the split product of finite sum 2¹²⁷ missed it in {} of {} columns, as {}", missed,
                 hidden, extreme_products[0]);
+
+    // Each fused product alone over rows of one to three nonzero depths, so every true sum is
+    // exact and each output sits one rounding off its Float64 oracle: heads whose squares leave
+    // Float32 either way under a zero epsilon, NaN and ±∞ rows, a gate past BFloat16's range, ±∞
+    // gates, a negative gate under a large gradient and up, and a row whose Float32 accumulation
+    // overflows though its true sum is finite.
+    util::gpu_numerics_t const& numerics = device.numerics;
+    if (!numerics.qk_norm_rope_product_bf16 || !numerics.swiglu_product_bf16 ||
+        !numerics.swiglu_backward_product_bf16 || !numerics.residual_product_bf16)
+        return;
+    util::f64_t const infinity = std::numeric_limits<util::f64_t>::infinity();
+    std::size_t const qkv_columns = 3 * hidden, gate_up_columns = 2 * ffn;
+    st::basic_vector<util::f64_t> plain_rows, qk_rows, gradient_rows, fused_weights[4], interleaved;
+    std::size_t const fused_columns[] = {qkv_columns, gate_up_columns, ffn, hidden};
+    std::size_t const interleaved_groups[] = {transformer_head_dim_k, gate_up_columns, 0, 0};
+    if (!expect_true(!st::failed(plain_rows.resize(tokens * hidden)) && !st::failed(qk_rows.resize(tokens * hidden)) &&
+                         !st::failed(gradient_rows.resize(tokens * hidden)),
+                     "fused staging failed"))
+        return;
+    f64r2_span_t const plain_inputs {plain_rows.data(), tokens, hidden}, qk_inputs {qk_rows.data(), tokens, hidden},
+        gradient_inputs {gradient_rows.data(), tokens, hidden};
+    for (std::size_t token = 0; token != tokens; ++token)
+        plain_inputs[token, token] = qk_inputs[token, token] = gradient_inputs[token, token] = 1;
+    for (util::u32_t product = 0; product != 4u; ++product) {
+        if (!expect_true(!st::failed(fused_weights[product].resize(fused_columns[product] * hidden)),
+                         "fused staging failed"))
+            return;
+        for (std::size_t index = 0; index != fused_weights[product].size(); ++index)
+            fused_weights[product][index] = keyed_uniform_(test_run.settings.seed, 72u + product, index) * 0.1;
+    }
+    f64r2_span_t const qkv_rows {fused_weights[0].data(), qkv_columns, hidden};
+    f64r2_span_t const gate_up_rows {fused_weights[1].data(), gate_up_columns, hidden};
+    f64r2_span_t const down_rows {fused_weights[2].data(), ffn, hidden};
+    f64r2_span_t const out_rows {fused_weights[3].data(), hidden, hidden};
+    for (std::size_t channel = 0; channel != transformer_head_dim_k; ++channel)
+        qkv_rows[channel, 0] *= 0x1p64, qkv_rows[channel, 1] *= 0x1p-70;
+    qk_inputs[2, 2] = std::numeric_limits<util::f64_t>::quiet_NaN();
+    qk_inputs[3, 3] = infinity, qk_inputs[4, 4] = -infinity;
+    // Token 5's first gate sums to 0x1.ffcp127, past BFloat16's largest finite value.
+    plain_inputs[5, 200] = 1;
+    gate_up_rows[0, 5] = 0x1.fep127, gate_up_rows[0, 200] = 0x1.cp119;
+    gate_up_rows[ffn, 5] = 0x1p-120, gate_up_rows[ffn, 200] = 0;
+    gradient_inputs[5, 5] = 0x1p-120, down_rows[0, 5] = 1;
+    gradient_inputs[9, 9] = 0x1p100, down_rows[2, 9] = 1;
+    // Token 6's first output adds 2¹²⁷ twice before subtracting it.
+    plain_inputs[6, 208] = plain_inputs[6, 224] = 1;
+    out_rows[0, 6] = out_rows[0, 208] = 0x1p127, out_rows[0, 224] = -0x1p127;
+
+    // The QKV rows interleave per head and the gate/up rows across halves, as the block packs them.
+    util::bf16_t* const device_plain_rows = arena.allocate_object<util::bf16_t>(tokens * hidden);
+    util::bf16_t* const device_qk_rows = arena.allocate_object<util::bf16_t>(tokens * hidden);
+    util::bf16_t* const device_gradient_rows = arena.allocate_object<util::bf16_t>(tokens * hidden);
+    util::bf16_t* const device_fused_weights = arena.allocate_object<util::bf16_t>(gate_up_columns * hidden);
+    bool fused_uploaded = upload_narrowed_(plain_rows, staging, device_plain_rows, device.stream) &&
+                          upload_narrowed_(qk_rows, staging, device_qk_rows, device.stream) &&
+                          upload_narrowed_(gradient_rows, staging, device_gradient_rows, device.stream);
+    util::b8r1_tensor_arena_t fused_packs[4];
+    for (util::u32_t product = 0; fused_uploaded && product != 4u; ++product) {
+        std::size_t const columns = fused_columns[product], group = interleaved_groups[product];
+        if (st::failed(interleaved.resize(columns * hidden))) return;
+        for (std::size_t row = 0; row != columns; ++row) {
+            std::size_t const source = group ? row / group * group + row % group / 2 + row % 2 * (group / 2) : row;
+            std::memcpy(interleaved.data() + row * hidden, fused_weights[product].data() + source * hidden,
+                        hidden * sizeof(util::f64_t));
+        }
+        auto [pack, fused_pack_status] = util::allocate_pack_bf16(columns, hidden, numerics, arena);
+        fused_uploaded = fused_pack_status &&
+                         upload_narrowed_(interleaved, staging, device_fused_weights, device.stream) &&
+                         util::pack_bf16(util::bf16r2_view_t {device_fused_weights, columns, hidden}, pack.span(),
+                                         numerics, device.stream);
+        cuStreamSynchronize(util::native_stream(device.stream));
+        fused_packs[product] = std::move(pack);
+    }
+    if (!expect_true(fused_uploaded, "fused operands upload failed")) return;
+    // The uploads narrowed the host rows onto the BFloat16 grid the oracle reads.
+    for (util::u32_t product = 0; product != 4u; ++product)
+        if (!expect_true(!st::failed(staging.resize(fused_weights[product].size())) &&
+                             narrow_to_bf16(fused_weights[product], staging),
+                         "fused rounding failed"))
+            return;
+
+    util::bf16_t* const device_qkv = arena.allocate_object<util::bf16_t>(tokens * qkv_columns);
+    util::f32_t* const device_inverse_rms = arena.allocate_object<util::f32_t>(tokens * 2 * heads);
+    util::bf16_t* const device_silu_up = arena.allocate_object<util::bf16_t>(tokens * ffn);
+    util::f32_t* const device_gate_up = arena.allocate_object<util::f32_t>(tokens * gate_up_columns);
+    util::bf16_t* const device_gate_up_grad = arena.allocate_object<util::bf16_t>(tokens * gate_up_columns);
+    auto const bf16_rows = [&](util::bf16_t const* rows, std::size_t columns) noexcept {
+        return nk::as_values<nk_bf16_t>(nk::as_bytes(util::bf16r2_view_t {rows, tokens, columns}));
+    };
+    auto const bf16_span = [&](util::bf16_t* rows, std::size_t columns) noexcept {
+        return nk::as_writable_values<nk_bf16_t>(nk::as_writable_bytes(util::bf16r2_span_t {rows, tokens, columns}));
+    };
+    rope_angles_view_t const angle_rows = angles.view();
+    util::f32r2_view_t const residual {device_input, tokens, hidden};
+    util::f32r2_span_t const fused_output {device_output, tokens, hidden};
+    util::expected_t fused = util::numkong_result(
+        numerics.qk_norm_rope_product_bf16(scratch.products_kernels, bf16_rows(device_qk_rows, hidden),
+                                           fused_packs[0].view(), angle_rows.temporal, angle_rows.height,
+                                           angle_rows.width, coordinate_view, 0.0f, bf16_span(device_qkv, qkv_columns),
+                                           util::f32r2_span_t {device_inverse_rms, tokens, 2 * heads}, device.stream),
+        "QK-norm product");
+    if (fused)
+        fused = util::numkong_result(
+            numerics.swiglu_product_bf16(scratch.products_kernels, bf16_rows(device_plain_rows, hidden),
+                                         fused_packs[1].view(), bf16_span(device_silu_up, ffn),
+                                         util::f32r2_span_t {device_gate_up, tokens, gate_up_columns}, device.stream),
+            "SwiGLU product");
+    if (fused)
+        fused = util::numkong_result(
+            numerics.residual_product_bf16(scratch.products_kernels, bf16_rows(device_plain_rows, hidden),
+                                           fused_packs[3].view(), residual, fused_output, device.stream),
+            "residual product");
+    if (!expect_true(fused, "fused products: {}", fused.description_)) return;
+    cuStreamSynchronize(util::native_stream(device.stream));
+
+    // The backward reads the forward's own Float32 stash with ±∞ gates on tokens 7 and 8 and a
+    // −0x1.ffcp127 gate under a 2¹⁰⁰ up on token 9.
+    st::basic_vector<util::f32_t> gate_up_stash, inverse_rms, residual_output;
+    if (!expect_true(!st::failed(gate_up_stash.resize(tokens * gate_up_columns)) &&
+                         !st::failed(inverse_rms.resize(tokens * 2 * heads)) &&
+                         !st::failed(residual_output.resize(tokens * hidden)),
+                     "fused staging failed"))
+        return;
+    cuMemcpyDtoH(gate_up_stash.data(), util::device_address(device_gate_up),
+                 gate_up_stash.size() * sizeof(util::f32_t));
+    cuMemcpyDtoH(inverse_rms.data(), util::device_address(device_inverse_rms),
+                 inverse_rms.size() * sizeof(util::f32_t));
+    cuMemcpyDtoH(residual_output.data(), util::device_address(device_output),
+                 residual_output.size() * sizeof(util::f32_t));
+    st::basic_vector<util::f64_t> stash;
+    if (!expect_true(!st::failed(stash.resize(gate_up_stash.size())), "fused staging failed")) return;
+    for (std::size_t index = 0; index != stash.size(); ++index) stash[index] = gate_up_stash[index];
+    util::f32r2_span_t const stash_rows {gate_up_stash.data(), tokens, gate_up_columns};
+    stash_rows[7, 1] = std::numeric_limits<util::f32_t>::infinity();
+    stash_rows[8, 1] = -std::numeric_limits<util::f32_t>::infinity();
+    stash_rows[9, 2] = -0x1.ffcp127f, stash_rows[9, ffn + 2] = 0x1p100f;
+    fused = util::copy_host_to_device(std::span<util::f32_t const> {gate_up_stash},
+                                      util::f32r1_span_t {device_gate_up, gate_up_stash.size()}, device.stream);
+    if (fused)
+        fused = util::numkong_result(
+            numerics.swiglu_backward_product_bf16(scratch.products_kernels, bf16_rows(device_gradient_rows, hidden),
+                                                  fused_packs[2].view(),
+                                                  util::f32r2_view_t {device_gate_up, tokens, gate_up_columns},
+                                                  bf16_span(device_gate_up_grad, gate_up_columns), device.stream),
+            "SwiGLU backward product");
+    if (!expect_true(fused, "fused backward: {}", fused.description_)) return;
+    cuStreamSynchronize(util::native_stream(device.stream));
+    st::basic_vector<util::f64_t> qkv_got, silu_up_got, gate_up_grad_got;
+    if (!expect_true(download_widened_({device_qkv, tokens * qkv_columns}, staging, qkv_got) &&
+                         download_widened_({device_silu_up, tokens * ffn}, staging, silu_up_got) &&
+                         download_widened_({device_gate_up_grad, tokens * gate_up_columns}, staging, gate_up_grad_got),
+                     "fused readback failed"))
+        return;
+
+    // The Float64 oracles, each from the exact sums.
+    st::basic_vector<util::f64_t> qkv_wanted, inverse_rms_wanted, inverse_rms_got, silu_up_wanted, stash_wanted,
+        residual_wanted, residual_got, gate_up_grad_wanted;
+    if (!expect_true(!st::failed(qkv_wanted.resize(tokens * qkv_columns)) &&
+                         !st::failed(inverse_rms_wanted.resize(tokens * 2 * heads)) &&
+                         !st::failed(inverse_rms_got.resize(tokens * 2 * heads)) &&
+                         !st::failed(silu_up_wanted.resize(tokens * ffn)) &&
+                         !st::failed(stash_wanted.resize(tokens * gate_up_columns)) &&
+                         !st::failed(residual_wanted.resize(tokens * hidden)) &&
+                         !st::failed(residual_got.resize(tokens * hidden)) &&
+                         !st::failed(gate_up_grad_wanted.resize(tokens * gate_up_columns)),
+                     "fused staging failed"))
+        return;
+    f64r2_view_t const plain {plain_rows.data(), tokens, hidden}, qk_plain {qk_rows.data(), tokens, hidden},
+        gradients {gradient_rows.data(), tokens, hidden};
+    f64r4_span_t const qkv_heads {qkv_wanted.data(), {tokens, 3, heads, transformer_head_dim_k}};
+    f64r2_span_t const qkv_wanted_rows {qkv_wanted.data(), tokens, qkv_columns};
+    f64r3_span_t const inverse_rms_cells {inverse_rms_wanted.data(), {tokens, 2, heads}};
+    f64r2_span_t const residual_cells {residual_wanted.data(), tokens, hidden},
+        stash_cells {stash_wanted.data(), tokens, gate_up_columns}, silu_up_cells {silu_up_wanted.data(), tokens, ffn},
+        gate_up_grad_cells {gate_up_grad_wanted.data(), tokens, gate_up_columns};
+    util::f32r2_view_t const residual_inputs {input.data(), tokens, hidden};
+    for (std::size_t token = 0; token != tokens; ++token) {
+        for (std::size_t column = 0; column != qkv_columns; ++column)
+            qkv_wanted_rows[token, column] = dot(qkv_rows.row(column), qk_plain.row(token));
+        for (std::size_t role = 0; role != 2; ++role)
+            for (std::size_t head = 0; head != heads; ++head) {
+                auto const values = qkv_heads[token, role, head, nk::slice];
+                util::f64_t const inverse = 1.0 / std::sqrt(dot(values, values) / transformer_head_dim_k);
+                inverse_rms_cells[token, role, head] = inverse;
+                for (std::size_t channel = 0; channel != transformer_head_dim_k; ++channel) values[channel] *= inverse;
+                rotate_(values, token_coordinates[token, nk::slice], 1.0);
+            }
+        for (std::size_t column = 0; column != hidden; ++column)
+            residual_cells[token, column] = residual_inputs[token, column] +
+                                            dot(out_rows.row(column), plain.row(token));
+        for (std::size_t column = 0; column != gate_up_columns; ++column)
+            stash_cells[token, column] = dot(gate_up_rows.row(column), plain.row(token));
+        for (std::size_t feature = 0; feature != ffn; ++feature) {
+            util::f64_t const gate = stash_cells[token, feature], up = stash_cells[token, ffn + feature];
+            silu_up_cells[token, feature] = gate / (1.0 + std::exp(-gate)) * up;
+            util::f64_t const stashed_gate = stash_rows[token, feature], stashed_up = stash_rows[token, ffn + feature];
+            util::f64_t const grad = dot(down_rows.row(feature), gradients.row(token));
+            util::f64_t const sigmoid = 1.0 / (1.0 + std::exp(-stashed_gate));
+            util::f64_t silu = stashed_gate * sigmoid, slope = sigmoid * (1.0 + stashed_gate * (1.0 - sigmoid));
+            if (stashed_gate == infinity) slope = 1;
+            if (stashed_gate == -infinity) silu = -0.0, slope = 0;
+            gate_up_grad_cells[token, feature] = grad * slope * stashed_up;
+            gate_up_grad_cells[token, ffn + feature] = grad * silu;
+        }
+    }
+    for (std::size_t index = 0; index != inverse_rms.size(); ++index) inverse_rms_got[index] = inverse_rms[index];
+    for (std::size_t index = 0; index != residual_output.size(); ++index) residual_got[index] = residual_output[index];
+
+    // A NaN wanted must come out NaN, an infinite one equal, and a finite one within its bound.
+    auto const check = [](char const* name, std::span<util::f64_t const> got, std::span<util::f64_t const> wanted,
+                          auto const& bound) {
+        std::size_t misses = 0, first = 0;
+        for (std::size_t index = 0; index != wanted.size(); ++index) {
+            util::f64_t const value = got[index], want = wanted[index];
+            bool const close = std::isnan(want) ? std::isnan(value)
+                                                : value == want || std::fabs(value - want) <= bound(index, want);
+            if (!close && !misses++) first = index;
+        }
+        expect_true(misses == 0, "{}: {} of {} cells past the bound, first at {}: {:a} for {:a}", name, misses,
+                    wanted.size(), first, got[first], wanted[first]);
+    };
+    // One rounding of each output: a BFloat16 or Float32 spacing, down to its smallest subnormal.
+    auto const bf16_rounding = [](std::size_t, util::f64_t want) noexcept {
+        return fu::max_of(bf16_spacing_(want), 0x1p-133);
+    };
+    auto const f32_rounding = [](std::size_t, util::f64_t want) noexcept {
+        return fu::max_of(std::ldexp(std::fabs(want), -23), 0x1p-149);
+    };
+    // Q and K rotate pairs of unit-RMS heads by Float32 angles, so their spacing floors at one;
+    // the inverse RMS takes a hardware reciprocal square root.
+    auto const rotated_rounding = [&](std::size_t index, util::f64_t want) noexcept {
+        return index % qkv_columns < 2 * hidden ? bf16_spacing_(fu::max_of(std::fabs(want), 1.0))
+                                                : bf16_rounding(index, want);
+    };
+    auto const reciprocal_rounding = [](std::size_t, util::f64_t want) noexcept {
+        return std::ldexp(std::fabs(want), -20);
+    };
+    check("QK-norm product", qkv_got, qkv_wanted, rotated_rounding);
+    check("QK-norm inverse RMS", inverse_rms_got, inverse_rms_wanted, reciprocal_rounding);
+    check("SwiGLU product", silu_up_got, silu_up_wanted, bf16_rounding);
+    check("SwiGLU stash", stash, stash_wanted, f32_rounding);
+    check("SwiGLU backward product", gate_up_grad_got, gate_up_grad_wanted, bf16_rounding);
+    // Pending NumKong's per-pair redo of non-finite sums: token 6's first output overflows.
+    check("residual product", residual_got, residual_wanted, f32_rounding);
 }
 
 /** A block's forward replayed from its own @c input() after another block's forward

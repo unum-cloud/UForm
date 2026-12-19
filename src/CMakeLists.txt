@@ -391,6 +391,40 @@ if (UFORM_CUDA_ARCH)
                                             stringzilla::static smashtable::header
     )
     target_compile_options(uform_encoder_nvidia_device PRIVATE --expt-relaxed-constexpr)
+    # The fused products run Ampere's `mma.sync`, so their bundle takes the configured codes Ampere runs, and only training
+    # calls them, so a build without UFORM_BUILD_TRAIN leaves the bundle empty. The release set carries `compute_80` PTX,
+    # and a `120f` cubin where E4M3 is kept, as the consumer Blackwell FP8 MMA needs the family feature the driver leaves
+    # out when it compiles that PTX at load.
+    set(uform_products_nvidia_codes_)
+    set(uform_products_nvidia_source_ encoder/vram_products_nvidia.cu)
+    if ("e4m3" IN_LIST UFORM_ENCODER_DTYPES)
+        set(uform_products_nvidia_source_ encoder/vram_products_nvidia_e4m3.cu)
+    endif ()
+    if (UFORM_BUILD_TRAIN AND UFORM_CUDA_ARCH STREQUAL "all")
+        set(uform_products_nvidia_codes_ 80-virtual)
+        if ("e4m3" IN_LIST UFORM_ENCODER_DTYPES)
+            list(APPEND uform_products_nvidia_codes_ 120f-real)
+        endif ()
+    elseif (UFORM_BUILD_TRAIN)
+        foreach (code_ IN LISTS CMAKE_CUDA_ARCHITECTURES)
+            foreach (ampere_architecture_ IN LISTS numkong_target_ampere_architectures)
+                if (code_ MATCHES "^${ampere_architecture_}(-real|-virtual)?$")
+                    list(APPEND uform_products_nvidia_codes_ ${code_})
+                endif ()
+            endforeach ()
+        endforeach ()
+    endif ()
+    uform_gpu_bundle(
+        uform_encoder_vram_nvidia_variants nvidia uform_products_nvidia ${uform_products_nvidia_source_}
+        CODES ${uform_products_nvidia_codes_}
+    )
+    if (TARGET uform_products_nvidia_device)
+        target_link_libraries(
+            uform_products_nvidia_device PRIVATE numkong::types numkong::static forkunion::header stringzilla::types
+                                                 stringzilla::static smashtable::header
+        )
+        target_compile_options(uform_products_nvidia_device PRIVATE --expt-relaxed-constexpr)
+    endif ()
 endif ()
 if (UFORM_ROCM_ARCH)
     uform_variants(encoder vram amd ${uform_amd_classes_})

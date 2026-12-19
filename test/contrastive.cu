@@ -16,6 +16,7 @@
 #include <cstring> // `std::memcpy`, `std::memset` — the tokens cases' compacted head rows, the cosines per row
 
 #include <array>   // `std::array` — the pool replica's per-segment scratch
+#include <limits>  // `std::numeric_limits` — the wide-scale case's NaN and infinities
 #include <span>    // `std::span` — the oracle's views of the towers
 #include <utility> // `std::move`
 #include <vector>  // `std::vector`
@@ -1432,9 +1433,9 @@ static case_result_t test_pool_parity() {
                 if (host_lengths[segment] == 0u) continue; // PAD vertices stay outside the parity
                 f64r1_view_t const reference = device_vertices_rows[segment, nk::slice];
                 f64r1_view_t const quantized = device_twin_vertices_rows[segment, nk::slice];
-                worst_cosine = fu::min_of(
-                    worst_cosine, dot(reference, quantized) /
-                                      (std::sqrt(dot(reference, reference) * dot(quantized, quantized)) + 1e-30));
+                util::f64_t const cosine = dot(reference, quantized) /
+                                           (std::sqrt(dot(reference, reference) * dot(quantized, quantized)) + 1e-30);
+                worst_cosine = std::isfinite(cosine) ? fu::min_of(worst_cosine, cosine) : -1.0;
             }
             // Keyed-random weights are the quantizer's worst case (trained weights are
             // smoother), and this observed 0.979 at depth 1 already beats the R&D's FP8
@@ -1443,6 +1444,252 @@ static case_result_t test_pool_parity() {
                         "twin vertices stay on the BFloat16 tower's direction: worst cosine {:.4f}", worst_cosine);
         }
     }
+
+    // The fused E4M3 products alone, against the NumKong composition replayed in Float64: one-hot
+    // rows under per-token scales, the E4M3 sums exact, so each output sits one rounding off its
+    // oracle. Tokens 0 and 1 carry heads whose squares leave Float32 either way under a zero
+    // epsilon, the tokens end inside a row tile, and the temporal positions pass 1024.
+    if (!numerics.swiglu_product_e4m3 || !numerics.residual_product_e4m3 || !numerics.qk_norm_rope_product_e4m3)
+        return {};
+    constexpr std::size_t fused_tokens_k = 192, ffn_k = 2 * hidden_k, qkv_columns_k = 3 * hidden_k;
+    constexpr util::u32_t first_position_k = 1024;
+    util::kernel_tables<util::cuda_module_t> products;
+    auto [angles, make_angles_status] = rope_angles_t::make(arena, first_position_k + 8, rope_shape_t {}, 10000.0f,
+                                                            stream);
+    if (!expect_true(make_angles_status && numerics.load_products(products, stream) == nk_success_k,
+                     "fused E4M3 bring-up: {}", make_angles_status.description_))
+        return {};
+    auto const narrow_e4m3 = [](std::vector<util::f64_t>& values, std::vector<nk::e4m3_t>& narrow) noexcept {
+        narrow.resize(values.size());
+        auto [wide, wide_status] = nk::span_of<nk::f64_t>(values);
+        auto [bits, bits_status] = nk::span_of<nk::e4m3_t>(narrow);
+        return nk::succeeded(wide_status) && nk::succeeded(bits_status) && nk::succeeded(nk::cast(wide, bits)) &&
+               nk::succeeded(nk::cast(bits, wide));
+    };
+    std::size_t const fused_columns[] = {ffn_k * 2, hidden_k, qkv_columns_k};
+    std::size_t const interleaved_groups[] = {ffn_k * 2, 0, transformer_head_dim_k};
+    std::vector<util::f64_t> rows(fused_tokens_k * hidden_k), scales(fused_tokens_k, 1.0), fused_weights[3],
+        interleaved;
+    std::vector<nk::e4m3_t> narrow;
+    f64r2_span_t const row_values {rows.data(), fused_tokens_k, hidden_k};
+    for (std::size_t token = 0; token != fused_tokens_k; ++token)
+        row_values[token, token] = 1.0 + (token % 8) / 8.0, scales[token] = std::ldexp(1.0, int(token % 5) - 2);
+    scales[0] = 0x1p64, scales[1] = 0x1p-70;
+    util::f64_t const descale = 0x1p-4;
+    nk_e4m3_t* const device_rows = arena.allocate_object<nk_e4m3_t>(rows.size());
+    util::f32_t* const device_scales = arena.allocate_object<util::f32_t>(fused_tokens_k);
+    util::f32_t* const device_descale = arena.allocate_object<util::f32_t>(1);
+    std::vector<util::f32_t> host_scales(scales.begin(), scales.end());
+    host_scales.push_back(static_cast<util::f32_t>(descale));
+    bool fused_uploaded = narrow_e4m3(rows, narrow) &&
+                          cuMemcpyHtoD(util::device_address(device_rows), narrow.data(), narrow.size()) ==
+                              CUDA_SUCCESS &&
+                          cuMemcpyHtoD(util::device_address(device_scales), host_scales.data(),
+                                       fused_tokens_k * sizeof(util::f32_t)) == CUDA_SUCCESS &&
+                          cuMemcpyHtoD(util::device_address(device_descale), host_scales.data() + fused_tokens_k,
+                                       sizeof(util::f32_t)) == CUDA_SUCCESS;
+    // The gate/up rows interleave across halves and the QKV rows per head, as the twin packs them.
+    util::b8r1_tensor_arena_t fused_packs[3];
+    nk_e4m3_t* const device_weights = arena.allocate_object<nk_e4m3_t>(ffn_k * 2 * hidden_k);
+    for (std::size_t product = 0; fused_uploaded && product != 3; ++product) {
+        std::size_t const columns = fused_columns[product], group = interleaved_groups[product];
+        fused_weights[product].resize(columns * hidden_k);
+        for (std::size_t index = 0; index != fused_weights[product].size(); ++index)
+            fused_weights[product][index] = hash_fill(index, 901 + product) * 8.0;
+        // Token 5's out sums cancel to zero, and token 8's first is exactly one.
+        f64r2_span_t const out_weights {fused_weights[product].data(), columns, hidden_k};
+        if (product == 1)
+            for (std::size_t column = 0; column != columns; ++column)
+                out_weights[column, 5] = 0, out_weights[column, 8] = column == 0;
+        fused_uploaded = narrow_e4m3(fused_weights[product], narrow);
+        interleaved.resize(columns * hidden_k);
+        for (std::size_t row = 0; row != columns; ++row) {
+            std::size_t const source = group ? row / group * group + row % group / 2 + row % 2 * (group / 2) : row;
+            std::memcpy(interleaved.data() + row * hidden_k, fused_weights[product].data() + source * hidden_k,
+                        hidden_k * sizeof(util::f64_t));
+        }
+        nk_size_t packed_bytes = 0;
+        fused_uploaded = fused_uploaded && narrow_e4m3(interleaved, narrow) &&
+                         cuMemcpyHtoD(util::device_address(device_weights), narrow.data(), narrow.size()) ==
+                             CUDA_SUCCESS &&
+                         numerics.pack_size_e4m3(columns, hidden_k, &packed_bytes) == nk_success_k &&
+                         util::allocate_uninitialized(fused_packs[product], {static_cast<std::size_t>(packed_bytes)},
+                                                      util::gpu_arena_alloc<util::b8_t> {arena}) &&
+                         numerics.pack_e4m3(device_weights, columns, hidden_k, hidden_k, fused_packs[product].data(), 0,
+                                            columns, util::numkong_stream(stream)) == nk_success_k;
+        cuStreamSynchronize(util::native_stream(stream));
+    }
+    std::vector<util::f64_t> residual(fused_tokens_k * hidden_k);
+    std::vector<util::bf16_t> residual_staging(residual.size());
+    std::vector<util::i16_t> coordinates(fused_tokens_k * 3);
+    for (std::size_t index = 0; index != residual.size(); ++index) residual[index] = hash_fill(index, 911);
+    residual[8 * hidden_k] = 0;
+    for (std::size_t token = 0; token != fused_tokens_k; ++token)
+        coordinates[token * 3] = static_cast<util::i16_t>(first_position_k + token % 7);
+    util::bf16_t* const device_residual = arena.allocate_object<util::bf16_t>(residual.size());
+    util::i16_t* const device_coordinates = arena.allocate_object<util::i16_t>(coordinates.size());
+    fused_uploaded = fused_uploaded && narrow_to_bf16(residual, residual_staging) &&
+                     cuMemcpyHtoD(util::device_address(device_residual), residual_staging.data(),
+                                  residual_staging.size() * sizeof(util::bf16_t)) == CUDA_SUCCESS &&
+                     cuMemcpyHtoD(util::device_address(device_coordinates), coordinates.data(),
+                                  coordinates.size() * sizeof(util::i16_t)) == CUDA_SUCCESS;
+    if (!expect_true(fused_uploaded, "fused E4M3 operands upload failed")) return {};
+
+    nk_bf16_t* const device_silu_up = arena.allocate_object<nk_bf16_t>(fused_tokens_k * ffn_k);
+    nk_bf16_t* const device_output = arena.allocate_object<nk_bf16_t>(fused_tokens_k * hidden_k);
+    nk_e4m3_t* const device_qkv = arena.allocate_object<nk_e4m3_t>(fused_tokens_k * qkv_columns_k);
+    nk::tensor_view<nk_e4m3_t, 2> const a {device_rows, fused_tokens_k, hidden_k};
+    util::f32r1_view_t const token_scales {device_scales, fused_tokens_k}, weight_descale {device_descale, 1};
+    rope_angles_view_t const angle_rows = angles.view();
+    util::expected_t fused = util::numkong_result(
+        numerics.swiglu_product_e4m3(products, a, fused_packs[0].view(), token_scales, weight_descale,
+                                     nk::tensor_span<nk_bf16_t, 2> {device_silu_up, fused_tokens_k, ffn_k}, stream),
+        "SwiGLU product");
+    if (fused)
+        fused = util::numkong_result(
+            numerics.residual_product_e4m3(
+                products, a, fused_packs[1].view(), token_scales, weight_descale,
+                nk::as_values<nk_bf16_t>(nk::as_bytes(util::bf16r2_view_t {device_residual, fused_tokens_k, hidden_k})),
+                nk::tensor_span<nk_bf16_t, 2> {device_output, fused_tokens_k, hidden_k}, stream),
+            "residual product");
+    if (fused)
+        fused = util::numkong_result(
+            numerics.qk_norm_rope_product_e4m3(
+                products, a, fused_packs[2].view(), token_scales, weight_descale, angle_rows.temporal,
+                angle_rows.height, angle_rows.width, util::i16r2_view_t {device_coordinates, fused_tokens_k, 3}, 0.0f,
+                nk::tensor_span<nk_e4m3_t, 2> {device_qkv, fused_tokens_k, qkv_columns_k}, stream),
+            "QK-norm product");
+    if (!expect_true(fused, "fused E4M3 products: {}", fused.description_)) return {};
+    cuStreamSynchronize(util::native_stream(stream));
+    std::vector<util::f64_t> silu_up_got(fused_tokens_k * ffn_k), output_got(residual.size()),
+        qkv_got(fused_tokens_k * qkv_columns_k);
+    staging.resize(silu_up_got.size());
+    cuMemcpyDtoH(staging.data(), util::device_address(device_silu_up), staging.size() * sizeof(util::bf16_t));
+    bool widened_fused = widen_from_bf16(staging, silu_up_got);
+    staging.resize(output_got.size());
+    cuMemcpyDtoH(staging.data(), util::device_address(device_output), staging.size() * sizeof(util::bf16_t));
+    widened_fused = widened_fused && widen_from_bf16(staging, output_got);
+    narrow.resize(qkv_got.size());
+    cuMemcpyDtoH(narrow.data(), util::device_address(device_qkv), narrow.size());
+    auto const [qkv_bits, qkv_bits_status] = nk::view_of<nk::e4m3_t>(narrow);
+    auto [qkv_wide, qkv_wide_status] = nk::span_of<nk::f64_t>(qkv_got);
+    if (!expect_true(widened_fused && nk::succeeded(qkv_bits_status) && nk::succeeded(qkv_wide_status) &&
+                         nk::succeeded(nk::cast(qkv_bits, qkv_wide)),
+                     "fused E4M3 readback failed"))
+        return {};
+
+    // The composition: E4M3 dot into Float32, the token and weight scales, then SwiGLU, the
+    // residual add, or the QK-norm and rotation, rounded once into the output type; V rounds
+    // through BFloat16 first, which stays within one E4M3 spacing.
+    std::vector<util::f64_t> silu_up_wanted(silu_up_got.size()), output_wanted(output_got.size()),
+        qkv_wanted(qkv_got.size());
+    rope_shape_t const rope_shape {};
+    f64r2_span_t const silu_up_cells {silu_up_wanted.data(), fused_tokens_k, ffn_k},
+        output_cells {output_wanted.data(), fused_tokens_k, hidden_k},
+        qkv_cells {qkv_wanted.data(), fused_tokens_k, qkv_columns_k};
+    f64r2_view_t const residual_cells {residual.data(), fused_tokens_k, hidden_k};
+    f64r2_view_t const weight_rows[] = {{fused_weights[0].data(), fused_columns[0], hidden_k},
+                                        {fused_weights[1].data(), fused_columns[1], hidden_k},
+                                        {fused_weights[2].data(), fused_columns[2], hidden_k}};
+    for (std::size_t token = 0; token != fused_tokens_k; ++token) {
+        util::f64_t const row_scale = row_values[token, token] * scales[token] * descale;
+        auto const product = [&](std::size_t matrix, std::size_t column) noexcept {
+            return weight_rows[matrix][column, token] * row_scale;
+        };
+        for (std::size_t feature = 0; feature != ffn_k; ++feature) {
+            util::f64_t const gate = product(0, feature), up = product(0, ffn_k + feature);
+            silu_up_cells[token, feature] = gate / (1.0 + std::exp(-gate)) * up;
+        }
+        for (std::size_t column = 0; column != hidden_k; ++column)
+            output_cells[token, column] = product(1, column) + residual_cells[token, column];
+        for (std::size_t column = 0; column != qkv_columns_k; ++column)
+            qkv_cells[token, column] = fu::min_of(fu::max_of(product(2, column), -448.0), 448.0);
+        for (std::size_t head = 0; head != 2 * heads_k; ++head) {
+            util::f64_t* const values = &qkv_cells[token, head * transformer_head_dim_k];
+            util::f64_t squares = 0;
+            for (std::size_t channel = 0; channel != transformer_head_dim_k; ++channel) {
+                values[channel] = product(2, head * transformer_head_dim_k + channel);
+                squares += values[channel] * values[channel];
+            }
+            util::f64_t const inverse = 1.0 / std::sqrt(squares / transformer_head_dim_k);
+            for (std::size_t pair = 0; pair != transformer_head_dim_k / 2; ++pair) {
+                util::f64_t const angle =
+                    pair < rope_shape.temporal / 2
+                        ? (first_position_k + token % 7) *
+                              std::pow(10000.0,
+                                       -2.0 * pair / (rope_shape.temporal + rope_shape.height + rope_shape.width))
+                        : 0.0;
+                util::f64_t const real = values[pair] * inverse,
+                                  imaginary = values[pair + transformer_head_dim_k / 2] * inverse;
+                values[pair] = real * std::cos(angle) - imaginary * std::sin(angle);
+                values[pair + transformer_head_dim_k / 2] = real * std::sin(angle) + imaginary * std::cos(angle);
+            }
+        }
+    }
+    // One rounding of each output, BFloat16 to its smallest subnormal and E4M3 to its own, the
+    // rotated unit-RMS Q and K at E4M3's spacing around one.
+    auto const bf16_rounding = [](std::size_t, util::f64_t want) noexcept {
+        int exponent = 0;
+        std::frexp(want, &exponent);
+        return fu::max_of(std::ldexp(1.0, exponent - 8), 0x1p-133);
+    };
+    auto const e4m3_rounding = [](std::size_t index, util::f64_t want) noexcept {
+        int exponent = 0;
+        std::frexp(index % qkv_columns_k < 2 * hidden_k ? fu::max_of(std::fabs(want), 1.0) : want, &exponent);
+        return fu::max_of(std::ldexp(1.0, exponent - 4), 0x1p-9);
+    };
+    auto const check = [](char const* name, std::span<util::f64_t const> got, std::span<util::f64_t const> wanted,
+                          auto const& bound) {
+        std::size_t misses = 0, first = 0;
+        for (std::size_t index = 0; index != wanted.size(); ++index) {
+            util::f64_t const value = got[index], want = wanted[index];
+            bool const close = std::isnan(want) ? std::isnan(value)
+                                                : value == want || std::fabs(value - want) <= bound(index, want);
+            if (!close && !misses++) first = index;
+        }
+        expect_true(misses == 0, "{}: {} of {} cells past the bound, first at {}: {:a} for {:a}", name, misses,
+                    wanted.size(), first, got[first], wanted[first]);
+    };
+    check("E4M3 SwiGLU product", silu_up_got, silu_up_wanted, bf16_rounding);
+    check("E4M3 residual product", output_got, output_wanted, bf16_rounding);
+    check("E4M3 QK-norm product", qkv_got, qkv_wanted, e4m3_rounding);
+
+    // The residual product again under a descale of 2¹²⁰ and token scales of 2⁻¹² and 2¹⁰, whose
+    // partial products leave Float32 where the results stay finite, with NaN and signed infinities
+    // in token 6's residual.
+    util::f64_t const wide_descale = 0x1p120, infinity = std::numeric_limits<util::f64_t>::infinity();
+    std::vector<util::f32_t> wide_scales(fused_tokens_k + 1, static_cast<util::f32_t>(wide_descale));
+    for (std::size_t token = 0; token != fused_tokens_k; ++token) wide_scales[token] = token % 2 ? 0x1p10f : 0x1p-12f;
+    std::vector<util::f64_t> special_residual = residual;
+    f64r2_span_t const special_cells {special_residual.data(), fused_tokens_k, hidden_k};
+    special_cells[6, 0] = std::numeric_limits<util::f64_t>::quiet_NaN();
+    special_cells[6, 1] = infinity, special_cells[6, 2] = -infinity;
+    util::f32_t* const device_wide_scales = arena.allocate_object<util::f32_t>(wide_scales.size());
+    bool const wide_uploaded = narrow_to_bf16(special_residual, residual_staging) &&
+                               cuMemcpyHtoD(util::device_address(device_residual), residual_staging.data(),
+                                            residual_staging.size() * sizeof(util::bf16_t)) == CUDA_SUCCESS &&
+                               cuMemcpyHtoD(util::device_address(device_wide_scales), wide_scales.data(),
+                                            wide_scales.size() * sizeof(util::f32_t)) == CUDA_SUCCESS;
+    if (!expect_true(wide_uploaded, "wide-scale operands upload failed")) return {};
+    fused = util::numkong_result(
+        numerics.residual_product_e4m3(
+            products, a, fused_packs[1].view(), util::f32r1_view_t {device_wide_scales, fused_tokens_k},
+            util::f32r1_view_t {device_wide_scales + fused_tokens_k, 1},
+            nk::as_values<nk_bf16_t>(nk::as_bytes(util::bf16r2_view_t {device_residual, fused_tokens_k, hidden_k})),
+            nk::tensor_span<nk_bf16_t, 2> {device_output, fused_tokens_k, hidden_k}, stream),
+        "wide-scale residual product");
+    if (!expect_true(fused, "wide-scale residual product: {}", fused.description_)) return {};
+    cuStreamSynchronize(util::native_stream(stream));
+    cuMemcpyDtoH(staging.data(), util::device_address(device_output), staging.size() * sizeof(util::bf16_t));
+    if (!expect_true(widen_from_bf16(staging, output_got), "wide-scale readback failed")) return {};
+    for (std::size_t token = 0; token != fused_tokens_k; ++token)
+        for (std::size_t column = 0; column != hidden_k; ++column) {
+            util::f64_t const want = weight_rows[1][column, token] * row_values[token, token] * wide_scales[token] *
+                                         wide_descale +
+                                     special_cells[token, column];
+            output_cells[token, column] = std::fabs(want) >= 0x1.ffp127 ? std::copysign(infinity, want) : want;
+        }
+    check("E4M3 residual product at wide scales", output_got, output_wanted, bf16_rounding);
     return {};
 }
 

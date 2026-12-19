@@ -56,6 +56,19 @@ namespace ut = unum::uform::train;
 
 #pragma region Numerics
 
+/** A products kit carrying UForm's fused products, which the Ampere-class kits do. */
+template <typename kit_type_>
+concept a_fused_products_kit = requires {
+    kit_type_::load_products;
+    kit_type_::swiglu_product_bf16;
+    kit_type_::residual_product_bf16;
+    kit_type_::qk_norm_rope_product_bf16;
+    kit_type_::swiglu_backward_product_bf16;
+    kit_type_::swiglu_product_e4m3;
+    kit_type_::residual_product_e4m3;
+    kit_type_::qk_norm_rope_product_e4m3;
+};
+
 /** The kernels GPU class @p gpu_class_ trains with, each its products, attention or
  *  element-wise kit's own. */
 template <uf::gpu_class_t gpu_class_>
@@ -88,6 +101,18 @@ static util::gpu_numerics_t gpu_numerics_of() noexcept {
     numerics.rmscast_bf16 = elementwise_kit_t::rmscast_bf16;
     numerics.swiglu_f32 = elementwise_kit_t::swiglu_f32;
     numerics.swiglu_bf16 = elementwise_kit_t::swiglu_bf16;
+    if constexpr (a_fused_products_kit<products_kit_t>) {
+        numerics.load_products = products_kit_t::load_products;
+        numerics.swiglu_product_bf16 = products_kit_t::swiglu_product_bf16;
+        numerics.residual_product_bf16 = products_kit_t::residual_product_bf16;
+        numerics.qk_norm_rope_product_bf16 = products_kit_t::qk_norm_rope_product_bf16;
+        numerics.swiglu_backward_product_bf16 = products_kit_t::swiglu_backward_product_bf16;
+    }
+    if constexpr (a_fused_products_kit<products_kit_t> && uf::encoder_dtype_compiled(uform_scalar_e4m3_k)) {
+        numerics.swiglu_product_e4m3 = products_kit_t::swiglu_product_e4m3;
+        numerics.residual_product_e4m3 = products_kit_t::residual_product_e4m3;
+        numerics.qk_norm_rope_product_e4m3 = products_kit_t::qk_norm_rope_product_e4m3;
+    }
     return numerics;
 }
 

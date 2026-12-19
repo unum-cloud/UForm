@@ -691,7 +691,7 @@ Every CMake option takes the `UFORM_` prefix, and every `UFORM_BUILD_*` switch i
 - The `xeon4_hopper`, `xeon6_blackwell`, `grace_hopper` and `vera_rubin` presets build the C library for one machine, naming its CPU and its one GPU code.
 
 GPU code follows one policy per build kind.
-The release set compiles UForm's own CUDA units for `80`, `89`, `90a`, `100f` and `120f` cubins with a `compute_80` PTX tail, the encoder bundle's generic SIMT kernels as `compute_75` PTX alone, and the `multimem` bundle as one plain `90` cubin with its PTX, as it needs nothing past Hopper.
+The release set compiles UForm's own CUDA units for `80`, `89`, `90a`, `100f` and `120f` cubins with a `compute_80` PTX tail, the encoder bundle's generic SIMT kernels as `compute_75` PTX alone, its fused products, built with training, as `compute_80` PTX with one `120f` cubin for the FP8 kits where E4M3 is kept, and the `multimem` bundle as one plain `90` cubin with its PTX, as it needs nothing past Hopper.
 A native or named code compiles every unit and bundle as that code's SASS alone.
 AMD compiles one code object per listed target either way.
 

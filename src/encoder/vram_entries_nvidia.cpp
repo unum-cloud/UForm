@@ -3,19 +3,24 @@
  *  @author Ash Vardanian
  *  @date October 25, 2026
  *  @brief The NVIDIA entries kit @ref vram_nvidia_entries_kit_t : copies and fills through the CUDA
- *      driver, and launches by name of the kernels @c vram_kernels_nvidia.cu compiles device-only.
+ *      driver, and launches by name of the kernels @c vram_kernels_nvidia.cu and
+ *      @c vram_products_nvidia.cu compile device-only.
  *
  *  Compiled host-only, so no NVCC host pass registers a fatbin with the CUDA runtime, and every
  *  call goes through the driver table this unit loads at its first entry, so nothing links
  *  @c libcuda . Each device loads the bundle once, into its primary context at the first launch on
- *  it, and keeps it for the life of the process, as the runtime keeps a registered fatbin. Every
- *  entry runs in the current context, the primary context of the device the executor selected,
- *  where the executor also opened or adopted its stream for that device, and every allocation the
- *  executor's policies make or free lands on that device too.
+ *  it, and keeps it for the life of the process, as the runtime keeps a registered fatbin, while
+ *  the fused products' bundle loads into tables its caller owns and unloads with them. Every entry
+ *  runs in the current context, the primary context of the device the executor selected, where the
+ *  executor also opened or adopted its stream for that device, and every allocation the executor's
+ *  policies make or free lands on that device too.
  */
+#include <cstdint> // `std::uintptr_t` — the operands' alignment
+
 #include <bit> // `std::bit_cast` — device addresses
 
 #include <numkong/capabilities.h> // `nk_capabilities_detected_cuda`, `nk_capabilities_compiled_cuda`
+#include <numkong/dots/serial.h>  // `nk_cross_packed_buffer_header_t` — the packed operands' sizes
 
 #include "uform/encoder/vram_kits.hpp" // `vram_nvidia_entries_kit_t`, `segment_layout_t`, `entries_block_threads_k`
 
@@ -81,6 +86,20 @@ template <typename enqueue_type_>
                : nk_device_code_mismatch_k;
 }
 
+/** Load @p bundle on @p device into @p module , and the function of each of @p names into
+ *  @p into . */
+[[nodiscard]] static util::status_t load_bundle_(cuda_api_t const& driver, int device, bytes_view_t bundle,
+                                                 std::span<char const* const> names, util::cuda_module_t& module,
+                                                 std::span<cuda_function_handle_t> into) noexcept {
+    auto [loaded, status] = util::cuda_module_t::load(driver, device, bundle);
+    if (status.failed()) return util::status_t {status};
+    module = std::move(loaded);
+    for (std::size_t index = 0; index != names.size(); ++index)
+        if (!(into[index] = module.function(names[index])))
+            return util::status_t {util::status_code_t::device_k, "The bundle lacks a kernel"};
+    return util::status_t {};
+}
+
 /** The functions of the bundle on @p stream 's device, which its kernel tables load there on first
  *  use. */
 [[nodiscard]] static cuda_result_t functions_of_(stream_t& stream,
@@ -89,13 +108,7 @@ template <typename enqueue_type_>
     int const device = static_cast<int>(stream.ordinal);
     auto const load = [&](util::cuda_module_t& module, std::span<cuda_function_handle_t> into) noexcept {
         bytes_view_t const bundle {uform_encoder_nvidia_bundle_start, uform_encoder_nvidia_bundle_end};
-        auto [loaded, status] = util::cuda_module_t::load(driver, device, bundle);
-        if (status.failed()) return util::status_t {status};
-        module = std::move(loaded);
-        for (std::size_t index = 0; index != bundled_kernels_k; ++index)
-            if (!(into[index] = module.function(kernel_names_k[index])))
-                return util::status_t {util::status_code_t::device_k, "The bundle lacks a kernel"};
-        return util::status_t {};
+        return load_bundle_(driver, device, bundle, std::span {kernel_names_k}.first(bundled_kernels_k), module, into);
     };
     if (!stream.kernels || stream.kernels->on(stream.ordinal, load, functions).failed())
         return util::cuda_error_no_binary_for_gpu_k;
@@ -115,6 +128,84 @@ template <typename... argument_types_>
         util::cuda_launch_config_t config;
         config.grid_x = blocks, config.block_x = threads, config.stream = native;
         return driver.launch_kernel(&config, functions[std::size_t(kernel)], addresses, nullptr);
+    });
+}
+
+/** The products bundle's bytes, linked in by the assembler stub @c uform_gpu_bundle writes. */
+extern "C" b8_t const uform_products_nvidia_bundle_start[], uform_products_nvidia_bundle_end[];
+
+/** The products bundle's kernels, in the order of @ref product_names_k . */
+enum class product_t : std::size_t {
+    swiglu_k,
+    residual_k,
+    qk_norm_rope_k,
+    swiglu_backward_k,
+    swiglu_e4m3_k,
+    residual_e4m3_k,
+    qk_norm_rope_e4m3_k,
+};
+
+static char const* const product_names_k[] = {
+    "uform_swiglu_product_kernel",           "uform_residual_product_kernel",    "uform_qk_norm_rope_product_kernel",
+    "uform_swiglu_backward_product_kernel",  "uform_swiglu_product_e4m3_kernel", "uform_residual_product_e4m3_kernel",
+    "uform_qk_norm_rope_product_e4m3_kernel"};
+
+/** The leading products of @ref product_names_k the bundle carries, with E4M3 only when kept. */
+static constexpr std::size_t bundled_products_k = uf::encoder_dtype_compiled(uform_scalar_e4m3_k)
+                                                      ? std::size(product_names_k)
+                                                      : static_cast<std::size_t>(product_t::swiglu_e4m3_k);
+
+/** Columns of one output tile of the fused products, as four warps of NumKong's Ampere tile own. */
+static constexpr std::size_t product_tile_k = 128;
+
+/** Threads of a fused product's block, NumKong's Ampere tile's four warps. */
+static constexpr unsigned product_threads_k = 128;
+
+/** Blocks of a fused product over @p rows rows and @p columns columns, one per output tile. */
+[[nodiscard]] static unsigned product_blocks_(std::size_t rows, std::size_t columns) noexcept {
+    return static_cast<unsigned>(divide_round_up(rows, product_tile_k) * (columns / product_tile_k));
+}
+
+/** Whether a packed B operand of @p packed bytes holds at least NumKong's header, and every one of
+ *  @p views starts and strides its rows on 16 bytes, as the products' copies need. */
+template <typename... view_types_>
+[[nodiscard]] static nk_status_t product_operands_(util::b8r1_view_t packed, view_types_ const&... views) noexcept {
+    if (packed.extent(0) < sizeof(nk_cross_packed_buffer_header_t)) return nk_unexpected_dimensions_k;
+    std::uintptr_t const addresses = (std::bit_cast<std::uintptr_t>(packed.data()) | ... |
+                                      (std::bit_cast<std::uintptr_t>(views.data()) | views.stride_bytes(0)));
+    return addresses & 15 ? nk_misaligned_k : nk_success_k;
+}
+
+/** The functions of the products bundle on @p stream 's device, which @p products loads there on
+ *  first use. */
+[[nodiscard]] static nk_status_t product_functions_(vram_nvidia_entries_kit_t::products_t& products,
+                                                    stream_t const& stream,
+                                                    std::span<cuda_function_handle_t const>& functions) noexcept {
+    cuda_api_t const& driver = stream.handle.api();
+    int const device = static_cast<int>(stream.ordinal);
+    auto const load = [&](util::cuda_module_t& module, std::span<cuda_function_handle_t> into) noexcept {
+        bytes_view_t const bundle {uform_products_nvidia_bundle_start, uform_products_nvidia_bundle_end};
+        return load_bundle_(driver, device, bundle, std::span {product_names_k}.first(bundled_products_k), module,
+                            into);
+    };
+    if (!driver || products.on(stream.ordinal, load, functions).failed()) return nk_device_code_mismatch_k;
+    return nk_success_k;
+}
+
+/** Launch product @p product of @p products on @p stream 's device over @p blocks blocks of
+ *  NumKong's Ampere tile; each argument is passed as the exact type of the kernel's parameter. */
+template <typename... argument_types_>
+[[nodiscard]] static nk_status_t launch_product_(vram_nvidia_entries_kit_t::products_t& products, product_t product,
+                                                 unsigned blocks, stream_t& stream,
+                                                 argument_types_... arguments) noexcept {
+    void* addresses[] = {static_cast<void*>(&arguments)...}; // vendor-boundary: the launch takes argument addresses
+    return in_context_(stream, [&](cuda_api_t const& driver, cuda_stream_handle_t native) {
+        std::span<cuda_function_handle_t const> functions;
+        if (product_functions_(products, stream, functions) != nk_success_k)
+            return util::cuda_error_no_binary_for_gpu_k;
+        util::cuda_launch_config_t config;
+        config.grid_x = blocks, config.block_x = product_threads_k, config.stream = native;
+        return driver.launch_kernel(&config, functions[std::size_t(product)], addresses, nullptr);
     });
 }
 
@@ -224,4 +315,114 @@ nk_status_t ue::vram_nvidia_entries_kit_t::rescale_tokens(f32r2_view_t products,
     if constexpr (!uf::encoder_dtype_compiled(uform_scalar_e4m3_k)) return nk_missing_kernel_k; // not in the bundle
     return launch_(kernel_t::rescale_tokens_k, stride_blocks_(values.extent(0) * values.extent(1)),
                    entries_block_threads_k, stream, products, token_scales, weight_descale, residual, values);
+}
+
+nk_status_t ue::vram_nvidia_entries_kit_t::load_products(products_t& products, stream_t const& stream) noexcept {
+    std::span<cuda_function_handle_t const> functions;
+    return product_functions_(products, stream, functions);
+}
+
+nk_status_t ue::vram_nvidia_entries_kit_t::swiglu_product_bf16(products_t& products, bf16r2_view_t a,
+                                                               util::b8r1_view_t packed, bf16r2_span_t silu_up,
+                                                               f32r2_span_t gate_up, stream_t& stream) noexcept {
+    std::size_t const tokens = a.extent(0), features = silu_up.extent(1);
+    if (silu_up.extent(0) != tokens || gate_up.extent(0) != tokens || gate_up.extent(1) != 2 * features ||
+        (2 * features) % product_tile_k != 0)
+        return nk_unexpected_dimensions_k;
+    if (tokens == 0 || features == 0) return nk_success_k;
+    if (nk_status_t const checked = product_operands_(packed, a, silu_up, gate_up); checked != nk_success_k)
+        return checked;
+    return launch_product_(products, product_t::swiglu_k, product_blocks_(tokens, 2 * features), stream, a, packed,
+                           silu_up, gate_up);
+}
+
+nk_status_t ue::vram_nvidia_entries_kit_t::residual_product_bf16(products_t& products, bf16r2_view_t a,
+                                                                 util::b8r1_view_t packed, f32r2_view_t residual,
+                                                                 f32r2_span_t output, stream_t& stream) noexcept {
+    std::size_t const tokens = a.extent(0), columns = output.extent(1);
+    if (output.extent(0) != tokens || residual.extent(0) != tokens || residual.extent(1) != columns ||
+        columns % product_tile_k != 0)
+        return nk_unexpected_dimensions_k;
+    if (tokens == 0 || columns == 0) return nk_success_k;
+    if (nk_status_t const checked = product_operands_(packed, a, residual, output); checked != nk_success_k)
+        return checked;
+    return launch_product_(products, product_t::residual_k, product_blocks_(tokens, columns), stream, a, packed,
+                           residual, output);
+}
+
+nk_status_t ue::vram_nvidia_entries_kit_t::qk_norm_rope_product_bf16(
+    products_t& products, bf16r2_view_t a, util::b8r1_view_t packed, f32r2_view_t temporal_angles,
+    f32r2_view_t height_angles, f32r2_view_t width_angles, i16r2_view_t coords, f32_t epsilon, bf16r2_span_t qkv,
+    f32r2_span_t inverse_rms, stream_t& stream) noexcept {
+    std::size_t const tokens = a.extent(0), heads = qkv.extent(1) / (3 * product_tile_k);
+    if (qkv.extent(0) != tokens || qkv.extent(1) != 3 * heads * product_tile_k || inverse_rms.extent(0) != tokens ||
+        inverse_rms.extent(1) != 2 * heads || coords.extent(0) < tokens || coords.extent(1) < 3)
+        return nk_unexpected_dimensions_k;
+    if (tokens == 0 || heads == 0) return nk_success_k;
+    if (nk_status_t const checked = product_operands_(packed, a, qkv); checked != nk_success_k) return checked;
+    return launch_product_(products, product_t::qk_norm_rope_k, product_blocks_(tokens, qkv.extent(1)), stream, a,
+                           packed, rope_grids_t {temporal_angles, height_angles, width_angles}, coords, epsilon, qkv,
+                           inverse_rms);
+}
+
+nk_status_t ue::vram_nvidia_entries_kit_t::swiglu_backward_product_bf16(products_t& products, bf16r2_view_t a,
+                                                                        util::b8r1_view_t packed, f32r2_view_t gate_up,
+                                                                        bf16r2_span_t gate_up_grad,
+                                                                        stream_t& stream) noexcept {
+    std::size_t const tokens = a.extent(0), features = gate_up.extent(1) / 2;
+    if (gate_up.extent(0) != tokens || gate_up_grad.extent(0) != tokens || gate_up_grad.extent(1) != 2 * features ||
+        features % product_tile_k != 0)
+        return nk_unexpected_dimensions_k;
+    if (tokens == 0 || features == 0) return nk_success_k;
+    if (nk_status_t const checked = product_operands_(packed, a, gate_up, gate_up_grad); checked != nk_success_k)
+        return checked;
+    return launch_product_(products, product_t::swiglu_backward_k, product_blocks_(tokens, features), stream, a, packed,
+                           gate_up, gate_up_grad);
+}
+
+nk_status_t ue::vram_nvidia_entries_kit_t::swiglu_product_e4m3(products_t& products, e4m3r2_view_t a,
+                                                               util::b8r1_view_t packed, f32r1_view_t token_scales,
+                                                               f32r1_view_t descale, bf16r2_span_t silu_up,
+                                                               stream_t& stream) noexcept {
+    if constexpr (!uf::encoder_dtype_compiled(uform_scalar_e4m3_k)) return nk_missing_kernel_k; // not in the bundle
+    std::size_t const tokens = a.extent(0), features = silu_up.extent(1);
+    if (silu_up.extent(0) != tokens || token_scales.extent(0) < tokens || descale.extent(0) != 1 ||
+        (2 * features) % product_tile_k != 0)
+        return nk_unexpected_dimensions_k;
+    if (tokens == 0 || features == 0) return nk_success_k;
+    if (nk_status_t const checked = product_operands_(packed, a, silu_up); checked != nk_success_k) return checked;
+    return launch_product_(products, product_t::swiglu_e4m3_k, product_blocks_(tokens, 2 * features), stream, a, packed,
+                           token_scales, descale, silu_up);
+}
+
+nk_status_t ue::vram_nvidia_entries_kit_t::residual_product_e4m3(products_t& products, e4m3r2_view_t a,
+                                                                 util::b8r1_view_t packed, f32r1_view_t token_scales,
+                                                                 f32r1_view_t descale, bf16r2_view_t residual,
+                                                                 bf16r2_span_t output, stream_t& stream) noexcept {
+    if constexpr (!uf::encoder_dtype_compiled(uform_scalar_e4m3_k)) return nk_missing_kernel_k; // not in the bundle
+    std::size_t const tokens = a.extent(0), columns = output.extent(1);
+    if (output.extent(0) != tokens || residual.extent(0) != tokens || residual.extent(1) != columns ||
+        token_scales.extent(0) < tokens || descale.extent(0) != 1 || columns % product_tile_k != 0)
+        return nk_unexpected_dimensions_k;
+    if (tokens == 0 || columns == 0) return nk_success_k;
+    if (nk_status_t const checked = product_operands_(packed, a, residual, output); checked != nk_success_k)
+        return checked;
+    return launch_product_(products, product_t::residual_e4m3_k, product_blocks_(tokens, columns), stream, a, packed,
+                           token_scales, descale, residual, output);
+}
+
+nk_status_t ue::vram_nvidia_entries_kit_t::qk_norm_rope_product_e4m3(
+    products_t& products, e4m3r2_view_t a, util::b8r1_view_t packed, f32r1_view_t token_scales, f32r1_view_t descale,
+    f32r2_view_t temporal_angles, f32r2_view_t height_angles, f32r2_view_t width_angles, i16r2_view_t coords,
+    f32_t epsilon, e4m3r2_span_t qkv, stream_t& stream) noexcept {
+    if constexpr (!uf::encoder_dtype_compiled(uform_scalar_e4m3_k)) return nk_missing_kernel_k; // not in the bundle
+    std::size_t const tokens = a.extent(0), heads = qkv.extent(1) / (3 * product_tile_k);
+    if (qkv.extent(0) != tokens || qkv.extent(1) != 3 * heads * product_tile_k || token_scales.extent(0) < tokens ||
+        descale.extent(0) != 1 || coords.extent(0) < tokens || coords.extent(1) < 3)
+        return nk_unexpected_dimensions_k;
+    if (tokens == 0 || heads == 0) return nk_success_k;
+    if (nk_status_t const checked = product_operands_(packed, a, qkv); checked != nk_success_k) return checked;
+    return launch_product_(products, product_t::qk_norm_rope_e4m3_k, product_blocks_(tokens, qkv.extent(1)), stream, a,
+                           packed, token_scales, descale, rope_grids_t {temporal_angles, height_angles, width_angles},
+                           coords, epsilon, qkv);
 }

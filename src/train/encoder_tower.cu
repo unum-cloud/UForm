@@ -1525,6 +1525,11 @@ util::expected<encoder_tower_e4m3_t> encoder_tower_bf16_t::quantize_weights(util
     if (st::failed(twin.blocks_.resize(config_.depth)))
         return result_t::fail(util::status_code_t::out_of_memory_k, "twin block table allocation failed ({})",
                               config_.depth);
+    if (numerics_.load_products)
+        if (util::expected_t loaded = util::numkong_result(numerics_.load_products(twin.products_kernels_, stream),
+                                                           "fused products load");
+            !loaded)
+            return result_t::fail(std::move(loaded));
     for (util::u32_t layer_index = 0; layer_index != config_.depth; ++layer_index) {
         auto [block, status] = blocks_[layer_index].quantize_weights(arena, stream);
         if (!status) return result_t::fail(std::move(status));
@@ -1696,7 +1701,7 @@ util::expected_t encoder_tower_e4m3_t::forward(multimodal_batch_on_gpu_t const& 
     for (util::u32_t layer_index = 0; layer_index != config_.depth; ++layer_index) {
         util::bf16r2_tensor_arena_t& layer_output = layer_index % 2 == 0 ? activations_a_ : activations_b_;
         staged = blocks_[layer_index].forward(layer_input, layer_output.span(), segment_offsets, segment_lengths,
-                                              angles_.view(), coords_.view(), stream);
+                                              angles_.view(), coords_.view(), products_kernels_, stream);
         if (!staged) return staged;
         layer_input = layer_output.view();
     }

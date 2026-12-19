@@ -20,7 +20,7 @@
  */
 #pragma once
 
-#include <cmath>   // `std::fmax`, `std::fabs`
+#include <cmath>   // `std::fmax`, `std::fabs`, `std::exp`, `std::isinf`
 #include <cstddef> // `std::size_t`
 
 #include "uform/encoder/multimodal_batch.hpp" // `modality_t`
@@ -85,6 +85,18 @@ constexpr void stage_frames_segment(samples_type_ samples, std::size_t source_fi
         std::size_t const row = cell / width;
         frames[target_first + row, sample] = scalars.narrow(samples[source_first + row, sample]);
     }
+}
+
+/** The gradients @p gate_grad and @p up_grad of @c SiLU(gate) · up from the gradient @p grad of the
+ *  product: infinite gates take SiLU's limits, and the gate gradient multiplies the small slope in
+ *  before the up, so neither overflows where the true gradient is finite. */
+constexpr void swiglu_gradients(f32_t grad, f32_t gate, f32_t up, f32_t& gate_grad, f32_t& up_grad) noexcept {
+    f32_t const sigmoid = 1.0f / (1.0f + std::exp(-gate));
+    bool const infinite = std::isinf(gate);
+    f32_t const silu = infinite ? (gate > 0 ? gate : -0.0f) : gate * sigmoid;
+    f32_t const slope = infinite ? (gate > 0 ? 1.0f : 0.0f) : sigmoid * (1.0f + gate * (1.0f - sigmoid));
+    gate_grad = grad * slope * up;
+    up_grad = grad * silu;
 }
 
 /** The angle of within-head pair @p pair for row @p token , from @p angles ' temporal, height and

@@ -238,6 +238,42 @@ static __global__ void transformer_qk_norm_backward_kernel_(util::bf16r2_span_t 
 }
 
 /**
+ *  @brief Unit RMSNorm backward of the fused QK-norm, in place on the rotated Q|K gradient:
+ *      @c (dy − y · mean(dy · y)) · (1/rms) over each head vector, @c y the normalized and rotated
+ *      Q|K the attention read and @c 1/rms the forward's.
+ *
+ *  The rotation keeps each head's dot products, so the inverse rotation may follow. __grid_size__
+ *  @c [⌈tokens · vectors · 32/block⌉,1,1] with one @b warp per head vector, the Q heads then the K
+ *  heads of each token; no dynamic shared memory.
+ */
+static __global__ void transformer_qk_norm_rotated_backward_kernel_(util::bf16r2_span_t grads,
+                                                                    util::bf16r2_view_t rotated,
+                                                                    util::f32r2_view_t inverse_rms) {
+    constexpr util::u32_t channels_per_lane_k = transformer_head_dim_k / util::warp_size_k;
+    std::size_t const tokens = grads.extent(0), vectors_per_token = inverse_rms.extent(1);
+    std::size_t const vector = (static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x) / util::warp_size_k;
+    unsigned const lane_index = threadIdx.x % util::warp_size_k;
+    if (vector >= tokens * vectors_per_token) return;
+    std::size_t const token = vector / vectors_per_token, head = vector % vectors_per_token;
+    util::u32_t const lane_channel = static_cast<util::u32_t>(head) * transformer_head_dim_k + lane_index;
+    util::f32_t values[channels_per_lane_k], value_grads[channels_per_lane_k];
+    util::f32_t projection_partial = 0.0f;
+    for (util::u32_t step = 0; step != channels_per_lane_k; ++step) {
+        util::u32_t const channel = lane_channel + step * util::warp_size_k;
+        values[step] = __bfloat162float(rotated[token, channel]);
+        value_grads[step] = __bfloat162float(grads[token, channel]);
+        projection_partial += value_grads[step] * values[step];
+    }
+    util::f32_t const inverse = inverse_rms[token, head];
+    util::f32_t const projection = util::warp_reduce_broadcast(projection_partial) /
+                                   static_cast<util::f32_t>(transformer_head_dim_k);
+    for (util::u32_t step = 0; step != channels_per_lane_k; ++step) {
+        util::u32_t const channel = lane_channel + step * util::warp_size_k;
+        grads[token, channel] = __float2bfloat16_rn((value_grads[step] - values[step] * projection) * inverse);
+    }
+}
+
+/**
  *  @brief The per-token cosine and sine rows NumKong's split-half RoPE reads: pair @b k of token
  *      @b t takes the axis angle its index selects, scaled by @p angle_sign , which @c -1 turns
  *      into the inverse rotation the backward applies to the post-RoPE gradients.
@@ -307,7 +343,7 @@ static __global__ void transformer_zero_gaps_kernel_(util::f32r2_span_t rows, ut
 /**
  *  @brief SwiGLU activation backward over the Float32 gate|up product, writing the packed
  *      @b [tokens,2·ffn] BFloat16 gate|up gradient: @c d_up = dy · SiLU(gate) and @c d_gate = dy ·
- *      up · σ(gate) · (1+gate · (1 − σ(gate))) .
+ *      σ(gate) · (1+gate · (1 − σ(gate))) · up , as @ref ue::swiglu_gradients takes them.
  *
  *  __grid_size__ @c [tokens,1,1] , one CTA per token whose threads stripe its features; no
  *  dynamic shared memory.
@@ -319,12 +355,27 @@ static __global__ void transformer_swiglu_backward_kernel_(util::f32r2_view_t ga
     for (util::u32_t feature = threadIdx.x; feature < ffn; feature += blockDim.x) {
         util::f32_t const gate = gate_up[token, feature];
         util::f32_t const up = gate_up[token, ffn + feature];
-        util::f32_t const grad = silu_up_grad[token, feature];
-        util::f32_t const sigmoid = 1.0f / (1.0f + std::exp(-gate));
-        util::f32_t const silu = gate * sigmoid;
-        gate_up_grad[token, feature] = __float2bfloat16_rn(grad * up * sigmoid * (1.0f + gate * (1.0f - sigmoid)));
-        gate_up_grad[token, ffn + feature] = __float2bfloat16_rn(grad * silu);
+        util::f32_t gate_grad = 0, up_grad = 0;
+        ue::swiglu_gradients(silu_up_grad[token, feature], gate, up, gate_grad, up_grad);
+        gate_up_grad[token, feature] = __float2bfloat16_rn(gate_grad);
+        gate_up_grad[token, ffn + feature] = __float2bfloat16_rn(up_grad);
     }
+}
+
+/**
+ *  @brief Copy @p source into @p target with the halves of every @p group_rows rows interleaved,
+ *      so the pairs a fused product's epilogue combines land in one thread.
+ *
+ *  Row @c 2k of a group takes row @c k of its first half, and row @c 2k+1 row @c k of its second.
+ *
+ *  __grid_size__ @c [rows,1,1] , threads stripe the row; no dynamic shared memory.
+ */
+static __global__ void transformer_interleave_rows_kernel_(util::bf16r2_view_t source, util::bf16r2_span_t target,
+                                                           util::u32_t group_rows) {
+    std::size_t const row = blockIdx.x, within = row % group_rows;
+    std::size_t const source_row = row - within + (within & 1u) * (group_rows / 2u) + within / 2u;
+    for (std::size_t column = threadIdx.x; column < source.extent(1); column += blockDim.x)
+        target[row, column] = source[source_row, column];
 }
 
 /**
@@ -480,7 +531,10 @@ util::expected<transformer_scratch_t> transformer_scratch_t::make(
     transformer_scratch_t scratch;
     std::size_t const heads = hidden / transformer_head_dim_k;
     bool const scratch_allocated =
-        util::allocate_uninitialized(scratch.products, {tokens * ffn}, f32_alloc) &&
+        util::allocate_uninitialized(
+            scratch.products,
+            {tokens * (numerics.swiglu_product_bf16 && numerics.swiglu_backward_product_bf16 ? hidden : ffn)},
+            f32_alloc) &&
         util::allocate_uninitialized(scratch.residual_grad, {tokens, hidden}, f32_alloc) &&
         util::allocate_uninitialized(scratch.narrowed_grad, {tokens * widest}, bf16_alloc) &&
         util::allocate_uninitialized(scratch.transposed_grad, {widest * padded_tokens}, bf16_alloc) &&
@@ -492,7 +546,9 @@ util::expected<transformer_scratch_t> transformer_scratch_t::make(
         util::allocate_uninitialized(scratch.packed_input, {packed_bytes}, b8_alloc) &&
         (util::allocate_uninitialized(scratch.product_workspace, {workspace_bytes}, b8_alloc) ||
          workspace_bytes == 0) &&
-        util::allocate_uninitialized(scratch.qkv_products, {tokens, 3 * hidden}, f32_alloc) &&
+        (numerics.qk_norm_rope_product_bf16
+             ? util::allocate_uninitialized(scratch.inverse_rms, {tokens, 2 * heads}, f32_alloc)
+             : util::allocate_uninitialized(scratch.qkv_products, {tokens, 3 * hidden}, f32_alloc)) &&
         util::allocate_uninitialized(scratch.attn_residual, {tokens, hidden}, f32_alloc) &&
         util::allocate_uninitialized(scratch.gate_up_products, {tokens, 2 * ffn}, f32_alloc) &&
         util::allocate_uninitialized(scratch.attention_products, {tokens, hidden}, f32_alloc) &&
@@ -505,6 +561,11 @@ util::expected<transformer_scratch_t> transformer_scratch_t::make(
     if (!scratch_allocated)
         return result_t::fail(util::status_code_t::out_of_memory_k, "scratch allocation failed (arena_used={})",
                               arena.used());
+    if (numerics.load_products)
+        if (util::expected_t loaded = util::numkong_result(numerics.load_products(scratch.products_kernels, stream),
+                                                           "fused products load");
+            !loaded)
+            return result_t::fail(std::move(loaded));
     return result_t {std::move(scratch)};
 }
 
@@ -604,7 +665,9 @@ util::expected_t transformer_block_bf16_t::forward(util::f32r2_view_t input, uti
     // `tokens <= max_tokens` check above guarantees every one of these succeeds.
 
     bool const resized = nk::succeeded(input_stash_.resize({tokens, hidden})) &&
-                         nk::succeeded(scratch_->qkv_products.resize({tokens, 3 * hidden})) &&
+                         nk::succeeded(numerics_.qk_norm_rope_product_bf16
+                                           ? scratch_->inverse_rms.resize({tokens, 2 * heads})
+                                           : scratch_->qkv_products.resize({tokens, 3 * hidden})) &&
                          nk::succeeded(scratch_->attn_residual.resize({tokens, hidden})) &&
                          nk::succeeded(scratch_->gate_up_products.resize({tokens, 2 * ffn})) &&
                          nk::succeeded(scratch_->normalized.resize({tokens, hidden})) &&
@@ -630,9 +693,7 @@ util::expected_t transformer_block_bf16_t::forward(util::f32r2_view_t input, uti
     util::f32_t const epsilon = config_.rms_eps;
     util::f32_t* const pre_scale = widened_norm_scales_.data();
     util::f32_t* const post_scale = pre_scale + hidden;
-    std::size_t const qkv_stride = 3 * hidden * sizeof(util::f32_t),
-                      qkv_narrow_stride = 3 * hidden * sizeof(util::bf16_t);
-    util::bf16r2_span_t const packed_qkv = scratch_->qkv.span();
+    std::size_t const qkv_narrow_stride = 3 * hidden * sizeof(util::bf16_t);
 
     // The norms read Float32 γ, widened from the trained BFloat16 scales every step.
     util::expected_t staged = util::numkong_result(
@@ -651,27 +712,7 @@ util::expected_t transformer_block_bf16_t::forward(util::f32r2_view_t input, uti
                 hidden, hidden * sizeof(util::f32_t), hidden * sizeof(util::bf16_t), epsilon,
                 util::numkong_stream(stream)),
             "pre-attention norm");
-    if (staged)
-        staged = util::multiply_bf16(scratch_->normalized.view(), packed_weights_[product_qkv_k].view(),
-                                     scratch_->qkv_products.span(), scratch_->product_workspace.span(), numerics_,
-                                     stream);
-    // `nk_cast` has no row stride, so narrowing V narrows whole rows; the QK-norm then overwrites the Q|K slices.
-    if (staged)
-        staged = util::numkong_result(numerics_.cast(scratch_->qkv_products.data(), nk_f32_k, packed_qkv.data(),
-                                                     nk_bf16_k, tokens * 3 * hidden, util::numkong_stream(stream)),
-                                      "QKV narrowing");
-    if (staged)
-        staged = util::numkong_result(
-            numerics_.rmscast_bf16(scratch_->qkv_products.data(), NUMKONG_NULL,
-                                   nk::as_writable_values<nk_bf16_t>(nk::as_writable_bytes(packed_qkv)).data(), tokens,
-                                   2 * heads, transformer_head_dim_k, qkv_stride, qkv_narrow_stride, epsilon,
-                                   util::numkong_stream(stream)),
-            "QK-norm");
-    // The rotary rows reuse the storage of the SwiGLU products, which the MLP below writes only
-    // after the rotation read them.
-    if (staged)
-        staged = transformer_rotate_(packed_qkv, scratch_->products.span(), angles, coords, heads, 1.0f, numerics_,
-                                     stream);
+    if (staged) staged = project_qkv_(angles, coords, stream);
 
     // Attention over the segments, stashing its Float32 output and log-sum-exp for the backward.
     if (staged) staged = pack_keys_values_(segment_offsets, segment_lengths, stream);
@@ -697,12 +738,8 @@ util::expected_t transformer_block_bf16_t::forward(util::f32r2_view_t input, uti
 
     // Out-projection, the residual into the Float32 stream, and the post-attention
     // norm narrowing it.
-    staged = util::multiply_bf16(scratch_->attn_output.view(), packed_weights_[product_out_k].view(),
-                                 scratch_->attn_residual.span(), scratch_->product_workspace.span(), numerics_, stream);
-    if (staged)
-        staged = util::numkong_result(numerics_.sum_f32(scratch_->attn_residual.data(), input.data(), tokens * hidden,
-                                                        scratch_->attn_residual.data(), util::numkong_stream(stream)),
-                                      "attention residual");
+    staged = project_residual_(scratch_->attn_output.view(), product_out_k, input, scratch_->attn_residual.span(),
+                               stream);
     if (staged)
         staged = util::numkong_result(
             numerics_.rmscast_bf16(
@@ -712,12 +749,46 @@ util::expected_t transformer_block_bf16_t::forward(util::f32r2_view_t input, uti
                 util::numkong_stream(stream)),
             "post-attention norm");
 
-    // SwiGLU MLP: fused gate/up product, SiLU·up in Float32 narrowed by a cast,
-    // down product, residual.
+    // SwiGLU MLP, then the down product adding the residual.
+    if (staged) staged = swiglu_(stream);
     if (staged)
-        staged = util::multiply_bf16(scratch_->mlp_normalized.view(), packed_weights_[product_gate_up_k].view(),
-                                     scratch_->gate_up_products.span(), scratch_->product_workspace.span(), numerics_,
-                                     stream);
+        staged = project_residual_(scratch_->silu_up.view(), product_down_k, scratch_->attn_residual.view(), output,
+                                   stream);
+    return staged;
+}
+
+util::expected_t transformer_block_bf16_t::project_residual_(util::bf16r2_view_t a, std::size_t product,
+                                                             util::f32r2_view_t residual, util::f32r2_span_t output,
+                                                             util::executor_stream_t& stream) noexcept {
+    if (numerics_.residual_product_bf16)
+        return util::numkong_result(
+            numerics_.residual_product_bf16(scratch_->products_kernels, nk::as_values<nk_bf16_t>(nk::as_bytes(a)),
+                                            packed_weights_[product].view(), residual, output, stream),
+            "residual product");
+    util::expected_t staged = util::multiply_bf16(a, packed_weights_[product].view(), output,
+                                                  scratch_->product_workspace.span(), numerics_, stream);
+    if (staged)
+        staged = util::numkong_result(
+            numerics_.sum_f32(output.data(), residual.data(), output.extent(0) * output.extent(1), output.data(),
+                              util::numkong_stream(stream)),
+            "residual");
+    return staged;
+}
+
+util::expected_t transformer_block_bf16_t::swiglu_(util::executor_stream_t& stream) noexcept {
+    std::size_t const tokens = scratch_->mlp_normalized.extent(0), ffn = scratch_->silu_up.extent(1);
+    if (numerics_.swiglu_product_bf16)
+        return util::numkong_result(
+            numerics_.swiglu_product_bf16(
+                scratch_->products_kernels, nk::as_values<nk_bf16_t>(nk::as_bytes(scratch_->mlp_normalized.view())),
+                packed_weights_[product_gate_up_k].view(),
+                nk::as_writable_values<nk_bf16_t>(nk::as_writable_bytes(scratch_->silu_up.span())),
+                scratch_->gate_up_products.span(), stream),
+            "SwiGLU product");
+    // The gate/up product, SiLU of the gate times the up in Float32, and the cast narrowing it.
+    util::expected_t staged = util::multiply_bf16(
+        scratch_->mlp_normalized.view(), packed_weights_[product_gate_up_k].view(), scratch_->gate_up_products.span(),
+        scratch_->product_workspace.span(), numerics_, stream);
     util::f32_t const* const gate = scratch_->gate_up_products.data();
     std::size_t const gate_up_stride = 2 * ffn * sizeof(util::f32_t);
     if (staged)
@@ -729,13 +800,95 @@ util::expected_t transformer_block_bf16_t::forward(util::f32r2_view_t input, uti
         staged = util::numkong_result(numerics_.cast(scratch_->products.data(), nk_f32_k, scratch_->silu_up.data(),
                                                      nk_bf16_k, tokens * ffn, util::numkong_stream(stream)),
                                       "SwiGLU narrowing");
+    return staged;
+}
+
+util::expected_t transformer_block_bf16_t::project_qkv_(rope_angles_view_t angles, util::i16r2_view_t coords,
+                                                        util::executor_stream_t& stream) noexcept {
+    std::size_t const tokens = scratch_->normalized.extent(0), hidden = config_.hidden;
+    util::u32_t const heads = config_.hidden / transformer_head_dim_k;
+    util::bf16r2_span_t const packed_qkv = scratch_->qkv.span();
+    if (numerics_.qk_norm_rope_product_bf16)
+        return util::numkong_result(
+            numerics_.qk_norm_rope_product_bf16(
+                scratch_->products_kernels, nk::as_values<nk_bf16_t>(nk::as_bytes(scratch_->normalized.view())),
+                packed_weights_[product_qkv_k].view(), angles.temporal, angles.height, angles.width, coords,
+                config_.rms_eps, nk::as_writable_values<nk_bf16_t>(nk::as_writable_bytes(packed_qkv)),
+                scratch_->inverse_rms.span(), stream),
+            "QK-norm product");
+    std::size_t const qkv_stride = 3 * hidden * sizeof(util::f32_t),
+                      qkv_narrow_stride = 3 * hidden * sizeof(util::bf16_t);
+    util::expected_t staged = util::multiply_bf16(scratch_->normalized.view(), packed_weights_[product_qkv_k].view(),
+                                                  scratch_->qkv_products.span(), scratch_->product_workspace.span(),
+                                                  numerics_, stream);
+    // `nk_cast` has no row stride, so narrowing V narrows whole rows; the QK-norm then overwrites
+    // the Q|K slices.
     if (staged)
-        staged = util::multiply_bf16(scratch_->silu_up.view(), packed_weights_[product_down_k].view(), output,
-                                     scratch_->product_workspace.span(), numerics_, stream);
+        staged = util::numkong_result(numerics_.cast(scratch_->qkv_products.data(), nk_f32_k, packed_qkv.data(),
+                                                     nk_bf16_k, tokens * 3 * hidden, util::numkong_stream(stream)),
+                                      "QKV narrowing");
     if (staged)
-        staged = util::numkong_result(numerics_.sum_f32(output.data(), scratch_->attn_residual.data(), tokens * hidden,
-                                                        output.data(), util::numkong_stream(stream)),
-                                      "MLP residual");
+        staged = util::numkong_result(
+            numerics_.rmscast_bf16(scratch_->qkv_products.data(), NUMKONG_NULL,
+                                   nk::as_writable_values<nk_bf16_t>(nk::as_writable_bytes(packed_qkv)).data(), tokens,
+                                   2 * heads, transformer_head_dim_k, qkv_stride, qkv_narrow_stride, config_.rms_eps,
+                                   util::numkong_stream(stream)),
+            "QK-norm");
+    // The rotary rows reuse the storage of the SwiGLU products, which the MLP writes only after the
+    // rotation read them.
+    if (staged)
+        staged = transformer_rotate_(packed_qkv, scratch_->products.span(), angles, coords, heads, 1.0f, numerics_,
+                                     stream);
+    return staged;
+}
+
+util::expected_t transformer_block_bf16_t::swiglu_backward_(util::bf16r2_view_t output_grad,
+                                                            util::executor_stream_t& stream) noexcept {
+    std::size_t const tokens = output_grad.extent(0), ffn = scratch_->silu_up.extent(1);
+    util::bf16r2_span_t const gate_up_grad {scratch_->narrowed_grad.data(), tokens, 2 * ffn};
+    if (numerics_.swiglu_backward_product_bf16)
+        return util::numkong_result(
+            numerics_.swiglu_backward_product_bf16(
+                scratch_->products_kernels, nk::as_values<nk_bf16_t>(nk::as_bytes(output_grad)),
+                packed_weights_transposed_[product_down_k].view(), scratch_->gate_up_products.view(),
+                nk::as_writable_values<nk_bf16_t>(nk::as_writable_bytes(gate_up_grad)), stream),
+            "SwiGLU backward product");
+    util::f32r2_span_t const silu_up_grad {scratch_->products.data(), tokens, ffn};
+    util::expected_t staged = util::multiply_bf16(output_grad, packed_weights_transposed_[product_down_k].view(),
+                                                  silu_up_grad, scratch_->product_workspace.span(), numerics_, stream);
+    if (staged)
+        staged = util::launch_kernel(
+            &transformer_swiglu_backward_kernel_, dim3 {static_cast<util::u32_t>(tokens), 1u, 1u},
+            dim3 {util::kernel_block_size_default_k, 1u, 1u}, stream, scratch_->gate_up_products.view(),
+            util::f32r2_view_t {silu_up_grad}, gate_up_grad);
+    return staged;
+}
+
+util::expected_t transformer_block_bf16_t::qk_norm_backward_(rope_angles_view_t angles, util::i16r2_view_t coords,
+                                                             util::executor_stream_t& stream) noexcept {
+    std::size_t const tokens = scratch_->packed_qkv.extent(0);
+    util::u32_t const heads = config_.hidden / transformer_head_dim_k;
+    dim3 const vector_grid {static_cast<util::u32_t>(util::divide_round_up(2 * tokens * heads * util::warp_size_k,
+                                                                           util::kernel_block_size_default_k)),
+                            1u, 1u};
+    dim3 const block_shape {util::kernel_block_size_default_k, 1u, 1u};
+    // The attention backward has read its output gradient out of the products, so they hold
+    // the rotary rows.
+    if (numerics_.qk_norm_rope_product_bf16) {
+        util::expected_t staged = util::launch_kernel(&transformer_qk_norm_rotated_backward_kernel_, vector_grid,
+                                                      block_shape, stream, scratch_->packed_qkv.span(),
+                                                      scratch_->qkv.view(), scratch_->inverse_rms.view());
+        if (staged)
+            staged = transformer_rotate_(scratch_->packed_qkv.span(), scratch_->products.span(), angles, coords, heads,
+                                         -1.0f, numerics_, stream);
+        return staged;
+    }
+    util::expected_t staged = transformer_rotate_(scratch_->packed_qkv.span(), scratch_->products.span(), angles,
+                                                  coords, heads, -1.0f, numerics_, stream);
+    if (staged)
+        staged = util::launch_kernel(&transformer_qk_norm_backward_kernel_, vector_grid, block_shape, stream,
+                                     scratch_->packed_qkv.span(), scratch_->qkv_products.view(), 2u * heads,
+                                     config_.rms_eps);
     return staged;
 }
 
@@ -773,7 +926,6 @@ util::expected_t transformer_block_bf16_t::backward(util::f32r2_view_t output_gr
     util::f32r2_span_t const scale_grad_partials {scratch.qkv_grad.data(), bands, hidden}; // dead outside the attention
     util::bf16r2_span_t const hidden_narrowed {scratch.narrowed_grad.data(), tokens, hidden};
     util::bf16r2_span_t const gate_up_grad {scratch.narrowed_grad.data(), tokens, 2 * ffn};
-    util::f32r2_span_t const silu_up_grad {scratch.products.data(), tokens, ffn};
     util::f32r2_span_t const hidden_products {scratch.products.data(), tokens, hidden};
     auto weight_gradient = [&](util::bf16r2_view_t product_grad, util::bf16r2_view_t product_input,
                                util::bf16r2_span_t weight_grad) noexcept {
@@ -782,22 +934,15 @@ util::expected_t transformer_block_bf16_t::backward(util::f32r2_view_t output_gr
                                           scratch.product_workspace.span(), numerics_, stream);
     };
 
-    // MLP backward: the output gradient narrows into the A operand of
-    // both down-projection gradients.
+    // MLP backward: the output gradient narrows into the A operand of both down-projection
+    // gradients, in the Q|K|V gradient's storage, which the attention backward alone writes.
+    util::bf16r2_span_t const output_grad_narrowed {scratch.packed_qkv.data(), tokens, hidden};
     util::expected_t staged = util::numkong_result(
-        numerics_.cast(output_grad.data(), nk_f32_k, hidden_narrowed.data(), nk_bf16_k, tokens * hidden,
+        numerics_.cast(output_grad.data(), nk_f32_k, output_grad_narrowed.data(), nk_bf16_k, tokens * hidden,
                        util::numkong_stream(stream)),
         "output gradient narrowing");
-    if (staged)
-        staged = util::multiply_bf16(hidden_narrowed, packed_weights_transposed_[product_down_k].view(), silu_up_grad,
-                                     scratch.product_workspace.span(), numerics_, stream);
-    if (staged) staged = weight_gradient(hidden_narrowed, scratch_->silu_up.view(), down_weight_grad_.span());
-    // The gate/up gradient overwrites the narrowed output gradient both
-    // down-projection products consumed.
-    if (staged)
-        staged = util::launch_kernel(
-            &transformer_swiglu_backward_kernel_, dim3 {static_cast<util::u32_t>(tokens), 1u, 1u}, block_shape, stream,
-            scratch_->gate_up_products.view(), util::f32r2_view_t {silu_up_grad}, gate_up_grad);
+    if (staged) staged = weight_gradient(output_grad_narrowed, scratch_->silu_up.view(), down_weight_grad_.span());
+    if (staged) staged = swiglu_backward_(output_grad_narrowed, stream);
     if (staged)
         staged = util::multiply_bf16(gate_up_grad, packed_weights_transposed_[product_gate_up_k].view(),
                                      hidden_products, scratch.product_workspace.span(), numerics_, stream);
@@ -849,17 +994,7 @@ util::expected_t transformer_block_bf16_t::backward(util::f32r2_view_t output_gr
                                                      tokens * 3 * hidden, util::numkong_stream(stream)),
                                       "attention gradient narrowing");
     if (!staged) return staged;
-    std::size_t const head_vectors = tokens * heads;
-    dim3 const vector_grid {static_cast<util::u32_t>(util::divide_round_up(2 * head_vectors * util::warp_size_k,
-                                                                           util::kernel_block_size_default_k)),
-                            1u, 1u};
-    // The attention backward has read its output gradient out of the products, so they hold
-    // the rotary rows.
-    staged = transformer_rotate_(scratch.packed_qkv.span(), scratch.products.span(), angles, coords, heads, -1.0f,
-                                 numerics_, stream);
-    if (staged)
-        staged = util::launch_kernel(&transformer_qk_norm_backward_kernel_, vector_grid, block_shape, stream,
-                                     scratch.packed_qkv.span(), scratch_->qkv_products.view(), 2u * heads, epsilon);
+    staged = qk_norm_backward_(angles, coords, stream);
 
     // QKV projection backward, then the pre-attention norm backward adding
     // the residual-stream gradient.
@@ -880,12 +1015,28 @@ util::expected_t transformer_block_bf16_t::backward(util::f32r2_view_t output_gr
 
 util::expected_t transformer_block_bf16_t::pack_weights(util::executor_stream_t& stream) noexcept {
     util::bf16r2_tensor_arena_t const* const weights[] = {&qkv_weight_, &out_weight_, &gate_up_weight_, &down_weight_};
-    for (std::size_t product = 0; product != 4; ++product)
-        if (util::expected_t packed = util::pack_weight_bf16(weights[product]->view(), packed_weights_[product].span(),
-                                                             packed_weights_transposed_[product].span(), numerics_,
-                                                             stream);
-            !packed)
-            return packed;
+    // The rows whose halves a fused product reads interleaved, or zero for rows read in order.
+    util::u32_t const interleaved_rows[] = {
+        numerics_.qk_norm_rope_product_bf16 ? transformer_head_dim_k : 0u, 0u,
+        numerics_.swiglu_product_bf16 ? static_cast<util::u32_t>(gate_up_weight_.extent(0)) : 0u, 0u};
+    for (std::size_t product = 0; product != 4; ++product) {
+        util::bf16r2_view_t const weight = weights[product]->view();
+        util::expected_t staged = util::pack_transposed_bf16(weight, packed_weights_transposed_[product].span(),
+                                                             numerics_, stream);
+        // Interleaved in the weight gradients' product scratch, which the backward alone reads.
+        util::bf16r2_span_t const interleaved {
+            nk::as_writable_values<util::bf16_t>(nk::as_writable_bytes(scratch_->weight_grad_products.span())).data(),
+            weight.extent(0), weight.extent(1)};
+        if (staged && interleaved_rows[product])
+            staged = util::launch_kernel(&transformer_interleave_rows_kernel_,
+                                         dim3 {static_cast<util::u32_t>(weight.extent(0)), 1u, 1u},
+                                         dim3 {util::kernel_block_size_default_k, 1u, 1u}, stream, weight, interleaved,
+                                         interleaved_rows[product]);
+        if (staged)
+            staged = util::pack_bf16(interleaved_rows[product] ? util::bf16r2_view_t {interleaved} : weight,
+                                     packed_weights_[product].span(), numerics_, stream);
+        if (!staged) return staged;
+    }
     return {};
 }
 
@@ -907,6 +1058,7 @@ util::expected_t transformer_block_e4m3_t::forward(util::bf16r2_view_t input, ut
                                                    util::u32r1_view_t segment_offsets,
                                                    util::u32r1_view_t segment_lengths, rope_angles_view_t angles,
                                                    util::i16r2_view_t coords,
+                                                   util::kernel_tables<util::cuda_module_t>& products,
                                                    util::executor_stream_t& stream) noexcept {
     std::size_t const tokens = input.extent(0);
     util::u32_t const hidden = config_.hidden;
@@ -921,12 +1073,15 @@ util::expected_t transformer_block_e4m3_t::forward(util::bf16r2_view_t input, ut
     // No backward reads any of these, but each still needs its live extent set before `.span()` /
     // `.view()` reflects this step's token count rather than the baked `max_tokens` capacity.
 
-    bool const resized =
-        nk::succeeded(normalized_.resize({tokens, hidden})) && nk::succeeded(qkv_.resize({tokens, 3 * hidden})) &&
-        nk::succeeded(attn_residual_.resize({tokens, hidden})) && nk::succeeded(gate_up_.resize({tokens, 2 * ffn})) &&
-        nk::succeeded(silu_up_.resize({tokens, ffn})) && nk::succeeded(normalized_e4m3_.resize({tokens, hidden})) &&
-        nk::succeeded(qkv_e4m3_.resize({tokens, 3 * hidden})) &&
-        nk::succeeded(attn_output_e4m3_.resize({tokens, hidden})) && nk::succeeded(silu_up_e4m3_.resize({tokens, ffn}));
+    bool const resized = nk::succeeded(normalized_.resize({tokens, hidden})) &&
+                         (numerics_.qk_norm_rope_product_e4m3 || nk::succeeded(qkv_.resize({tokens, 3 * hidden}))) &&
+                         nk::succeeded(attn_residual_.resize({tokens, hidden})) &&
+                         (numerics_.swiglu_product_e4m3 || nk::succeeded(gate_up_.resize({tokens, 2 * ffn}))) &&
+                         nk::succeeded(silu_up_.resize({tokens, ffn})) &&
+                         nk::succeeded(normalized_e4m3_.resize({tokens, hidden})) &&
+                         nk::succeeded(qkv_e4m3_.resize({tokens, 3 * hidden})) &&
+                         nk::succeeded(attn_output_e4m3_.resize({tokens, hidden})) &&
+                         nk::succeeded(silu_up_e4m3_.resize({tokens, ffn}));
     if (!resized)
         return util::expected_t::fail(util::status_code_t::unsupported_k,
                                       "activation stashes cannot hold {} tokens (baked {})", tokens,
@@ -954,25 +1109,39 @@ util::expected_t transformer_block_e4m3_t::forward(util::bf16r2_view_t input, ut
         launched = util::launch_kernel(&transformer_token_quantize_kernel_<util::bf16_t>, token_grid, block_shape,
                                        stream, normalized_.view(), normalized_e4m3_.span(), token_scales_.span());
     if (!launched) return launched;
-    launched = project_(product_qkv_k, normalized_e4m3_.view(), token_scales_view, {}, qkv_.span(), stream);
-    if (!launched) return launched;
-    // Unit QK-norm of every Q and K head vector, adjacent in each token's row, then M-RoPE.
-    launched = normalize(qkv_.view(), {}, qkv_.span(), 2 * heads, transformer_head_dim_k);
-    if (!launched) return launched;
-    // The QKV product's scale fold has read the Float32 products, so they hold the rotary rows
-    // until the attention.
-    launched = transformer_rotate_(qkv_.span(), products_.span().flatten<1>(), angles, coords, heads, 1.0f, numerics_,
-                                   stream);
-    if (!launched) return launched;
-
     // QK-norm leaves Q and K at unit RMS per head and V stays well inside E4M3's range, so all
     // three cast unscaled. The gaps between segments ride along as extra query rows of the segment
     // before; nothing reads them.
+    if (numerics_.qk_norm_rope_product_e4m3) {
+        util::f32r1_view_t const weight_descale {weight_descales_.data() + product_qkv_k, 1};
+        launched = util::numkong_result(
+            numerics_.qk_norm_rope_product_e4m3(
+                products, nk::as_values<nk_e4m3_t>(nk::as_bytes(normalized_e4m3_.view())),
+                packed_weights_[product_qkv_k].view(), token_scales_view, weight_descale, angles.temporal,
+                angles.height, angles.width, coords, config_.rms_eps,
+                nk::as_writable_values<nk_e4m3_t>(nk::as_writable_bytes(qkv_e4m3_.span())), stream),
+            "QK-norm product");
+        if (!launched) return launched;
+    }
+    else {
+        launched = project_(product_qkv_k, normalized_e4m3_.view(), token_scales_view, {}, qkv_.span(), products,
+                            stream);
+        if (!launched) return launched;
+        // Unit QK-norm of every Q and K head vector, adjacent in each token's row, then M-RoPE.
+        launched = normalize(qkv_.view(), {}, qkv_.span(), 2 * heads, transformer_head_dim_k);
+        if (!launched) return launched;
+        // The QKV product's scale fold has read the Float32 products, so they hold the rotary rows
+        // until the attention.
+        launched = transformer_rotate_(qkv_.span(), products_.span().flatten<1>(), angles, coords, heads, 1.0f,
+                                       numerics_, stream);
+        if (!launched) return launched;
+        if (nk_status_t const status = numerics_.cast(qkv_.data(), nk_bf16_k, qkv_e4m3_.data(), nk_e4m3_k,
+                                                      tokens * 3 * hidden, util::numkong_stream(stream));
+            status != nk_success_k)
+            return util::expected_t::fail(util::status_code_t::device_k, "Q/K/V cast failed: {}",
+                                          nk_status_name(status));
+    }
     std::size_t const segments = segment_lengths.extent(0);
-    if (nk_status_t const status = numerics_.cast(qkv_.data(), nk_bf16_k, qkv_e4m3_.data(), nk_e4m3_k,
-                                                  tokens * 3 * hidden, util::numkong_stream(stream));
-        status != nk_success_k)
-        return util::expected_t::fail(util::status_code_t::device_k, "Q/K/V cast failed: {}", nk_status_name(status));
     if (nk::failed(products_.resize({tokens, hidden})))
         return util::expected_t::fail(util::status_code_t::unsupported_k, "attention scratch cannot hold [{}x{}]",
                                       tokens, hidden);
@@ -998,7 +1167,7 @@ util::expected_t transformer_block_e4m3_t::forward(util::bf16r2_view_t input, ut
                                    products_.view(), attn_output_e4m3_.span(), token_scales_.span());
     if (launched)
         launched = project_(product_out_k, attn_output_e4m3_.view(), token_scales_view, input, attn_residual_.span(),
-                            stream);
+                            products, stream);
     if (launched)
         launched = normalize(attn_residual_.view(), std::span<util::f32_t const> {post_norm_scale_.data(), hidden},
                              normalized_.span(), 1, hidden);
@@ -1006,26 +1175,50 @@ util::expected_t transformer_block_e4m3_t::forward(util::bf16r2_view_t input, ut
         launched = util::launch_kernel(&transformer_token_quantize_kernel_<util::bf16_t>, token_grid, block_shape,
                                        stream, normalized_.view(), normalized_e4m3_.span(), token_scales_.span());
     if (!launched) return launched;
-    launched = project_(product_gate_up_k, normalized_e4m3_.view(), token_scales_view, {}, gate_up_.span(), stream);
-    if (!launched) return launched;
-    nk_bf16_t const* const gate_up = nk::as_values<nk_bf16_t>(nk::as_bytes(gate_up_.view())).data();
-    if (nk_status_t const status = numerics_.swiglu_bf16(
-            gate_up, gate_up + ffn, nk::as_writable_values<nk_bf16_t>(nk::as_writable_bytes(silu_up_.span())).data(),
-            tokens, ffn, 2 * ffn * sizeof(util::bf16_t), 2 * ffn * sizeof(util::bf16_t), ffn * sizeof(util::bf16_t),
-            1.0f, 1.0f, util::numkong_stream(stream));
-        status != nk_success_k)
-        return util::expected_t::fail(util::status_code_t::device_k, "SwiGLU failed: {}", nk_status_name(status));
+    if (numerics_.swiglu_product_e4m3) {
+        util::f32r1_view_t const weight_descale {weight_descales_.data() + product_gate_up_k, 1};
+        launched = util::numkong_result(
+            numerics_.swiglu_product_e4m3(products, nk::as_values<nk_e4m3_t>(nk::as_bytes(normalized_e4m3_.view())),
+                                          packed_weights_[product_gate_up_k].view(), token_scales_view, weight_descale,
+                                          nk::as_writable_values<nk_bf16_t>(nk::as_writable_bytes(silu_up_.span())),
+                                          stream),
+            "SwiGLU product");
+        if (!launched) return launched;
+    }
+    else {
+        launched = project_(product_gate_up_k, normalized_e4m3_.view(), token_scales_view, {}, gate_up_.span(),
+                            products, stream);
+        if (!launched) return launched;
+        nk_bf16_t const* const gate_up = nk::as_values<nk_bf16_t>(nk::as_bytes(gate_up_.view())).data();
+        if (nk_status_t const status = numerics_.swiglu_bf16(
+                gate_up, gate_up + ffn,
+                nk::as_writable_values<nk_bf16_t>(nk::as_writable_bytes(silu_up_.span())).data(), tokens, ffn,
+                2 * ffn * sizeof(util::bf16_t), 2 * ffn * sizeof(util::bf16_t), ffn * sizeof(util::bf16_t), 1.0f, 1.0f,
+                util::numkong_stream(stream));
+            status != nk_success_k)
+            return util::expected_t::fail(util::status_code_t::device_k, "SwiGLU failed: {}", nk_status_name(status));
+    }
     if (launched)
         launched = util::launch_kernel(&transformer_token_quantize_kernel_<util::bf16_t>, token_grid, block_shape,
                                        stream, silu_up_.view(), silu_up_e4m3_.span(), token_scales_.span());
     if (!launched) return launched;
-    return project_(product_down_k, silu_up_e4m3_.view(), token_scales_view, attn_residual_.view(), output, stream);
+    return project_(product_down_k, silu_up_e4m3_.view(), token_scales_view, attn_residual_.view(), output, products,
+                    stream);
 }
 
 util::expected_t transformer_block_e4m3_t::project_(std::size_t product, util::e4m3r2_view_t activations,
                                                     util::f32r1_view_t token_scales, util::bf16r2_view_t residual,
                                                     util::bf16r2_span_t values,
+                                                    util::kernel_tables<util::cuda_module_t>& products,
                                                     util::executor_stream_t& stream) noexcept {
+    util::f32r1_view_t const weight_descale {weight_descales_.data() + product, 1};
+    if (numerics_.residual_product_e4m3 && !residual.empty())
+        return util::numkong_result(
+            numerics_.residual_product_e4m3(products, nk::as_values<nk_e4m3_t>(nk::as_bytes(activations)),
+                                            packed_weights_[product].view(), token_scales, weight_descale,
+                                            nk::as_values<nk_bf16_t>(nk::as_bytes(residual)),
+                                            nk::as_writable_values<nk_bf16_t>(nk::as_writable_bytes(values)), stream),
+            "residual product");
     std::size_t const tokens = activations.extent(0), depth = activations.extent(1), width = values.extent(1);
     if (nk::failed(products_.resize({tokens, width})))
         return util::expected_t::fail(util::status_code_t::unsupported_k, "product scratch cannot hold [{}x{}]", tokens,
@@ -1037,7 +1230,6 @@ util::expected_t transformer_block_e4m3_t::project_(std::size_t product, util::e
     if (status != nk_success_k)
         return util::expected_t::fail(util::status_code_t::device_k, "E4M3 product {} failed: {}", product,
                                       nk_status_name(status));
-    util::f32r1_view_t const weight_descale {weight_descales_.data() + product, 1};
     dim3 const grid {static_cast<util::u32_t>(util::divide_round_up(tokens * width, util::kernel_block_size_default_k)),
                      1u, 1u};
     return util::launch_kernel(&transformer_token_rescale_kernel_, grid,
@@ -1056,6 +1248,7 @@ util::expected<transformer_block_e4m3_t> transformer_block_bf16_t::quantize_weig
     std::size_t const ffn = static_cast<std::size_t>(config_.ffn_expansion) * hidden;
     std::size_t const tokens = config_.max_tokens;
     std::size_t const heads = hidden / transformer_head_dim_k;
+    bool const fused_qkv = numerics_.qk_norm_rope_product_e4m3, fused_gate_up = numerics_.swiglu_product_e4m3;
     util::gpu_arena_alloc<util::e4m3_t> e4m3_alloc {arena};
     util::gpu_arena_alloc<util::bf16_t> bf16_alloc {arena};
     util::gpu_arena_alloc<util::f32_t> f32_alloc {arena};
@@ -1078,13 +1271,13 @@ util::expected<transformer_block_e4m3_t> transformer_block_bf16_t::quantize_weig
         return result_t::fail(util::status_code_t::out_of_memory_k, "weights allocation failed (arena_used={})",
                               arena.used());
     // BFloat16 activation stashes shared with the BFloat16 arm's layout.
-    bool const stashes_allocated = util::allocate_uninitialized(block.normalized_, {tokens, hidden}, bf16_alloc) &&
-                                   util::allocate_uninitialized(block.qkv_, {tokens, 3 * hidden}, bf16_alloc) &&
-                                   util::allocate_uninitialized(block.attn_output_e4m3_, {tokens, hidden},
-                                                                e4m3_alloc) &&
-                                   util::allocate_uninitialized(block.attn_residual_, {tokens, hidden}, bf16_alloc) &&
-                                   util::allocate_uninitialized(block.gate_up_, {tokens, 2 * ffn}, bf16_alloc) &&
-                                   util::allocate_uninitialized(block.silu_up_, {tokens, ffn}, bf16_alloc);
+    bool const stashes_allocated =
+        util::allocate_uninitialized(block.normalized_, {tokens, hidden}, bf16_alloc) &&
+        (fused_qkv || util::allocate_uninitialized(block.qkv_, {tokens, 3 * hidden}, bf16_alloc)) &&
+        util::allocate_uninitialized(block.attn_output_e4m3_, {tokens, hidden}, e4m3_alloc) &&
+        util::allocate_uninitialized(block.attn_residual_, {tokens, hidden}, bf16_alloc) &&
+        (fused_gate_up || util::allocate_uninitialized(block.gate_up_, {tokens, 2 * ffn}, bf16_alloc)) &&
+        util::allocate_uninitialized(block.silu_up_, {tokens, ffn}, bf16_alloc);
     if (!stashes_allocated)
         return result_t::fail(util::status_code_t::out_of_memory_k, "stashes allocation failed (arena_used={})",
                               arena.used());
@@ -1101,7 +1294,9 @@ util::expected<transformer_block_e4m3_t> transformer_block_bf16_t::quantize_weig
         util::allocate_uninitialized(block.packed_keys_values_, {static_cast<std::size_t>(packed_keys_values_bytes)},
                                      b8_alloc) &&
         util::allocate_uninitialized(block.silu_up_e4m3_, {tokens, ffn}, e4m3_alloc) &&
-        util::allocate_uninitialized(block.products_, {tokens, fu::max_of(3 * hidden, 2 * ffn)}, f32_alloc) &&
+        util::allocate_uninitialized(
+            block.products_, {tokens, fu::max_of(fused_qkv ? hidden : 3 * hidden, fused_gate_up ? hidden : 2 * ffn)},
+            f32_alloc) &&
         util::allocate_uninitialized(block.token_scales_, {tokens}, f32_alloc) &&
         util::allocate_uninitialized(max_bits, {1}, u32_alloc);
     if (!operands_allocated)
@@ -1131,6 +1326,9 @@ util::expected<transformer_block_e4m3_t> transformer_block_bf16_t::quantize_weig
         {&out_weight_, &block.out_weight_e4m3_, transformer_block_e4m3_t::product_out_k},
         {&gate_up_weight_, &block.gate_up_weight_e4m3_, transformer_block_e4m3_t::product_gate_up_k},
         {&down_weight_, &block.down_weight_e4m3_, transformer_block_e4m3_t::product_down_k}};
+    // The rows whose halves a fused product reads interleaved, or zero for rows read in order.
+    util::u32_t const interleaved_rows[] = {fused_qkv ? transformer_head_dim_k : 0u, 0u,
+                                            fused_gate_up ? static_cast<util::u32_t>(2 * ffn) : 0u, 0u};
     dim3 const block_shape {util::kernel_block_size_default_k, 1u, 1u};
     for (quantize_job_t const& job : jobs) {
         std::size_t const scalars = job.source->numel();
@@ -1138,9 +1336,21 @@ util::expected<transformer_block_e4m3_t> transformer_block_bf16_t::quantize_weig
                          1u, 1u};
         if (util::expected_t zeroed = util::zero_async(max_bits.span(), stream); !zeroed)
             return result_t::fail(std::move(zeroed));
-        util::bf16r1_view_t const source_flat = job.source->view().flatten<1>();
-        util::expected_t launched = util::launch_kernel(&transformer_absolute_max_kernel_, grid, block_shape, stream,
-                                                        source_flat, max_bits.span());
+        // Interleaved in the weight gradients' product scratch, which the backward alone reads.
+        util::bf16r2_view_t const weight = job.source->view();
+        util::bf16r2_span_t const interleaved {
+            nk::as_writable_values<util::bf16_t>(nk::as_writable_bytes(scratch_->weight_grad_products.span())).data(),
+            weight.extent(0), weight.extent(1)};
+        util::expected_t launched {};
+        if (interleaved_rows[job.product])
+            launched = util::launch_kernel(&transformer_interleave_rows_kernel_,
+                                           dim3 {static_cast<util::u32_t>(weight.extent(0)), 1u, 1u}, block_shape,
+                                           stream, weight, interleaved, interleaved_rows[job.product]);
+        util::bf16r1_view_t const source_flat =
+            (interleaved_rows[job.product] ? util::bf16r2_view_t {interleaved} : weight).flatten<1>();
+        if (launched)
+            launched = util::launch_kernel(&transformer_absolute_max_kernel_, grid, block_shape, stream, source_flat,
+                                           max_bits.span());
         util::f32r1_span_t const descale {block.weight_descales_.data() + job.product, 1};
         if (launched)
             launched = util::launch_kernel(&transformer_descale_from_max_kernel_, dim3 {1u, 1u, 1u}, dim3 {1u, 1u, 1u},

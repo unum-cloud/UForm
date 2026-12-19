@@ -99,6 +99,67 @@ struct vram_nvidia_entries_kit_t {
                                             stream_t& stream) noexcept;
     static nk_status_t rescale_tokens(f32r2_view_t products, f32r1_view_t token_scales, f32_t weight_descale,
                                       bf16r2_view_t residual, bf16r2_span_t values, stream_t& stream) noexcept;
+
+    /** The fused products' kernels on every device that loaded them: one table per owner, which
+     *  frees its modules with it, as no process-wide table holds a second bundle. */
+    using products_t = util::kernel_tables<util::cuda_module_t>;
+
+    /** Loads the products bundle into @p products on @p stream 's device, an Ampere or newer one,
+     *  ahead of any capture; the products load it themselves on their first launch otherwise. */
+    static nk_status_t load_products(products_t& products, stream_t const& stream) noexcept;
+
+    /** SwiGLU of @c a · Bᵀ over the gate and up rows @p packed holds interleaved: SiLU of each gate
+     *  times its up into @p silu_up @b [tokens,ffn] , rounded once, and the Float32 gate then up
+     *  products into @p gate_up ; the gate and up rows together fill whole tiles of 128. */
+    static nk_status_t swiglu_product_bf16(products_t& products, bf16r2_view_t a, util::b8r1_view_t packed,
+                                           bf16r2_span_t silu_up, f32r2_span_t gate_up, stream_t& stream) noexcept;
+
+    /** @c a · Bᵀ plus @p residual into the Float32 @p output , whose columns fill whole tiles of
+     *  128; @p output may not alias @p residual . */
+    static nk_status_t residual_product_bf16(products_t& products, bf16r2_view_t a, util::b8r1_view_t packed,
+                                             f32r2_view_t residual, f32r2_span_t output, stream_t& stream) noexcept;
+
+    /** The Q|K|V product @c a · Bᵀ into @p qkv @b [tokens,3·hidden] , B each 128-wide head's
+     *  channels @c k and @c k+64 interleaved: every Q and K head unit-RMS-normalized with
+     *  @p epsilon and rotated by the M-RoPE angles of its token's @p coords , from the three grids
+     *  of @ref rope_grids_t , before its one rounding, its inverse RMS into @p inverse_rms
+     *  @b [tokens,2·heads] , and V rounded as it is. */
+    static nk_status_t qk_norm_rope_product_bf16(products_t& products, bf16r2_view_t a, util::b8r1_view_t packed,
+                                                 f32r2_view_t temporal_angles, f32r2_view_t height_angles,
+                                                 f32r2_view_t width_angles, i16r2_view_t coords, f32_t epsilon,
+                                                 bf16r2_span_t qkv, f32r2_span_t inverse_rms,
+                                                 stream_t& stream) noexcept;
+
+    /** The SwiGLU backward over the gradient @c a · Bᵀ of its output, against the Float32 gate and
+     *  up products @p gate_up the forward stashed: their gradients into @p gate_up_grad , rounded
+     *  once, which may not alias @p a . */
+    static nk_status_t swiglu_backward_product_bf16(products_t& products, bf16r2_view_t a, util::b8r1_view_t packed,
+                                                    f32r2_view_t gate_up, bf16r2_span_t gate_up_grad,
+                                                    stream_t& stream) noexcept;
+
+    /** SwiGLU of the E4M3 @c a · Bᵀ over the gate and up rows @p packed holds interleaved into
+     *  @p silu_up @b [tokens,ffn] , each Float32 sum first rescaled by its token's @p token_scales
+     *  and the weight's one @p descale , then rounded once. */
+    static nk_status_t swiglu_product_e4m3(products_t& products, e4m3r2_view_t a, util::b8r1_view_t packed,
+                                           f32r1_view_t token_scales, f32r1_view_t descale, bf16r2_span_t silu_up,
+                                           stream_t& stream) noexcept;
+
+    /** The E4M3 @c a · Bᵀ rescaled as @ref swiglu_product_e4m3 rescales it, plus the BFloat16
+     *  @p residual , into the BFloat16 @p output , rounded once; @p output may not alias
+     *  @p residual . */
+    static nk_status_t residual_product_e4m3(products_t& products, e4m3r2_view_t a, util::b8r1_view_t packed,
+                                             f32r1_view_t token_scales, f32r1_view_t descale, bf16r2_view_t residual,
+                                             bf16r2_span_t output, stream_t& stream) noexcept;
+
+    /** The E4M3 Q|K|V product into @p qkv @b [tokens,3·hidden] , B interleaved as
+     *  @ref qk_norm_rope_product_bf16 reads it and every sum rescaled as
+     *  @ref swiglu_product_e4m3 rescales it: each Q and K head unit-RMS-normalized and rotated
+     *  before one rounding to E4M3, and V rounded once to E4M3. */
+    static nk_status_t qk_norm_rope_product_e4m3(products_t& products, e4m3r2_view_t a, util::b8r1_view_t packed,
+                                                 f32r1_view_t token_scales, f32r1_view_t descale,
+                                                 f32r2_view_t temporal_angles, f32r2_view_t height_angles,
+                                                 f32r2_view_t width_angles, i16r2_view_t coords, f32_t epsilon,
+                                                 e4m3r2_span_t qkv, stream_t& stream) noexcept;
 };
 
 /** AMD's twin of @ref vram_nvidia_entries_kit_t , which @c vram_entries_amd.cpp defines. */
@@ -224,6 +285,14 @@ struct ampere_products_kit_t {
     static constexpr auto pack_size_e4m3 = nk_dots_pack_size_e4m3_ampere;
     static constexpr auto pack_e4m3 = nk_dots_pack_e4m3_ampere;
     static constexpr auto multiply_e4m3 = nk_dots_packed_e4m3_ampere;
+    static constexpr auto load_products = vram_nvidia_entries_kit_t::load_products;
+    static constexpr auto swiglu_product_bf16 = vram_nvidia_entries_kit_t::swiglu_product_bf16;
+    static constexpr auto residual_product_bf16 = vram_nvidia_entries_kit_t::residual_product_bf16;
+    static constexpr auto qk_norm_rope_product_bf16 = vram_nvidia_entries_kit_t::qk_norm_rope_product_bf16;
+    static constexpr auto swiglu_backward_product_bf16 = vram_nvidia_entries_kit_t::swiglu_backward_product_bf16;
+    static constexpr auto swiglu_product_e4m3 = vram_nvidia_entries_kit_t::swiglu_product_e4m3;
+    static constexpr auto residual_product_e4m3 = vram_nvidia_entries_kit_t::residual_product_e4m3;
+    static constexpr auto qk_norm_rope_product_e4m3 = vram_nvidia_entries_kit_t::qk_norm_rope_product_e4m3;
 };
 #else
 struct ampere_products_kit_t {
@@ -291,6 +360,14 @@ struct blackwellrtx_products_kit_t {
     static constexpr auto pack_size_e4m3 = nk_dots_pack_size_e4m3_blackwellrtx;
     static constexpr auto pack_e4m3 = nk_dots_pack_e4m3_blackwellrtx;
     static constexpr auto multiply_e4m3 = nk_dots_packed_e4m3_blackwellrtx;
+    static constexpr auto load_products = vram_nvidia_entries_kit_t::load_products;
+    static constexpr auto swiglu_product_bf16 = vram_nvidia_entries_kit_t::swiglu_product_bf16;
+    static constexpr auto residual_product_bf16 = vram_nvidia_entries_kit_t::residual_product_bf16;
+    static constexpr auto qk_norm_rope_product_bf16 = vram_nvidia_entries_kit_t::qk_norm_rope_product_bf16;
+    static constexpr auto swiglu_backward_product_bf16 = vram_nvidia_entries_kit_t::swiglu_backward_product_bf16;
+    static constexpr auto swiglu_product_e4m3 = vram_nvidia_entries_kit_t::swiglu_product_e4m3;
+    static constexpr auto residual_product_e4m3 = vram_nvidia_entries_kit_t::residual_product_e4m3;
+    static constexpr auto qk_norm_rope_product_e4m3 = vram_nvidia_entries_kit_t::qk_norm_rope_product_e4m3;
 };
 #else
 struct blackwellrtx_products_kit_t {

@@ -147,6 +147,7 @@ struct cuda_api_t {
     cuda_result_t (*get_device_memory)(std::size_t*, int) = nullptr;
     cuda_result_t (*can_access_peer)(int*, int, int) = nullptr;
     cuda_result_t (*retain_primary_context)(cuda_context_handle_t*, int) = nullptr;
+    cuda_result_t (*get_current_context)(cuda_context_handle_t*) = nullptr;
     cuda_result_t (*set_current_context)(cuda_context_handle_t) = nullptr;
     cuda_result_t (*pointer_attribute)(void*, int, cuda_device_address_t) = nullptr;
     cuda_result_t (*allocate_async)(cuda_device_address_t*, std::size_t, cuda_stream_handle_t) = nullptr;
@@ -216,6 +217,7 @@ struct cuda_api_t {
             library.resolve("cuDeviceTotalMem_v2", api.get_device_memory) &&
             library.resolve("cuDeviceCanAccessPeer", api.can_access_peer) &&
             library.resolve("cuDevicePrimaryCtxRetain", api.retain_primary_context) &&
+            library.resolve("cuCtxGetCurrent", api.get_current_context) &&
             library.resolve("cuCtxSetCurrent", api.set_current_context) &&
             library.resolve("cuPointerGetAttribute", api.pointer_attribute) &&
             library.resolve("cuMemAllocAsync", api.allocate_async) &&
@@ -411,8 +413,8 @@ struct cuda_event_t {
     cuda_event_handle_t handle_ = nullptr;
 };
 
-/** One fatbin loaded into one GPU's primary context and unloaded with this owner; kernels are found
- *  by name. */
+/** One fatbin loaded into one GPU's primary context and unloaded with this owner, both keeping
+ *  the caller's current context; kernels are found by name. */
 struct cuda_module_t {
     using function_t = cuda_function_handle_t;
 
@@ -426,13 +428,17 @@ struct cuda_module_t {
     cuda_module_t(cuda_module_t const&) = delete;
     cuda_module_t& operator=(cuda_module_t const&) = delete;
     ~cuda_module_t() noexcept {
-        if (handle_ && cuda_set_device(*api_, device_) == cuda_success_k) api_->module_unload(handle_);
+        if (!handle_) return;
+        cuda_context_handle_t caller = nullptr;
+        bool const queried = api_->get_current_context(&caller) == cuda_success_k;
+        if (cuda_set_device(*api_, device_) == cuda_success_k) api_->module_unload(handle_);
+        if (queried) api_->set_current_context(caller);
     }
 
     /**
-     *  @brief Loads @p fatbin onto device @p device through @p api, binding it first, since
-     *      a module loads into the current context; the driver picks the cubin matching the
-     *      device, or JIT-compiles its PTX.
+     *  @brief Loads @p fatbin onto device @p device through @p api, binding it for the load, since
+     *      a module loads into the current context, then binding the caller's again; the driver
+     *      picks the cubin matching the device, or JIT-compiles its PTX.
      *
      *  @par Statuses:
      *  - @c device_k The @p fatbin is empty, or the driver refused it.
@@ -441,9 +447,13 @@ struct cuda_module_t {
         cuda_module_t module;
         module.api_ = &api;
         module.device_ = device;
-        if (fatbin.empty() || cuda_set_device(api, device) != cuda_success_k ||
-            api.module_load_data(&module.handle_, fatbin.data()) != cuda_success_k)
+        cuda_context_handle_t caller = nullptr;
+        if (fatbin.empty() || api.get_current_context(&caller) != cuda_success_k)
             return {{}, {status_code_t::device_k, "The driver refused a fatbin"}};
+        bool const loaded = cuda_set_device(api, device) == cuda_success_k &&
+                            api.module_load_data(&module.handle_, fatbin.data()) == cuda_success_k;
+        api.set_current_context(caller);
+        if (!loaded) return {{}, {status_code_t::device_k, "The driver refused a fatbin"}};
         return {std::move(module), status_code_t::success_k};
     }
 

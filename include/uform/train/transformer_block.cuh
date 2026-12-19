@@ -48,6 +48,7 @@
 #include "uform/utilities/vram_nvidia_schedule.cuh" // `executor_stream_t`, `launch_kernel`, `gpu_numerics_t`, the NumKong products
 #include "uform/encoder/tower_kernels.cuh" // the rotary and E4M3 scaling bodies, `e4m3_range_k`
 #include "uform/utilities/types.hpp"       // `expected`, `expected_t`, `status_t`, the integer aliases
+#include "uform/utilities/vram_device.hpp" // `kernel_tables` - the fused products' module
 
 namespace unum::uform::train {
 using namespace unum::uform::utilities;
@@ -249,7 +250,8 @@ struct transformer_scratch_t {
                                                               executor_stream_t const& stream) noexcept;
 
     /** Float32 @b [tokens·ffn] the SwiGLU output before its cast, then each data gradient before
-     *  the house kernel or cast consuming it. */
+     *  the house kernel or cast consuming it; @b [tokens·hidden] where the kits fuse SwiGLU and its
+     *  backward, whose products round in place. */
     f32r1_tensor_arena_t products {};
 
     /** Float32 @b [tokens,hidden] the residual-stream gradient between the two norm backwards. */
@@ -287,9 +289,18 @@ struct transformer_scratch_t {
 
     /** The forward results a block's backward reads, shared by every block of the stack: backward
      *  replays a block's forward from its stashed input to refill them, so one set serves every
-     *  depth. Float32: the QKV product holding the pre-norm Q and K, the attention residual, the
-     *  gate/up product, and the attention output before its cast. */
+     *  depth. Float32: the QKV product holding the pre-norm Q and K unless the kits fuse the
+     *  QK-norm, the attention residual, the gate then up products that SwiGLU's backward reads,
+     *  and the attention output before its cast. */
     f32r2_tensor_arena_t qkv_products {}, attn_residual {}, gate_up_products {}, attention_products {};
+
+    /** Float32 @b [tokens,2·heads] each Q and K head's inverse RMS the fused QK-norm stashes, which
+     *  its backward reads in place of @ref qkv_products . */
+    f32r2_tensor_arena_t inverse_rms {};
+
+    /** The fused products' kernels, loaded on the scratch's device at @ref make where the kits
+     *  carry them, and unloaded with it. */
+    kernel_tables<cuda_module_t> products_kernels {};
 
     /** BFloat16 A operands: the pre-attention norm output, the attention output, the post-attention
      *  norm output, SiLU · up, and the normalized and rotated Q|K|V the attention reads. */
@@ -313,7 +324,7 @@ struct transformer_block_bf16_t {
     /** Pack the four weights as the forward's B operands and their transposes as the data
      *  gradients' — pure enqueue, capture-safe. Call once per optimizer step, after the
      *  weights change and before the first @ref forward ; every micro-batch and call of the
-     *  step reuses the packs. */
+     *  step reuses the packs. The fused SwiGLU's B operand interleaves the gate and up rows. */
     [[nodiscard]] expected_t pack_weights(executor_stream_t& stream) noexcept;
 
     /**
@@ -375,6 +386,28 @@ struct transformer_block_bf16_t {
   private:
     friend struct transformer_block_e4m3_t;
 
+    /** @p output = @p a · Wᵀ + @p residual for the weight of @p product , one fused product where
+     *  the kits carry it. */
+    [[nodiscard]] expected_t project_residual_(bf16r2_view_t a, std::size_t product, f32r2_view_t residual,
+                                               f32r2_span_t output, executor_stream_t& stream) noexcept;
+
+    /** SwiGLU of the post-attention norm's output into @c silu_up , stashing the gate/up product
+     *  its backward reads. */
+    [[nodiscard]] expected_t swiglu_(executor_stream_t& stream) noexcept;
+
+    /** The Q|K|V product of the pre-attention norm's output into @c qkv , its Q and K heads
+     *  unit-normalized and rotated, stashing what the QK-norm backward reads. */
+    [[nodiscard]] expected_t project_qkv_(rope_angles_view_t angles, i16r2_view_t coords,
+                                          executor_stream_t& stream) noexcept;
+
+    /** The gate/up gradient into @c narrowed_grad from the block's narrowed @p output_grad ,
+     *  through the down product's data gradient and the SwiGLU backward. */
+    [[nodiscard]] expected_t swiglu_backward_(bf16r2_view_t output_grad, executor_stream_t& stream) noexcept;
+
+    /** The QK-norm and rotation backward, in place on the Q|K gradient of @c packed_qkv . */
+    [[nodiscard]] expected_t qk_norm_backward_(rope_angles_view_t angles, i16r2_view_t coords,
+                                               executor_stream_t& stream) noexcept;
+
     /** Pack this block's stashed keys and values into the scratch's @c packed_keys_values . */
     [[nodiscard]] expected_t pack_keys_values_(u32r1_view_t segment_offsets, u32r1_view_t segment_lengths,
                                                executor_stream_t& stream) noexcept;
@@ -429,7 +462,7 @@ struct transformer_block_e4m3_t {
      *  after each product); attention runs unscaled E4M3 over the ragged segments. */
     [[nodiscard]] expected_t forward(bf16r2_view_t input, bf16r2_span_t output, u32r1_view_t segment_offsets,
                                      u32r1_view_t segment_lengths, rope_angles_view_t angles, i16r2_view_t coords,
-                                     executor_stream_t& stream) noexcept;
+                                     kernel_tables<cuda_module_t>& products, executor_stream_t& stream) noexcept;
 
     /** The baked geometry. */
     [[nodiscard]] transformer_block_config_t const& config() const noexcept { return config_; }
@@ -443,17 +476,19 @@ struct transformer_block_e4m3_t {
     /**
      *  @brief One E4M3 projection: @c activations · Wᵀ into the Float32 @ref products_ , then one
      *      pass folding @p token_scales and the weight descale back and adding @p residual into the
-     *      BFloat16 @p values .
+     *      BFloat16 @p values ; one fused product where the kits carry it and @p residual is given.
      *  @param[in] product The role, one of the @c product_*_k constants.
      *  @param[in] activations @b [tokens,in] the per-token-quantized operand.
      *  @param[in] token_scales @b [tokens] per-token scales, or empty when the
      *      operand has none.
      *  @param[in] residual @b [tokens,out] added after the scales, or empty.
      *  @param[out] values @b [tokens,out] the BFloat16 result.
+     *  @param[in,out] products The fused products' kernels the tower loaded.
      *  @param[in,out] stream The stream every launch enqueues on.
      */
     [[nodiscard]] expected_t project_(std::size_t product, e4m3r2_view_t activations, f32r1_view_t token_scales,
-                                      bf16r2_view_t residual, bf16r2_span_t values, executor_stream_t& stream) noexcept;
+                                      bf16r2_view_t residual, bf16r2_span_t values,
+                                      kernel_tables<cuda_module_t>& products, executor_stream_t& stream) noexcept;
 
     /** The baked geometry. */
     transformer_block_config_t config_ {};
@@ -462,7 +497,8 @@ struct transformer_block_e4m3_t {
     gpu_numerics_t numerics_ {};
 
     /** The four E4M3 shadow weights: fused QKV, out-projection, fused gate/up, down —
-     *  @b [out,in] row-major each, the source of @ref packed_weights_ . */
+     *  @b [out,in] row-major each, the source of @ref packed_weights_ , with the QKV and gate/up
+     *  rows interleaved as the fused products read them where the kits carry them. */
     e4m3r2_tensor_arena_t qkv_weight_e4m3_ {}, out_weight_e4m3_ {}, gate_up_weight_e4m3_ {}, down_weight_e4m3_ {};
 
     /** The four shadow weights in NumKong's packed layout, sized by its pack-size query. */
@@ -471,15 +507,15 @@ struct transformer_block_e4m3_t {
     /** @b [4] Float32 weight descales, folded after each product: qkv, out, gate_up, down. */
     f32r1_tensor_arena_t weight_descales_ {};
 
-    /** @b [tokens,max(3·hidden,2·ffn)] the Float32 output of the projection or
-     *  attention in flight. */
+    /** @b [tokens,max(3·hidden,2·ffn)] the Float32 output of the projection or attention in
+     *  flight, or @b [tokens,hidden] for the attention alone where the kits fuse the products. */
     f32r2_tensor_arena_t products_ {};
 
     /** The two RMSNorm scale vectors @c γ , widened from the training block's. */
     f32r1_tensor_arena_t pre_norm_scale_ {}, post_norm_scale_ {};
 
     /** The BFloat16 activation ping-pong, sized once — no stashes and no gradients on this twin;
-     *  all @b [tokens,·] . */
+     *  all @b [tokens,·] , with @c qkv_ and @c gate_up_ empty where the kits fuse the products. */
     bf16r2_tensor_arena_t normalized_ {}, qkv_ {}, attn_residual_ {}, gate_up_ {}, silu_up_ {};
 
     /** The matmul operands ride per-token scales, @b [tokens,·] like their BFloat16 sources. */

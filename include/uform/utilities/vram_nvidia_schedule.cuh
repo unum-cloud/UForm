@@ -273,7 +273,45 @@ using each_swiglu_bf16_kernel_t = nk_status_t (*)(nk_bf16_t const* gate, nk_bf16
                                                   nk_size_t up_stride, nk_size_t y_stride, nk_f32_t gate_scale,
                                                   nk_f32_t output_scale, nk_stream_t stream);
 
-/** The NumKong kernels the training engine calls, each the GPU class's own; @c src/ fills it. */
+using load_products_kernel_t = nk_status_t (*)(kernel_tables<cuda_module_t>& products, executor_stream_t const& stream);
+using swiglu_product_bf16_kernel_t = nk_status_t (*)(kernel_tables<cuda_module_t>& products,
+                                                     nk::tensor_view<nk_bf16_t, 2> a, b8r1_view_t packed,
+                                                     nk::tensor_span<nk_bf16_t, 2> silu_up, f32r2_span_t gate_up,
+                                                     executor_stream_t& stream);
+using residual_product_bf16_kernel_t = nk_status_t (*)(kernel_tables<cuda_module_t>& products,
+                                                       nk::tensor_view<nk_bf16_t, 2> a, b8r1_view_t packed,
+                                                       f32r2_view_t residual, f32r2_span_t output,
+                                                       executor_stream_t& stream);
+using qk_norm_rope_product_bf16_kernel_t = nk_status_t (*)(kernel_tables<cuda_module_t>& products,
+                                                           nk::tensor_view<nk_bf16_t, 2> a, b8r1_view_t packed,
+                                                           f32r2_view_t temporal_angles, f32r2_view_t height_angles,
+                                                           f32r2_view_t width_angles, i16r2_view_t coords,
+                                                           f32_t epsilon, nk::tensor_span<nk_bf16_t, 2> qkv,
+                                                           f32r2_span_t inverse_rms, executor_stream_t& stream);
+using swiglu_backward_product_bf16_kernel_t = nk_status_t (*)(kernel_tables<cuda_module_t>& products,
+                                                              nk::tensor_view<nk_bf16_t, 2> a, b8r1_view_t packed,
+                                                              f32r2_view_t gate_up,
+                                                              nk::tensor_span<nk_bf16_t, 2> gate_up_grad,
+                                                              executor_stream_t& stream);
+using swiglu_product_e4m3_kernel_t = nk_status_t (*)(kernel_tables<cuda_module_t>& products,
+                                                     nk::tensor_view<nk_e4m3_t, 2> a, b8r1_view_t packed,
+                                                     f32r1_view_t token_scales, f32r1_view_t descale,
+                                                     nk::tensor_span<nk_bf16_t, 2> silu_up, executor_stream_t& stream);
+using residual_product_e4m3_kernel_t = nk_status_t (*)(kernel_tables<cuda_module_t>& products,
+                                                       nk::tensor_view<nk_e4m3_t, 2> a, b8r1_view_t packed,
+                                                       f32r1_view_t token_scales, f32r1_view_t descale,
+                                                       nk::tensor_view<nk_bf16_t, 2> residual,
+                                                       nk::tensor_span<nk_bf16_t, 2> output, executor_stream_t& stream);
+using qk_norm_rope_product_e4m3_kernel_t = nk_status_t (*)(kernel_tables<cuda_module_t>& products,
+                                                           nk::tensor_view<nk_e4m3_t, 2> a, b8r1_view_t packed,
+                                                           f32r1_view_t token_scales, f32r1_view_t descale,
+                                                           f32r2_view_t temporal_angles, f32r2_view_t height_angles,
+                                                           f32r2_view_t width_angles, i16r2_view_t coords,
+                                                           f32_t epsilon, nk::tensor_span<nk_e4m3_t, 2> qkv,
+                                                           executor_stream_t& stream);
+
+/** The NumKong kernels the training engine calls, each the GPU class's own, and the fused products
+ *  of the classes whose kits carry them, null elsewhere; @c src/ fills it. */
 struct gpu_numerics_t {
     nk_dots_pack_size_punned_t pack_size_bf16 = nullptr;
     dots_pack_bf16_kernel_t pack_bf16 = nullptr;
@@ -298,6 +336,14 @@ struct gpu_numerics_t {
     each_rmscast_bf16_kernel_t rmscast_bf16 = nullptr;
     each_swiglu_f32_kernel_t swiglu_f32 = nullptr;
     each_swiglu_bf16_kernel_t swiglu_bf16 = nullptr;
+    load_products_kernel_t load_products = nullptr;
+    swiglu_product_bf16_kernel_t swiglu_product_bf16 = nullptr;
+    residual_product_bf16_kernel_t residual_product_bf16 = nullptr;
+    qk_norm_rope_product_bf16_kernel_t qk_norm_rope_product_bf16 = nullptr;
+    swiglu_backward_product_bf16_kernel_t swiglu_backward_product_bf16 = nullptr;
+    swiglu_product_e4m3_kernel_t swiglu_product_e4m3 = nullptr;
+    residual_product_e4m3_kernel_t residual_product_e4m3 = nullptr;
+    qk_norm_rope_product_e4m3_kernel_t qk_norm_rope_product_e4m3 = nullptr;
 };
 
 #pragma endregion Numerics
